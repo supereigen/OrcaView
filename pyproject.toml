@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orca-view"
+dynamic = ["version"]  # single source of truth: the root VERSION file
+description = "File-centric visualization and analysis desktop application for ORCA quantum chemistry outputs."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Mengyang Han", email = "hanmy26@mails.tsinghua.edu.cn" },
+    { name = "Haozong Guan", email = "ce.hzguan24@gzu.edu.cn" },
+]
+keywords = ["orca", "quantum-chemistry", "computational-chemistry", "molecular-viewer", "molecular-orbitals", "pyside6"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Operating System :: Microsoft :: Windows",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+dependencies = ["numpy>=1.26", "vispy>=0.14", "PySide6>=6.6"]
+
+[project.optional-dependencies]
+build = ["pyinstaller>=6.10"]
+
+[project.urls]
+Homepage = "https://github.com/supereigen/OrcaView"
+Repository = "https://github.com/supereigen/OrcaView"
+Issues = "https://github.com/supereigen/OrcaView/issues"
+Changelog = "https://github.com/supereigen/OrcaView/blob/main/CHANGELOG.md"
+
+# src-layout: every top-level package (app, core, display, file_output, modules, parsing, vendor) lives in src/
+[tool.setuptools.dynamic]
+version = { file = ["VERSION"] }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"*" = ["*.json", "*.dll"]
+
+# bundled native DLLs are Windows x64 only: tag wheels py3-none-win_amd64
+[tool.distutils.bdist_wheel]
+plat-name = "win_amd64"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["src", "tools"]
+python_files = ["test_*.py"]

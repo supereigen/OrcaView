@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Build & packaging outputs
+build/
+dist/
+/releases/
+*.spec
+*.obj
+build-*.log
+
+# Runtime & test caches
+.orcaview_cache/
+.mplcache*/
+_tmp*/
+.tmp*/
+*.log
+
+# Optional local external benchmark datasets
+tests/data/external/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+~$*
+.idea/
+.vscode/
