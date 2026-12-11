@@ -4660,7 +4660,7 @@ def show_boot_preferences_prompt(win, *, force: bool = False):
     from core import ui_tokens as T
 
     saved_lang = settings._load_data().get("language")
-    init_lang = "zh_CN" if saved_lang == "zh_CN" else "en_US"
+    init_lang = "en_US" if saved_lang == "en_US" else "zh_CN"
 
     dlg = QDialog(win)
     dlg.setObjectName("bootPrefsDialog")
@@ -4700,14 +4700,14 @@ def show_boot_preferences_prompt(win, *, force: bool = False):
     lay.addWidget(lbl_lang_title)
 
     grp_lang = QButtonGroup(dlg)
+    rb_lang_zh = QRadioButton(dlg)
     rb_lang_en = QRadioButton(dlg)
-    rb_lang_zh = QRadioButton(tr("简体中文", _lang=init_lang), dlg)
-    rb_lang_en.setChecked(init_lang == "en_US")
     rb_lang_zh.setChecked(init_lang == "zh_CN")
-    grp_lang.addButton(rb_lang_en)
+    rb_lang_en.setChecked(init_lang == "en_US")
     grp_lang.addButton(rb_lang_zh)
-    lay.addWidget(rb_lang_en)
+    grp_lang.addButton(rb_lang_en)
     lay.addWidget(rb_lang_zh)
+    lay.addWidget(rb_lang_en)
 
     lay.addSpacing(6)
 
@@ -4735,8 +4735,8 @@ def show_boot_preferences_prompt(win, *, force: bool = False):
         rb_show.setText(tr("打开文件时自动显示结果面板（优化曲线、频率、电荷等）（默认）", _lang=lang))
         rb_hide.setText(tr("仅显示三维分子结构，需要查看结果时再手动展开", _lang=lang))
         lbl_lang_title.setText(tr("请选择界面显示语言：", _lang=lang))
-        rb_lang_en.setText(tr("English（默认）", _lang=lang))
-        rb_lang_zh.setText(tr("简体中文", _lang=lang))
+        rb_lang_zh.setText(tr("简体中文（默认）", _lang=lang))
+        rb_lang_en.setText(tr("English", _lang=lang))
         btn_set.setText(tr("前往设置…", _lang=lang))
         btn_ok.setText(tr("确定", _lang=lang))
         dlg.adjustSize()

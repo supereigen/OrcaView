@@ -98,6 +98,7 @@ $hiddenImports = @(
   'core.orca_scheduler',
   'core.logs',
   'core.textio',
+  'core.updater',
   'core.i18n_modules',
   'modules.structure_editor.viewer',
   'modules.structure_editor.dialogs',

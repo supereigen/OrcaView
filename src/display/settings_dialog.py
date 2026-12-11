@@ -7,20 +7,22 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QObject, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
-    QColorDialog, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
+    QApplication, QColorDialog, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
-    QPushButton, QScrollArea, QSlider, QSpinBox, QStackedWidget, QVBoxLayout,
-    QWidget,
+    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox,
+    QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from core import i18n, settings
+from core import get_version, i18n, settings, updater
 from core import ui_tokens as T
 from core.i18n import tr
 from .ui_kit import (
@@ -104,20 +106,35 @@ def _open_folder_in_os(path: str, parent: QWidget | None = None) -> None:
         QMessageBox.warning(parent, tr("设置"), tr("无法打开目录：{path}", path=target))
 
 
-class _NavItem:
-    def __init__(self, key: str, icon_name: str, label_zh: str):
-        self.key = key
-        self.icon_name = icon_name
-        self.label_zh = label_zh
-
-
-_NAV_ITEMS: tuple[_NavItem, ...] = (
-    _NavItem("general", "globe", "常规与语言"),
-    _NavItem("display", "sliders", "三维显示"),
-    _NavItem("orca", "cpu", "ORCA 与计算"),
-    _NavItem("interaction", "mouse", "交互与快捷键"),
-    _NavItem("storage", "folder", "导出与缓存"),
+_NAV_ITEMS: tuple[tuple[str, str], ...] = (
+    ("general", "globe"),
+    ("display", "sliders"),
+    ("orca", "cpu"),
+    ("interaction", "mouse"),
+    ("storage", "folder"),
+    ("update", "refresh"),
 )
+
+
+def _nav_title(key: str) -> str:
+    return {
+        "general": tr("常规与语言"),
+        "display": tr("三维显示"),
+        "orca": tr("ORCA 与计算"),
+        "interaction": tr("交互与快捷键"),
+        "storage": tr("导出与缓存"),
+        "update": tr("检查更新"),
+    }.get(key, key)
+
+
+class _UpdateSignals(QObject):
+    """后台检查更新/下载线程向对话框主线程传递状态的信号桥。"""
+
+    check_finished = Signal(object)
+    check_failed = Signal(str)
+    download_progress = Signal(int, int)
+    download_finished = Signal(str)
+    download_failed = Signal(str)
 
 
 class SettingsDialog(QDialog):
@@ -130,8 +147,18 @@ class SettingsDialog(QDialog):
         self.setObjectName("settingsDialog")
         self.setMinimumSize(740, 490)
         self.resize(820, 550)
-        self._bg_hex = "#FFFFFF"
-        self._tab_keys = [item.key for item in _NAV_ITEMS]
+        self._bg_hex = T.SURFACE
+        self._tab_keys = [key for key, _ in _NAV_ITEMS]
+        self._last_update_result: updater.UpdateCheckResult | None = None
+        self._update_checking: bool = False
+        self._update_downloading: bool = False
+        self._update_cancel_event: threading.Event | None = None
+        self._update_signals = _UpdateSignals(self)
+        self._update_signals.check_finished.connect(self._on_update_check_done)
+        self._update_signals.check_failed.connect(self._on_update_check_failed)
+        self._update_signals.download_progress.connect(self._on_update_download_progress)
+        self._update_signals.download_finished.connect(self._on_update_download_done)
+        self._update_signals.download_failed.connect(self._on_update_download_failed)
         self._build_ui()
         self._load_from_settings()
         self.open_tab(initial_tab)
@@ -167,9 +194,9 @@ class SettingsDialog(QDialog):
         self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.nav.setIconSize(QSize(16, 16))
         self.nav.setSpacing(1)
-        for item in _NAV_ITEMS:
-            li = QListWidgetItem(draw_line_icon(item.icon_name, 16, T.TEXT_2), tr(item.label_zh))
-            li.setData(Qt.ItemDataRole.UserRole, item.key)
+        for key, icon_name in _NAV_ITEMS:
+            li = QListWidgetItem(draw_line_icon(icon_name, 16, T.TEXT_2), _nav_title(key))
+            li.setData(Qt.ItemDataRole.UserRole, key)
             self.nav.addItem(li)
         self.nav.currentRowChanged.connect(self._on_nav_changed)
         body.addWidget(self.nav)
@@ -180,6 +207,7 @@ class SettingsDialog(QDialog):
         self.stack.addWidget(self._wrap_scroll(self._build_orca_page()))
         self.stack.addWidget(self._wrap_scroll(self._build_interaction_page()))
         self.stack.addWidget(self._wrap_scroll(self._build_storage_page()))
+        self.stack.addWidget(self._wrap_scroll(self._build_update_page()))
         body.addWidget(self.stack, 1)
         outer.addLayout(body, 1)
 
@@ -714,6 +742,336 @@ class SettingsDialog(QDialog):
         lay.addStretch(1)
         return page
 
+    # ------------------------------------------------------------ Tab 5: 检查更新
+
+    def _build_update_page(self) -> QWidget:
+        page, lay = self._make_page()
+
+        self._sec_update = Section(tr("版本与更新"), parent=page)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
+        cur_ver = get_version()
+        self.lbl_cur_version = QLabel(f"OrcaView v{cur_ver}", page)
+        self.lbl_cur_version.setFont(make_font(T.FONT_TITLE, 700))
+        self.lbl_cur_version.setStyleSheet(f"color: {T.TEXT};")
+        top_row.addWidget(self.lbl_cur_version)
+
+        mode = updater.detect_install_mode()
+        mode_text = {
+            "portable": tr("便携免安装版"),
+            "installed": tr("安装程序版"),
+            "source": tr("源码运行"),
+        }.get(mode, tr("安装程序版"))
+        self.lbl_install_mode = QLabel(mode_text, page)
+        self.lbl_install_mode.setFont(make_font(T.FONT_CAPTION, 600))
+        self.lbl_install_mode.setStyleSheet(
+            f"background: {T.ACCENT_SOFT}; color: {T.ACCENT};"
+            f" border: 1px solid {T.ACCENT_BORDER}; border-radius: 5px; padding: 2px 8px;"
+        )
+        top_row.addWidget(self.lbl_install_mode)
+        top_row.addStretch(1)
+
+        self.btn_check_updates = PrimaryButton(tr("检查更新"), page)
+        self.btn_check_updates.clicked.connect(self._on_check_updates_clicked)
+        top_row.addWidget(self.btn_check_updates)
+        self._sec_update.addLayout(top_row)
+
+        self.lbl_update_status = QLabel(
+            tr("点击「检查更新」获取 GitHub 上的最新版本与安装包。"),
+            page,
+        )
+        self.lbl_update_status.setWordWrap(True)
+        self.lbl_update_status.setFont(make_font(T.FONT_BODY))
+        self.lbl_update_status.setStyleSheet(f"color: {T.TEXT_2};")
+        self._sec_update.addWidget(self.lbl_update_status)
+
+        self.update_card = QFrame(page)
+        self.update_card.setObjectName("updateInfoCard")
+        self.update_card.setStyleSheet(
+            f"QFrame#updateInfoCard {{ background: {T.SURFACE_SUNKEN}; border: 1px solid {T.LINE};"
+            f" border-radius: {T.RADIUS_TILE}px; }}"
+        )
+        card_lay = QVBoxLayout(self.update_card)
+        card_lay.setContentsMargins(14, 12, 14, 12)
+        card_lay.setSpacing(8)
+
+        self.lbl_remote_ver = QLabel("", self.update_card)
+        self.lbl_remote_ver.setWordWrap(True)
+        self.lbl_remote_ver.setFont(make_font(T.FONT_BODY, 600))
+        self.lbl_remote_ver.setStyleSheet(f"color: {T.TEXT}; background: transparent; border: none;")
+        card_lay.addWidget(self.lbl_remote_ver)
+
+        self.txt_release_notes = QPlainTextEdit(self.update_card)
+        self.txt_release_notes.setReadOnly(True)
+        self.txt_release_notes.setFixedHeight(140)
+        self.txt_release_notes.setStyleSheet(
+            f"QPlainTextEdit {{ background: {T.SURFACE}; color: {T.TEXT_2};"
+            f" border: 1px solid {T.LINE}; border-radius: {T.RADIUS_CONTROL}px; padding: 6px 8px; }}"
+        )
+        card_lay.addWidget(self.txt_release_notes)
+
+        asset_fg = FormGrid(self.update_card, label_width=130)
+        self.combo_update_asset = QComboBox(self.update_card)
+        asset_fg.add_row(tr("更新安装包"), self.combo_update_asset)
+        card_lay.addWidget(asset_fg)
+
+        self.update_progress_wrap = QWidget(self.update_card)
+        prog_col = QVBoxLayout(self.update_progress_wrap)
+        prog_col.setContentsMargins(0, 2, 0, 2)
+        prog_col.setSpacing(4)
+        self.prog_update = QProgressBar(self.update_progress_wrap)
+        self.prog_update.setRange(0, 100)
+        self.prog_update.setValue(0)
+        self.prog_update.setTextVisible(False)
+        self.prog_update.setFixedHeight(8)
+        self.lbl_update_progress = QLabel("", self.update_progress_wrap)
+        self.lbl_update_progress.setFont(make_font(T.FONT_CAPTION, mono=True))
+        self.lbl_update_progress.setStyleSheet(f"color: {T.TEXT_2}; background: transparent; border: none;")
+        prog_col.addWidget(self.prog_update)
+        prog_col.addWidget(self.lbl_update_progress)
+        self.update_progress_wrap.setVisible(False)
+        card_lay.addWidget(self.update_progress_wrap)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        self.btn_download_update = PrimaryButton(tr("一键下载并更新"), self.update_card)
+        self.btn_download_update.clicked.connect(self._on_download_update_clicked)
+        self.btn_cancel_download = SecondaryButton(tr("取消下载"), self.update_card)
+        self.btn_cancel_download.clicked.connect(self._on_cancel_download_clicked)
+        self.btn_cancel_download.setVisible(False)
+        self.btn_open_releases_page = SecondaryButton(tr("前往 Releases 页面"), self.update_card)
+        self.btn_open_releases_page.clicked.connect(self._on_open_releases_page_clicked)
+        act_row.addWidget(self.btn_download_update)
+        act_row.addWidget(self.btn_cancel_download)
+        act_row.addStretch(1)
+        act_row.addWidget(self.btn_open_releases_page)
+        card_lay.addLayout(act_row)
+
+        self.update_card.setVisible(False)
+        self._sec_update.addWidget(self.update_card)
+        lay.addWidget(self._sec_update)
+
+        self._sec_update_pref = Section(tr("更新偏好"), parent=page)
+        self.chk_update_prerelease = ToggleSwitch(tr("检查更新时包含内测版（Pre-release）"), page)
+        self._sec_update_pref.addWidget(self.chk_update_prerelease)
+        self.lbl_update_hint = QLabel(
+            tr("下载安装包时将自动校验文件大小与 SHA-256 哈希，仅从 GitHub 官方发布源获取。"),
+            page,
+        )
+        self.lbl_update_hint.setWordWrap(True)
+        self.lbl_update_hint.setFont(make_font(T.FONT_CAPTION))
+        self.lbl_update_hint.setStyleSheet(f"color: {T.TEXT_3};")
+        self._sec_update_pref.addWidget(self.lbl_update_hint)
+        lay.addWidget(self._sec_update_pref)
+
+        lay.addStretch(1)
+        return page
+
+    # ------------------------------------------------------------ 更新检查与下载逻辑
+
+    def _sync_update_busy_state(self) -> None:
+        busy_chk = bool(getattr(self, "_update_checking", False))
+        busy_dl = bool(getattr(self, "_update_downloading", False))
+        self.btn_check_updates.setEnabled(not busy_chk and not busy_dl)
+        self.btn_check_updates.setText(tr("正在检查…") if busy_chk else tr("检查更新"))
+        has_asset = self.combo_update_asset.count() > 0 and self.combo_update_asset.currentData() is not None
+        self.combo_update_asset.setEnabled(not busy_dl)
+        self.btn_download_update.setEnabled((not busy_chk) and (not busy_dl) and has_asset)
+        self.btn_download_update.setText(tr("正在下载…") if busy_dl else tr("一键下载并更新"))
+        self.btn_cancel_download.setVisible(busy_dl)
+        self.update_progress_wrap.setVisible(busy_dl)
+
+    def _on_check_updates_clicked(self) -> None:
+        if self._update_checking or self._update_downloading:
+            return
+        self._update_checking = True
+        self.lbl_update_status.setStyleSheet(f"color: {T.TEXT_2};")
+        self.lbl_update_status.setText(tr("正在连接 GitHub 检查最新版本…"))
+        self._sync_update_busy_state()
+
+        include_pre = bool(self.chk_update_prerelease.isChecked())
+        cur_ver = get_version()
+        signals = self._update_signals
+
+        def _worker():
+            try:
+                res = updater.check_for_updates(
+                    current_version=cur_ver,
+                    include_prerelease=include_pre,
+                )
+                signals.check_finished.emit(res)
+            except Exception as exc:  # noqa: BLE001
+                signals.check_failed.emit(str(exc))
+
+        threading.Thread(target=_worker, daemon=True, name="ov-update-check").start()
+
+    def _render_update_result(self, res: updater.UpdateCheckResult) -> None:
+        self._last_update_result = res
+        if not res.latest_version and not res.release_name:
+            self.lbl_update_status.setStyleSheet(f"color: {T.TEXT_2};")
+            self.lbl_update_status.setText(tr("暂未查询到可用的发布版本。"))
+            self.update_card.setVisible(False)
+            self._sync_update_busy_state()
+            return
+
+        ver_tag = f"v{res.latest_version}" if res.latest_version else res.release_name
+        pub_date = res.published_at[:10] if res.published_at else ""
+        if res.has_update:
+            self.lbl_update_status.setStyleSheet(f"color: {T.ACCENT}; font-weight: 600;")
+            self.lbl_update_status.setText(
+                tr("发现新版本 {latest}（当前 v{current}）", latest=ver_tag, current=res.current_version)
+            )
+            self.btn_download_update.setText(tr("一键下载并更新"))
+        else:
+            self.lbl_update_status.setStyleSheet(f"color: {T.SUCCESS_HOVER}; font-weight: 600;")
+            self.lbl_update_status.setText(
+                tr("当前已是最新版本（v{current}）", current=res.current_version)
+            )
+
+        pre_tag = f" · {tr('内测版')}" if res.is_prerelease else ""
+        date_tag = f" · {pub_date}" if pub_date else ""
+        self.lbl_remote_ver.setText(f"{res.release_name or ver_tag}{pre_tag}{date_tag}")
+        self.txt_release_notes.setPlainText(res.notes or tr("暂无更新说明。"))
+
+        self.combo_update_asset.clear()
+        for asset in res.assets:
+            sz_txt = _format_bytes(asset.size) if asset.size > 0 else "—"
+            self.combo_update_asset.addItem(f"{asset.name} ({sz_txt})", asset)
+        if res.preferred_asset is not None:
+            for idx in range(self.combo_update_asset.count()):
+                if self.combo_update_asset.itemData(idx) == res.preferred_asset:
+                    self.combo_update_asset.setCurrentIndex(idx)
+                    break
+
+        self.update_card.setVisible(True)
+        self._sync_update_busy_state()
+
+    def _on_update_check_done(self, res: updater.UpdateCheckResult) -> None:
+        self._update_checking = False
+        self._render_update_result(res)
+
+    def _on_update_check_failed(self, err: str) -> None:
+        self._update_checking = False
+        self.lbl_update_status.setStyleSheet(f"color: {T.DANGER};")
+        self.lbl_update_status.setText(tr("检查更新失败：{err}", err=err))
+        self._sync_update_busy_state()
+
+    def _on_download_update_clicked(self) -> None:
+        if self._update_downloading or self._update_checking:
+            return
+        asset = self.combo_update_asset.currentData()
+        if not isinstance(asset, updater.ReleaseAsset):
+            return
+        self._update_downloading = True
+        cancel_evt = threading.Event()
+        self._update_cancel_event = cancel_evt
+        self.prog_update.setRange(0, 100)
+        self.prog_update.setValue(0)
+        self.lbl_update_progress.setText(tr("正在连接下载服务器…"))
+        self._sync_update_busy_state()
+
+        signals = self._update_signals
+
+        def _worker():
+            try:
+                path = updater.download_asset(
+                    asset,
+                    progress_cb=lambda done, total: signals.download_progress.emit(int(done), int(total)),
+                    cancel_event=cancel_evt,
+                )
+                signals.download_finished.emit(str(path))
+            except Exception as exc:  # noqa: BLE001
+                signals.download_failed.emit(str(exc))
+
+        threading.Thread(target=_worker, daemon=True, name="ov-update-download").start()
+
+    def _on_cancel_download_clicked(self) -> None:
+        if self._update_cancel_event is not None:
+            self._update_cancel_event.set()
+            self.lbl_update_progress.setText(tr("正在取消下载…"))
+
+    def _on_update_download_progress(self, downloaded: int, total: int) -> None:
+        if total > 0:
+            pct = max(0, min(100, int(round(downloaded * 100.0 / total))))
+            self.prog_update.setRange(0, 100)
+            self.prog_update.setValue(pct)
+            self.lbl_update_progress.setText(
+                f"{_format_bytes(downloaded)} / {_format_bytes(total)} ({pct}%)"
+            )
+        else:
+            self.prog_update.setRange(0, 0)
+            self.lbl_update_progress.setText(_format_bytes(downloaded))
+
+    def _on_update_download_done(self, file_path: str) -> None:
+        self._update_downloading = False
+        self._update_cancel_event = None
+        self._sync_update_busy_state()
+
+        p = Path(file_path)
+        mode = updater.detect_install_mode()
+        can_auto_install = sys.platform == "win32" and (
+            p.suffix.lower() == ".exe" or (p.suffix.lower() == ".zip" and mode == "portable")
+        )
+        if not can_auto_install:
+            ans = QMessageBox.question(
+                self,
+                tr("检查更新"),
+                tr("更新包已下载并校验完成（{name}），是否立即打开所在文件夹？", name=p.name),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                updater.open_updates_folder(p.parent)
+            return
+
+        ans = QMessageBox.question(
+            self,
+            tr("检查更新"),
+            tr("更新包已下载并校验完成（{name}）。\n\n是否立即关闭当前软件并启动更新？", name=p.name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            self.lbl_update_status.setStyleSheet(f"color: {T.SUCCESS_HOVER}; font-weight: 600;")
+            self.lbl_update_status.setText(tr("更新包已保存至：{path}", path=file_path))
+            return
+
+        host = self.parentWidget()
+        if host is not None:
+            if not host.close():
+                return
+        else:
+            self.accept()
+        try:
+            updater.launch_downloaded_update(p)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(None, tr("检查更新"), str(exc))
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def _on_update_download_failed(self, err: str) -> None:
+        self._update_downloading = False
+        self._update_cancel_event = None
+        self._sync_update_busy_state()
+        self.lbl_update_status.setStyleSheet(f"color: {T.DANGER};")
+        self.lbl_update_status.setText(tr("下载更新失败：{err}", err=err))
+
+    def _on_open_releases_page_clicked(self) -> None:
+        url = self._last_update_result.html_url if self._last_update_result is not None else updater.RELEASES_PAGE_URL
+        try:
+            safe_url = updater.validate_github_url(url)
+        except Exception:  # noqa: BLE001
+            safe_url = updater.RELEASES_PAGE_URL
+        QDesktopServices.openUrl(QUrl(safe_url))
+
+    def closeEvent(self, event) -> None:
+        if self._update_cancel_event is not None:
+            self._update_cancel_event.set()
+        super().closeEvent(event)
+
     # ------------------------------------------------------------ 公共方法与数据同步
 
     def open_tab(self, tab_key: str) -> None:
@@ -858,6 +1216,7 @@ class SettingsDialog(QDialog):
         self.chk_confirm_unsaved.setChecked(bool(settings.get("confirm_unsaved_on_close", True)))
         self.chk_watch_files.setChecked(bool(settings.get("auto_detect_file_changes", True)))
         self.chk_startup_disclaimer.setChecked(bool(settings.get("show_startup_disclaimer", True)))
+        self.chk_update_prerelease.setChecked(bool(settings.get("update_include_prerelease", True)))
 
         app_cfg = settings.get("appearance", {})
         app_dict = dict(app_cfg) if isinstance(app_cfg, dict) else {}
@@ -873,7 +1232,7 @@ class SettingsDialog(QDialog):
         self.chk_axes.setChecked(bool(settings.get("show_axes", True)))
         self.chk_nonbonded.setChecked(bool(settings.get("show_nonbonded", False)))
         self.chk_table_coloring.setChecked(bool(settings.get("table_value_coloring", True)))
-        self._select_combo(self.combo_orb_preset, str(settings.get("orbital_classic_preset", "cobalt_coral_glass")))
+        self._select_combo(self.combo_orb_preset, str(settings.get("orbital_classic_preset", "semi_red_blue")))
         raw_oq = str(settings.get("orbital_quality", "medium") or "medium")
         if raw_oq == "ultra":
             raw_oq = "ultra_high"
@@ -919,13 +1278,14 @@ class SettingsDialog(QDialog):
             "confirm_unsaved_on_close": bool(self.chk_confirm_unsaved.isChecked()),
             "auto_detect_file_changes": bool(self.chk_watch_files.isChecked()),
             "show_startup_disclaimer": bool(self.chk_startup_disclaimer.isChecked()),
+            "update_include_prerelease": bool(self.chk_update_prerelease.isChecked()),
             "display_preset": str(self.combo_preset.currentData() or "motong"),
             "mesh_quality": str(self.combo_mesh_quality.currentData() or "high"),
             "bg_color": self._bg_hex,
             "show_axes": bool(self.chk_axes.isChecked()),
             "show_nonbonded": bool(self.chk_nonbonded.isChecked()),
             "table_value_coloring": bool(self.chk_table_coloring.isChecked()),
-            "orbital_classic_preset": str(self.combo_orb_preset.currentData() or "cobalt_coral_glass"),
+            "orbital_classic_preset": str(self.combo_orb_preset.currentData() or "semi_red_blue"),
             "orbital_quality": str(self.combo_orb_quality.currentData() or "medium"),
             "orca_dir": self.edit_orca_dir.text().strip(),
             "wsl_orca_dir": self.edit_wsl_orca_dir.text().strip(),
@@ -1036,6 +1396,7 @@ class SettingsDialog(QDialog):
         self.chk_confirm_unsaved.setChecked(True)
         self.chk_watch_files.setChecked(True)
         self.chk_startup_disclaimer.setChecked(True)
+        self.chk_update_prerelease.setChecked(True)
         self._select_combo(self.combo_preset, "motong")
         self._preset_dirty = True
         self._select_combo(self.combo_mesh_quality, "high")
@@ -1043,7 +1404,7 @@ class SettingsDialog(QDialog):
         self.chk_axes.setChecked(True)
         self.chk_nonbonded.setChecked(False)
         self.chk_table_coloring.setChecked(True)
-        self._select_combo(self.combo_orb_preset, "classic_glossy")
+        self._select_combo(self.combo_orb_preset, "semi_red_blue")
         self._select_combo(self.combo_orb_quality, "medium")
         self._select_combo(self.combo_auto_molden, "molden")
         self.spin_nprocs.setValue(16)
@@ -1065,8 +1426,8 @@ class SettingsDialog(QDialog):
         cur_tab = self._tab_keys[max(0, self.nav.currentRow())]
         snap = self._collect_payload()
         self.setWindowTitle(tr("设置"))
-        for idx, item in enumerate(_NAV_ITEMS):
-            self.nav.item(idx).setText(tr(item.label_zh))
+        for idx, (key, _icon_name) in enumerate(_NAV_ITEMS):
+            self.nav.item(idx).setText(_nav_title(key))
         self.btn_reset.setText(tr("恢复默认设置"))
         self.btn_cancel.setText(tr("取消"))
         self.btn_apply.setText(tr("应用"))
@@ -1081,7 +1442,10 @@ class SettingsDialog(QDialog):
         self.stack.addWidget(self._wrap_scroll(self._build_orca_page()))
         self.stack.addWidget(self._wrap_scroll(self._build_interaction_page()))
         self.stack.addWidget(self._wrap_scroll(self._build_storage_page()))
+        self.stack.addWidget(self._wrap_scroll(self._build_update_page()))
         self._apply_snapshot_to_widgets(snap)
+        if self._last_update_result is not None:
+            self._render_update_result(self._last_update_result)
         self.open_tab(cur_tab)
 
     def _apply_snapshot_to_widgets(self, snap: dict) -> None:
@@ -1096,6 +1460,7 @@ class SettingsDialog(QDialog):
         self.chk_confirm_unsaved.setChecked(snap["confirm_unsaved_on_close"])
         self.chk_watch_files.setChecked(snap["auto_detect_file_changes"])
         self.chk_startup_disclaimer.setChecked(snap["show_startup_disclaimer"])
+        self.chk_update_prerelease.setChecked(bool(snap.get("update_include_prerelease", True)))
         self._select_combo(self.combo_preset, snap["display_preset"])
         self._select_combo(self.combo_mesh_quality, snap["mesh_quality"])
         self._set_bg_hex(snap["bg_color"])

@@ -112,13 +112,21 @@ class StartupDisclaimerTests(unittest.TestCase):
         self.assertFalse(any("本次开机首次启动" in t for t in labels))
         # 不包含底部蓝色注释框
         self.assertEqual([f for f in dlg.findChildren(QFrame) if type(f) is QFrame], [])
-        self.assertIn("Startup Preferences", dlg.windowTitle())
+        self.assertIn("启动显示偏好", dlg.windowTitle())
 
         rbs = dlg.findChildren(QRadioButton)
         self.assertEqual(len(rbs), 4)
-        rb_show, rb_hide, rb_en, rb_zh = rbs
-        self.assertTrue(rb_en.isChecked())
-        self.assertFalse(rb_zh.isChecked())
+        rb_show, rb_hide, rb_zh, rb_en = rbs
+        self.assertTrue(rb_zh.isChecked())
+        self.assertFalse(rb_en.isChecked())
+        self.assertIn("默认", rb_zh.text())
+        self.assertNotIn("默认", rb_en.text())
+
+        rb_en.setChecked(True)
+        QApplication.processEvents()
+        self.assertIn("Startup Preferences", dlg.windowTitle())
+        self.assertEqual(rb_zh.text(), "Simplified Chinese (Default)")
+        self.assertEqual(rb_en.text(), "English")
 
         rb_zh.setChecked(True)
         QApplication.processEvents()
