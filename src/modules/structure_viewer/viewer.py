@@ -342,7 +342,7 @@ class StructureCanvas(SceneCanvas):
         self._last_orbital_surfaces: list = []
         self._orbital_pos_col = (0.96, 0.06, 0.06, 1.0)
         self._orbital_neg_col = (0.06, 0.18, 0.96, 1.0)
-        self._orbital_opacity: float = float(settings.get("orbital_opacity", 0.90))
+        self._orbital_opacity: float = float(settings.get("orbital_opacity", 0.80))
         self._orbital_style: str = str(settings.get("orbital_style", "vmd_semi_rb"))
         self._studio_rig_key: str = "standard"
         self._studio_key_xy: tuple[float, float] = (-0.36, 0.42)

@@ -4,11 +4,11 @@
 
 # OrcaView
 
-所算即所见 —— 兼容 ORCA 3.0 – ORCA 7.0 全版本输出的量子化学可视化、建模与作业工作台
+所算即所见 —— 兼容 ORCA 2.0 – ORCA 7.0 全版本输出的量子化学可视化、建模与作业工作台
 
 <p>
 <a href="https://github.com/supereigen/OrcaView/releases/tag/v1.0.5"><img alt="Release" src="https://img.shields.io/github/v/release/supereigen/OrcaView?include_prereleases&label=release&style=flat-square&color=2563EB"></a>
-<img alt="Compat" src="https://img.shields.io/badge/compat-ORCA%203.0%E2%80%93ORCA%207.0%20%E5%85%A8%E7%89%88%E6%9C%AC-16A34A?style=flat-square">
+<img alt="Compat" src="https://img.shields.io/badge/compat-ORCA%202.0%E2%80%93ORCA%207.0%20%E5%85%A8%E7%89%88%E6%9C%AC-16A34A?style=flat-square">
 <a href="https://github.com/supereigen/OrcaView/issues"><img alt="Stage" src="https://img.shields.io/badge/status-%E5%88%9D%E6%AD%A5%E6%B5%8B%E8%AF%95%20(Pre--release)-D97706?style=flat-square"></a>
 <a href="https://github.com/supereigen/OrcaView/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/supereigen/OrcaView/actions/workflows/ci.yml/badge.svg?branch=main"></a>
 <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-334155?style=flat-square">
@@ -31,10 +31,10 @@
 | 发行包 | 大小 | 说明 |
 | :--- | :---: | :--- |
 | **[ORCA-View-v1.0.5-win64-setup.exe](https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-win64-setup.exe)** | 约 51 MB | 单文件安装程序（推荐），双击启动交互式安装向导（协议确认、安装目录、Windows / WSL ORCA 与 NBO 可选配置及文件关联） |
-| **[ORCA-View-v1.0.5-win64-portable.zip](https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-win64-portable.zip)** | 约 48 MB | 便携免安装压缩包，完整解压后双击 `ORCA-View.exe` 即用（内含 `必读-README.txt`；不含引导配置，使用即默认同意协议与免责声明；如需向导安装请下载上方 `setup.exe`） |
+| **[ORCA-View-v1.0.5-win64-setup.zip](https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-win64-setup.zip)** | 约 49 MB | 安装压缩包，解压后双击 `ORCA-View-Setup.exe` 启动同一交互式安装向导 |
 | **[ORCA-View-v1.0.5-linux64-setup.tar.gz](https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-linux64-setup.tar.gz)** | 约 68 MB | **Linux x86_64** 免解压包，解压后执行 `./setup.sh`（逐页确认许可协议、「ORCA 官方 / 第三方」认知题通过后安装到 `~/.local/opt/orca-view`） |
 
-> 系统要求：Windows 10 / 11 x64 与支持 OpenGL 2.1 的显卡；Linux 需 glibc ≥ 2.35、X11 或 Wayland 桌面会话与 OpenGL 2.1（无独显时自动回退软件渲染），版本演进记录见 [CHANGELOG.md](CHANGELOG.md)。ORCA 程序须由用户自行从官方渠道合法获取；使用便携版即视为您已阅读并默认同意包内 `必读-README.txt` 中的协议与免责声明。
+> 系统要求：Windows 10 / 11 x64 与支持 OpenGL 2.1 的显卡；Linux 需 glibc ≥ 2.35、X11 或 Wayland 桌面会话与 OpenGL 2.1（无独显时自动回退软件渲染）。SHA-256 校验值见该版本 Release 说明，版本演进记录见 [CHANGELOG.md](CHANGELOG.md)。ORCA 程序须由用户自行从官方渠道合法获取。
 
 Linux 安装（安装器内含与 Windows 向导一致的协议确认与 ORCA 第三方属性认知题）：
 
@@ -107,10 +107,10 @@ cd ORCA-View-v1.0.5-linux64-setup && ./setup.sh
 
 ## 支持格式
 
-直接支持打开 `.out` `.log` `.inp` `.xyz` `.molden` / `.molden.input` `.gbw` `.cube` `.hess` `.opt` `.trj` `.cif` `.mol` `.sdf` `.pdb`，以及通过 SMILES / Molfile / SDF / CDXML / CDX 导入 2D 结构式；原生解析 **ORCA 3.0 – ORCA 7.0 全版本输出**；UTF-8（含 BOM）与 PowerShell 重定向生成的 UTF-16（有或无 BOM）输出文件均可自动识别读取。
+直接支持打开 `.out` `.log` `.inp` `.xyz` `.molden` / `.molden.input` `.gbw` `.cube` `.hess` `.opt` `.trj` `.cif` `.mol` `.sdf` `.pdb`，以及通过 SMILES / Molfile / SDF / CDXML / CDX 导入 2D 结构式；原生解析 **ORCA 2.0 – ORCA 7.0 全版本输出**；UTF-8（含 BOM）与 PowerShell 重定向生成的 UTF-16（有或无 BOM）输出文件均可自动识别读取。
 
 <details>
-<summary><b>解析支持范围矩阵（ORCA 3.0 – ORCA 7.0 全版本兼容；6.x/7.0 基于真实输出回归测试，3.x 按手册格式实现）</b></summary>
+<summary><b>解析支持范围矩阵（ORCA 2.0 – ORCA 7.0 全版本兼容；回归数据库逐版实测）</b></summary>
 
 <br>
 
@@ -120,6 +120,8 @@ cd ORCA-View-v1.0.5-linux64-setup && ./setup.sh
 | **6.x 新增实测** | 开壳层 ⟨S²⟩ 自旋污染、CPCM / SMD 隐式溶剂化能量项、CASSCF（含 SA）态能量 / 主组态 / 活性轨道占据数 / 跃迁能 |
 | **按手册格式实现（待补实测样例）** | NEVPT2 各根能量、`$new_job` 多作业分段、SOC 校正吸收谱、ESD 磷光速率常数 |
 | **暂不支持** | 破对称交换耦合 J、零场分裂 ZFS、Mössbauer / EFG、CHELPG / RESP 电荷、QM/MM 分区、MECP、ORCA 6 `.property.txt` / property JSON、`.engrad` |
+
+> 回归实测数据库覆盖 **22 个 ORCA 版本、374 个真实输出样例**：2.6、2.8、2.9.0、2.9.1、3.0.0–3.0.3、4.1.0–4.2.1、5.0.0–5.0.4、6.0.0–6.1.1、7.0.0。
 
 </details>
 
@@ -176,7 +178,7 @@ $env:PYTHONPATH = "src"
 # 全量单元测试（含 tools/release 打包测试与原生 OpenGL 交互回归）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_tests.ps1
 
-# 构建 build\ 免解压目录版，以及 releases\ 下的便携版 portable.zip 与单文件安装程序 setup.exe
+# 构建 build\ 免解压目录版，以及 releases\ 下带安装向导的 setup.exe、setup.zip 与 SHA256SUMS
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 

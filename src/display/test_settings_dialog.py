@@ -77,7 +77,7 @@ class SettingsAndI18nTests(unittest.TestCase):
         emitted = []
         dlg.settings_applied.connect(emitted.append)
 
-        for key in ("general", "display", "orca", "interaction", "storage", "update"):
+        for key in ("general", "display", "orca", "interaction", "storage"):
             dlg.open_tab(key)
             self.assertFalse(dlg.grab().isNull())
 
@@ -209,63 +209,6 @@ class SettingsAndI18nTests(unittest.TestCase):
         with patch("display.settings_dialog.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
             dlg2._on_reset_clicked()
         self.assertEqual(dlg2.slider_triad_scale.value(), 100)
-        self.assertEqual(dlg2.combo_orb_preset.currentData(), "semi_red_blue")
-        self.assertTrue(dlg2.chk_update_prerelease.isChecked())
-
-    def test_update_tab_check_and_download_flow(self):
-        from PySide6.QtWidgets import QMessageBox
-        from core import updater
-
-        fake_asset = updater.ReleaseAsset(
-            name="ORCA-View-v1.0.6-win64-setup.exe",
-            download_url="https://github.com/supereigen/OrcaView/releases/download/v1.0.6/ORCA-View-v1.0.6-win64-setup.exe",
-            size=53000000,
-            sha256="a" * 64,
-        )
-        fake_res = updater.UpdateCheckResult(
-            current_version="1.0.5",
-            latest_version="1.0.6",
-            has_update=True,
-            is_prerelease=True,
-            release_name="OrcaView v1.0.6 (Pre-release)",
-            published_at="2026-12-15T08:00:00Z",
-            notes="- Added feature X",
-            html_url="https://github.com/supereigen/OrcaView/releases/tag/v1.0.6",
-            assets=(fake_asset,),
-            preferred_asset=fake_asset,
-        )
-
-        dlg = SettingsDialog(initial_tab="update")
-        self.addCleanup(dlg.close)
-        self.assertTrue(dlg.chk_update_prerelease.isChecked())
-        dlg.chk_update_prerelease.setChecked(False)
-        payload = dlg._apply_changes()
-        self.assertFalse(payload["update_include_prerelease"])
-        self.assertFalse(settings.get("update_include_prerelease"))
-
-        dlg._on_update_check_done(fake_res)
-        self.assertFalse(dlg.update_card.isHidden())
-        self.assertIn("v1.0.6", dlg.lbl_update_status.text())
-        self.assertEqual(dlg.combo_update_asset.count(), 1)
-        self.assertEqual(dlg.combo_update_asset.currentData(), fake_asset)
-        self.assertIn("Added feature X", dlg.txt_release_notes.toPlainText())
-
-        # 切换语言后仍保留已检查到的更新卡片并完整翻译
-        dlg._select_combo(dlg.combo_lang, "en_US")
-        dlg._apply_changes()
-        self.assertIn("Update available: v1.0.6", dlg.lbl_update_status.text())
-        self.assertFalse(dlg.update_card.isHidden())
-
-        # 下载进度回调与完成弹窗（选择不立即重启，保存路径提示正确）
-        dlg._on_update_download_progress(26500000, 53000000)
-        self.assertEqual(dlg.prog_update.value(), 50)
-        self.assertIn("50%", dlg.lbl_update_progress.text())
-
-        dl_file = Path(self._tmp.name) / fake_asset.name
-        dl_file.write_bytes(b"MZ_STUB")
-        with patch("display.settings_dialog.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
-            dlg._on_update_download_done(str(dl_file))
-        self.assertIn(str(dl_file), dlg.lbl_update_status.text())
 
 
 if __name__ == "__main__":

@@ -76,43 +76,6 @@ class SfxPackerTests(unittest.TestCase):
                     ],
                 )
 
-    def test_portable_zip_with_readme_and_legal_files(self):
-        with tempfile.TemporaryDirectory() as td:
-            bdir = Path(td) / "build"
-            (bdir / "_internal").mkdir(parents=True)
-            (bdir / "ORCA-View.exe").write_bytes(b"MZ_PORTABLE")
-            (bdir / "LICENSE").write_text("MIT License\n", encoding="utf-8")
-            (bdir / "THIRD_PARTY_NOTICES.md").write_text("# Notices\n", encoding="utf-8")
-            (bdir / "_internal" / "VERSION").write_text("1.0.5\n", encoding="utf-8")
-            out_zip = Path(td) / "ORCA-View-v1.0.5-win64-portable.zip"
-            info = pack_sfx.pack_portable_zip(
-                bdir,
-                out_zip,
-                root_folder="ORCA-View-v1.0.5-win64-portable",
-                include_readme=True,
-                version="1.0.5",
-            )
-            self.assertEqual(info["file_count"], 5)
-            readme_entry = f"ORCA-View-v1.0.5-win64-portable/{pack_sfx.PORTABLE_README_NAME}"
-            with zipfile.ZipFile(out_zip) as zf:
-                names = set(zf.namelist())
-                self.assertIn(readme_entry, names)
-                self.assertIn("ORCA-View-v1.0.5-win64-portable/LICENSE", names)
-                self.assertIn("ORCA-View-v1.0.5-win64-portable/THIRD_PARTY_NOTICES.md", names)
-                self.assertIn("ORCA-View-v1.0.5-win64-portable/ORCA-View.exe", names)
-                raw_readme = zf.read(readme_entry)
-                self.assertTrue(raw_readme.startswith(b"\xef\xbb\xbf"), "必读-README.txt 应带 UTF-8 BOM 以便 Windows 记事本正常显示")
-                self.assertIn(b"\r\n", raw_readme)
-                text = raw_readme.decode("utf-8-sig")
-                self.assertIn("v1.0.5", text)
-                self.assertIn("默认同意", text)
-                self.assertIn("免责声明", text)
-                self.assertIn("不包含 Setup 交互式安装向导与首次引导配置流程", text)
-                self.assertIn("ORCA-View-v1.0.5-win64-setup.exe", text)
-                self.assertIn("FACCTs GmbH", text)
-                self.assertIn("hanmy26@mails.tsinghua.edu.cn", text)
-                self.assertIn("ce.hzguan24@gzu.edu.cn", text)
-
     @unittest.skipUnless(sys.platform == "win32", "Windows-only native SFX launcher test")
     def test_sfx_end_to_end_extract_reuse_upgrade_and_tamper(self):
         vcvars = _find_vcvars64()

@@ -338,9 +338,8 @@ _EN_CATALOG = {
     "仅显示三维分子结构，需要查看结果时再手动展开":
         "Show 3D molecular structure only; expand results manually when needed",
     "请选择界面显示语言：": "Choose interface display language:",
-    "简体中文（默认）": "Simplified Chinese (Default)",
+    "English（默认）": "English (Default)",
     "简体中文": "Simplified Chinese",
-    "English": "English",
     "前往设置…": "Open Settings…",
     "三维万向节尺寸": "3D Triad Gizmo Size",
     "调节分子建模模式下三维万向节的屏幕显示大小（默认 100%）":
@@ -356,73 +355,6 @@ _EN_CATALOG = {
     "准备显示…": "Preparing view…",
     "粘贴结构失败：{err}": "Failed to paste structure: {err}",
     "已从剪贴板导入": "Imported from clipboard",
-    # Updater & Settings Update tab
-    "检查更新": "Check for Updates",
-    "版本与更新": "Version & Updates",
-    "便携免安装版": "Portable Edition",
-    "安装程序版": "Installer Edition",
-    "源码运行": "Running from Source",
-    "点击「检查更新」获取 GitHub 上的最新版本与安装包。":
-        "Click \"Check for Updates\" to fetch the latest release and packages from GitHub.",
-    "更新安装包": "Update Package",
-    "一键下载并更新": "Download & Update",
-    "取消下载": "Cancel Download",
-    "前往 Releases 页面": "Open Releases Page",
-    "更新偏好": "Update Preferences",
-    "检查更新时包含内测版（Pre-release）": "Include pre-release builds when checking for updates",
-    "下载安装包时将自动校验文件大小与 SHA-256 哈希，仅从 GitHub 官方发布源获取。":
-        "Downloads are fetched only from official GitHub releases and verified by size and SHA-256 checksum.",
-    "正在检查…": "Checking…",
-    "正在下载…": "Downloading…",
-    "正在连接 GitHub 检查最新版本…": "Connecting to GitHub to check for the latest release…",
-    "暂未查询到可用的发布版本。": "No published releases found.",
-    "发现新版本 {latest}（当前 v{current}）": "Update available: {latest} (current: v{current})",
-    "当前已是最新版本（v{current}）": "You are up to date (v{current})",
-    "内测版": "Pre-release",
-    "暂无更新说明。": "No release notes provided.",
-    "检查更新失败：{err}": "Failed to check for updates: {err}",
-    "正在连接下载服务器…": "Connecting to download server…",
-    "正在取消下载…": "Cancelling download…",
-    "软件更新": "Software Update",
-    "更新包已下载并校验完成（{name}），是否立即打开所在文件夹？":
-        "Update package downloaded and verified ({name}). Open the containing folder now?",
-    "更新包已下载并校验完成（{name}）。\n\n是否立即关闭当前软件并启动更新？":
-        "Update package downloaded and verified ({name}).\n\nClose OrcaView and start the updater now?",
-    "更新包已保存至：{path}": "Update package saved to: {path}",
-    "下载更新失败：{err}": "Failed to download update: {err}",
-    "无效的更新下载地址": "Invalid update download URL",
-    "更新地址必须使用 HTTPS 协议：{url}": "Update URL must use HTTPS: {url}",
-    "拒绝访问非 GitHub 官方域名：{host}": "Refused to access non-GitHub host: {host}",
-    "已取消下载": "Download cancelled",
-    "网络初始化失败（错误码 {code}）": "Network initialization failed (code {code})",
-    "无法连接 GitHub 服务器（错误码 {code}）": "Unable to connect to GitHub (code {code})",
-    "创建请求失败（错误码 {code}）": "Failed to create HTTP request (code {code})",
-    "连接 GitHub 失败（错误码 {code}）": "Failed to connect to GitHub (code {code})",
-    "接收服务器响应失败（错误码 {code}）": "Failed to receive response from server (code {code})",
-    "读取响应状态失败（错误码 {code}）": "Failed to read HTTP status (code {code})",
-    "下载数据中断（错误码 {code}）": "Download stream interrupted (code {code})",
-    "网络请求失败：{err}": "Network request failed: {err}",
-    "服务器返回格式异常": "Unexpected server response format",
-    "GitHub API 请求频率受限，请稍后再试或前往 Releases 页面查看":
-        "GitHub API rate limit exceeded. Please try again later or open the Releases page.",
-    "未找到发布仓库或 Release 信息": "Release repository or release entry not found",
-    "检查更新失败（HTTP {status}）": "Update check failed (HTTP {status})",
-    "解析更新信息失败：{err}": "Failed to parse update metadata: {err}",
-    "非法的安装包文件名：{name}": "Invalid update filename: {name}",
-    "下载安装包失败（HTTP {status}）": "Failed to download package (HTTP {status})",
-    "安装包大小校验失败（期望 {expected} 字节，实际 {actual} 字节）":
-        "Package size mismatch (expected {expected} bytes, got {actual} bytes)",
-    "安装包 SHA-256 校验失败，文件可能已损坏，请重试下载":
-        "Package SHA-256 verification failed. The file may be corrupted; please retry.",
-    "下载的安装包格式无效（非有效的 Windows 可执行文件）":
-        "Downloaded installer is invalid (not a valid Windows executable).",
-    "下载的压缩包已损坏，无法通过 ZIP 完整性检查":
-        "Downloaded archive failed ZIP integrity verification.",
-    "便携更新包缺少 ORCA-View.exe 或 _internal 目录":
-        "Portable update package is missing ORCA-View.exe or _internal directory.",
-    "更新压缩包包含不安全的路径条目：{name}": "Archive contains unsafe path entry: {name}",
-    "更新压缩包包含越界路径：{name}": "Archive contains out-of-bounds path: {name}",
-    "未找到已下载的更新文件：{path}": "Downloaded update file not found: {path}",
 }
 
 # 分析模块词条（按模块分批接入，见 core/i18n_modules.py）

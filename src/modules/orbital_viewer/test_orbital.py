@@ -229,7 +229,7 @@ class PerformanceTests(unittest.TestCase):
     def test_classic_four_styles_and_uhf_prefetch_cap_8(self):
         from modules.orbital_viewer.cache import frontier_prefetch_targets
         from modules.orbital_viewer.molden import Molden, Orbital
-        from modules.orbital_viewer.viewer import CLASSIC_FOUR_STYLES, ISOSURFACE_STYLES
+        from modules.orbital_viewer.viewer import CLASSIC_FOUR_STYLES
 
         self.assertEqual(len(CLASSIC_FOUR_STYLES), 6)
         self.assertEqual(
@@ -243,11 +243,10 @@ class PerformanceTests(unittest.TestCase):
                 "modern_cool",
             ],
         )
-        # 首套默认预设为「半透红蓝」+ 全局默认「陶瓷球棍」骨架（90% 通透亮釉）
+        # 首套默认预设为「半透红蓝」+ 全局默认「陶瓷球棍」骨架（80% 通透亮釉）
         self.assertEqual(CLASSIC_FOUR_STYLES[0]["skeleton"], "motong")
         self.assertEqual(CLASSIC_FOUR_STYLES[0]["style"], "vmd_semi_rb")
-        self.assertAlmostEqual(CLASSIC_FOUR_STYLES[0]["opacity"], 0.90, places=2)
-        self.assertAlmostEqual(ISOSURFACE_STYLES[0]["opacity"], 0.90, places=2)
+        self.assertAlmostEqual(CLASSIC_FOUR_STYLES[0]["opacity"], 0.80, places=2)
         # 开壳层体系（40 α + 40 β）初始预计算严格封顶 8 条，绝不过载
         orbs = [
             Orbital(i, f"{i + 1}a", -1.0 + i * 0.05, 1.0 if i < 20 else 0.0, "Alpha", np.zeros(2, dtype=np.float32))
@@ -520,7 +519,7 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(pnl2.combo_preset.currentData(), "semi_red_blue")
             self.assertEqual(pnl2.combo_isosurface.currentData(), "iso_semi_rb")
             self.assertEqual(pnl2.combo_skeleton.currentData(), "motong")
-            self.assertEqual(pnl2.slider_opacity.value(), 90)
+            self.assertEqual(pnl2.slider_opacity.value(), 80)
 
         # 验证 GTO 精确解析波函数梯度 ∇ψ（覆盖 s/p/d/f 壳层）与中心有限差分一致，且「更多」高级面板信号齐全
         from modules.orbital_viewer.surface import apply_analytical_normals
