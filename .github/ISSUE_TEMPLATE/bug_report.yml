@@ -1,0 +1,47 @@
+name: 问题报告 / Bug report
+description: 报告崩溃、解析错误或显示异常
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述
+      description: 发生了什么？期望的行为是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开文件 …
+        2. 点击 …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ORCA View 版本
+      placeholder: 例如 1.0.0（窗口标题或「关于」中可见）
+    validations:
+      required: true
+  - type: dropdown
+    id: dist
+    attributes:
+      label: 运行方式
+      options:
+        - 单文件 EXE（win64-single.exe）
+        - 便携 ZIP（win64-portable.zip）
+        - 源码运行
+    validations:
+      required: true
+  - type: input
+    id: orca
+    attributes:
+      label: ORCA 版本与计算类型
+      placeholder: 例如 ORCA 6.1.1 · Opt Freq · B3LYP/def2-SVP
+  - type: textarea
+    id: files
+    attributes:
+      label: 最小示例文件或日志
+      description: 如涉及解析问题，请附上脱敏后的最小 .out / .inp / .molden 文件或截图。

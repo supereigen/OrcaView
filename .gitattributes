@@ -1,0 +1,4 @@
+# CC BY 4.0 回归数据按原样保存（不做换行转换）
+tests/data/orca6/*.out -text
+tests/data/orca6/*.inp -text
+tests/data/*.hess -text

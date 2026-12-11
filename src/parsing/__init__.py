@@ -1,0 +1,161 @@
+# -*- coding: utf-8 -*-
+"""parsing —— 解析模块统一入口（四大顶层模块之 1）。
+
+职责（任务书 4.12.2）：
+- 将拖入或 Ctrl+O 打开的任意合法输入文件归置为规范化磁盘 JSON（schema_version=2）；
+- 按任务类型对超长数据（opt/ts/irc、mo、freq、md）自动分片另存；
+- 多文件打开时自动识别「低级别 Opt+Freq + 高级别 SP」热力学组合计算；
+- 全链路提供 progress(percent, stage) 进度回调。
+
+依赖边界：仅依赖 core/、标准库、numpy；绝不 import modules/、display/、file_output/、app/。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import threading
+from typing import Callable
+
+from core import sniff
+from .composite import compute_composite, detect_composite_pairs
+from .formats import parse_cube_meta, parse_inp, parse_molden_meta, parse_xyz, parse_xyz_frames
+from .hess import parse_hess
+from .orca_out import SCHEMA_VERSION, parse_orca_out, quick_peek_orca_out
+from .shards import load_shard, read_cached_sharded_json, write_sharded_json
+from .structure_formats import (
+    STRUCTURE_2D_EXTS,
+    SUPPORTED_STRUCTURE_EXTS,
+    parse_structure_file,
+    parse_structure_text,
+)
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "parse_file",
+    "parse_files",
+    "parse_orca_out",
+    "quick_peek_orca_out",
+    "parse_hess",
+    "parse_xyz",
+    "parse_xyz_frames",
+    "parse_structure_file",
+    "parse_structure_text",
+    "SUPPORTED_STRUCTURE_EXTS",
+    "STRUCTURE_2D_EXTS",
+    "parse_inp",
+    "parse_molden_meta",
+    "parse_cube_meta",
+    "load_shard",
+    "read_cached_sharded_json",
+    "write_sharded_json",
+    "detect_composite_pairs",
+    "compute_composite",
+]
+
+
+def parse_file(path: str | Path, *, output_dir: str | Path | None = None,
+               write_json: bool = True,
+               async_write: bool = False,
+               use_cache: bool = True,
+               progress: Callable[[int, str], None] | None = None) -> dict:
+    """解析任意合法输入文件并可选归置分片 JSON 到磁盘（命中 mtime/size 缓存时 <20 ms 秒回）。"""
+    p = Path(path)
+    if use_cache:
+        cached = read_cached_sharded_json(p, schema_version=SCHEMA_VERSION, output_dir=output_dir)
+        if cached is not None:
+            if progress:
+                progress(100, "解析完成（缓存命中）")
+            return cached
+
+    if progress:
+        progress(5, f"识别文件类型：{p.name}")
+    kind = sniff.sniff(str(p))
+
+    if kind == sniff.KIND_ORCA_OUT:
+        doc = parse_orca_out(p, progress=progress)
+    elif kind == sniff.KIND_ORCA_HESS:
+        if progress:
+            progress(40, "解析 ORCA Hessian 文件")
+        doc = parse_hess(p)
+    elif kind == sniff.KIND_ORCA_INP:
+        if progress:
+            progress(40, "解析 ORCA 输入文件")
+        doc = parse_inp(p)
+    elif kind == sniff.KIND_MOLDEN:
+        if progress:
+            progress(40, "解析 Molden 轨道元数据")
+        doc = parse_molden_meta(p)
+    elif kind == sniff.KIND_CUBE:
+        if progress:
+            progress(40, "解析 Gaussian .cube 格点")
+        doc = parse_cube_meta(p)
+    elif kind == sniff.KIND_STRUCTURE_XYZ:
+        if progress:
+            progress(40, "解析分子结构 / 轨迹")
+        doc = parse_xyz(p)
+    elif kind == sniff.KIND_GBW:
+        doc = {
+            "schema_version": SCHEMA_VERSION,
+            "source_path": str(p),
+            "source_file": p.name,
+            "file_kind": sniff.KIND_GBW,
+            "n_atoms": 0,
+            "geometry": [],
+            "frames": [],
+            "task": "gbw",
+        }
+    else:
+        raise ValueError(f"无法识别为合法的量子化学输入/结构文件：{p.name}")
+
+    if write_json:
+        if async_write:
+            doc_snap = dict(doc)
+
+            def _bg_write():
+                try:
+                    write_sharded_json(doc_snap, p, output_dir=output_dir)
+                except OSError:
+                    pass
+
+            threading.Thread(target=_bg_write, name="ParsingShardWriter", daemon=True).start()
+        else:
+            if progress:
+                progress(90, "归置磁盘 JSON 与任务分片")
+            try:
+                write_sharded_json(doc, p, output_dir=output_dir)
+            except OSError:
+                pass  # 只读目录允许退化为纯内存解析
+
+    if progress:
+        progress(100, "解析完成")
+    return doc
+
+
+def parse_files(paths: list[str | Path], *, output_dir: str | Path | None = None,
+                write_json: bool = True,
+                progress: Callable[[int, str], None] | None = None) -> dict:
+    """批量解析多个文件并自动识别热力学组合计算配对。"""
+    docs: list[dict] = []
+    errors: list[dict] = []
+    total = max(1, len(paths))
+    for idx, p in enumerate(paths):
+        def _sub_prog(pct: int, stage: str, i: int = idx):
+            if progress:
+                overall = int(((i + pct / 100.0) / total) * 90)
+                progress(overall, f"[{i + 1}/{total}] {stage}")
+
+        try:
+            docs.append(parse_file(p, output_dir=output_dir, write_json=write_json,
+                                   progress=_sub_prog))
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"path": str(p), "error": str(exc)})
+
+    if progress:
+        progress(95, "检测多文件热力学组合计算配对")
+    pairs = detect_composite_pairs(docs)
+    if progress:
+        progress(100, "全部文件解析完成")
+    return {
+        "documents": docs,
+        "composite_pairs": pairs,
+        "errors": errors,
+    }

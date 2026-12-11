@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      QT_OPENGL: software
+      PYTHONUTF8: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies (pinned)
+        run: python -m pip install -r requirements.txt -c constraints.txt
+
+      - name: Architecture check
+        run: python tools/check_arch.py
+
+      - name: Unit tests (headless)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_tests.ps1 -SkipNative
+
+  build:
+    # 发版标签与手动触发时构建便携版并做冒烟检查（不编译单文件 SFX，免 MSVC）
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies (pinned)
+        run: python -m pip install -r requirements.txt -c constraints.txt
+
+      - name: Build portable package
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Python python -NoSingle
+
+      - name: Smoke check artifacts
+        shell: powershell
+        run: |
+          if (-not (Test-Path build\ORCA-View.exe)) { throw "missing build\ORCA-View.exe" }
+          foreach ($f in @("build\LICENSE", "build\THIRD_PARTY_NOTICES.md", "build\_internal\licenses\LGPL-3.0.txt",
+                           "build\_internal\vendor\orcaview\forcefield\ov_ff.dll",
+                           "build\_internal\vendor\orcaview\iso_native\ov_iso.dll")) {
+            if (-not (Test-Path $f)) { throw "missing $f" }
+          }
+          Get-ChildItem releases
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: orca-view-portable
+          path: releases/*.zip
