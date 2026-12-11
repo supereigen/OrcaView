@@ -31,10 +31,10 @@
 | 发行包 | 大小 | 说明 |
 | :--- | :---: | :--- |
 | **[ORCA-View-v1.0.5-win64-setup.exe](https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-win64-setup.exe)** | 约 51 MB | 单文件安装程序（推荐），双击启动交互式安装向导（协议确认、安装目录、Windows / WSL ORCA 与 NBO 可选配置及文件关联） |
-| **[ORCA-View-v1.0.5-win64-setup.zip](https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-win64-setup.zip)** | 约 49 MB | 安装压缩包，解压后双击 `ORCA-View-Setup.exe` 启动同一交互式安装向导 |
+| **[ORCA-View-v1.0.5-win64-portable.zip](https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-win64-portable.zip)** | 约 48 MB | 便携免安装压缩包，完整解压后双击 `ORCA-View.exe` 即用（内含 `必读-README.txt`；不含引导配置，使用即默认同意协议与免责声明；如需向导安装请下载上方 `setup.exe`） |
 | **[ORCA-View-v1.0.5-linux64-setup.tar.gz](https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-linux64-setup.tar.gz)** | 约 68 MB | **Linux x86_64** 免解压包，解压后执行 `./setup.sh`（逐页确认许可协议、「ORCA 官方 / 第三方」认知题通过后安装到 `~/.local/opt/orca-view`） |
 
-> 系统要求：Windows 10 / 11 x64 与支持 OpenGL 2.1 的显卡；Linux 需 glibc ≥ 2.35、X11 或 Wayland 桌面会话与 OpenGL 2.1（无独显时自动回退软件渲染）。SHA-256 校验值见该版本 Release 说明，版本演进记录见 [CHANGELOG.md](CHANGELOG.md)。ORCA 程序须由用户自行从官方渠道合法获取。
+> 系统要求：Windows 10 / 11 x64 与支持 OpenGL 2.1 的显卡；Linux 需 glibc ≥ 2.35、X11 或 Wayland 桌面会话与 OpenGL 2.1（无独显时自动回退软件渲染），版本演进记录见 [CHANGELOG.md](CHANGELOG.md)。ORCA 程序须由用户自行从官方渠道合法获取；使用便携版即视为您已阅读并默认同意包内 `必读-README.txt` 中的协议与免责声明。
 
 Linux 安装（安装器内含与 Windows 向导一致的协议确认与 ORCA 第三方属性认知题）：
 
@@ -178,7 +178,7 @@ $env:PYTHONPATH = "src"
 # 全量单元测试（含 tools/release 打包测试与原生 OpenGL 交互回归）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_tests.ps1
 
-# 构建 build\ 免解压目录版，以及 releases\ 下带安装向导的 setup.exe、setup.zip 与 SHA256SUMS
+# 构建 build\ 免解压目录版，以及 releases\ 下的便携版 portable.zip 与单文件安装程序 setup.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 

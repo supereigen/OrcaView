@@ -6,9 +6,9 @@
 #   1. PyInstaller 与原生 SFX 启动器中间编译缓存统一置于临时目录 _tmp_pyi_work，完成后自动删除，绝不污染 build/。
 #   2. build\ 根目录仅存放唯一可运行免解压版本（build\ORCA-View.exe + build\_internal\，Medium 完整性），
 #      不再在 dist\ORCA-View\ 保留冗余拷贝，亦不嵌套多版本子目录。
-#   3. releases\ 输出两种发版安装包（已加入 .gitignore，不入库，文件名均包含 setup）：
-#        - releases\ORCA-View-v<VERSION>-win64-setup.zip  含交互式安装程序（ORCA-View-Setup.exe + _payload\）的压缩包
-#        - releases\ORCA-View-v<VERSION>-win64-setup.exe  单文件自解压安装程序（启动交互式安装向导）
+#   3. releases\ 输出两种发版包（已加入 .gitignore，不入库）：
+#        - releases\ORCA-View-v<VERSION>-win64-portable.zip  便携免安装压缩包（含 ORCA-View.exe + _internal\ + 必读-README.txt + LICENSE + THIRD_PARTY_NOTICES.md）
+#        - releases\ORCA-View-v<VERSION>-win64-setup.exe     单文件自解压安装程序（启动交互式安装向导）
 #   4. 版本号单一真源为根目录 VERSION，自动注入应用运行期与 Windows EXE 资源元数据。
 
 param(
@@ -98,6 +98,7 @@ $hiddenImports = @(
   'core.orca_scheduler',
   'core.logs',
   'core.textio',
+  'core.updater',
   'core.i18n_modules',
   'modules.structure_editor.viewer',
   'modules.structure_editor.dialogs',
@@ -227,7 +228,7 @@ $v2 = if ($parts.Count -ge 3 -and $parts[2] -match '^\d+$') { [int]$parts[2] } e
 $v3 = if ($parts.Count -ge 4 -and $parts[3] -match '^\d+$') { [int]$parts[3] } else { 0 }
 
 $releasesDir = Join-Path $PSScriptRoot "releases"
-$portableZipOut = Join-Path $releasesDir "ORCA-View-v$verStr-win64-setup.zip"
+$portableZipOut = Join-Path $releasesDir "ORCA-View-v$verStr-win64-portable.zip"
 $singleExeOut = Join-Path $releasesDir "ORCA-View-v$verStr-win64-setup.exe"
 
 # 清理可能残留的旧临时工作目录与 dist/ 中过期的多版本目录/单文件 exe
@@ -558,13 +559,25 @@ coll = COLLECT(
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot $legal) -Destination $buildOut -Force
         }
 
-        # 恢复完整 PATH 以编译原生安装包装器与 SFX 启动器并封装双模安装发版包
+        # 恢复完整 PATH 以生成便携压缩包与（按需）编译原生 SFX 安装启动器
         $env:Path = $previousPath
 
-        if ($wantPortableZip -or $wantSingleSfx) {
+        if ($wantPortableZip) {
+            Write-Host "== packing portable ZIP (with 必读-README.txt & legal notices) =="
+            & $pythonPath (Join-Path $PSScriptRoot "tools\release\pack_sfx.py") zip `
+                --build-dir "$buildOut" `
+                --out "$portableZipOut" `
+                --root-folder "ORCA-View-v$verStr-win64-portable" `
+                --version "$verStr" `
+                --with-readme
+            if ($LASTEXITCODE -ne 0) { throw "Portable ZIP packaging failed (exit $LASTEXITCODE)" }
+            $builtZip = $portableZipOut
+        }
+
+        if ($wantSingleSfx) {
             $vcvars = Find-VcVars64
             if (-not $vcvars) {
-                throw "未找到 Visual Studio 2022 (vcvars64.bat)，无法编译原生安装程序包装器/SFX 启动器。"
+                throw "未找到 Visual Studio 2022 (vcvars64.bat)，无法编译原生 SFX 安装启动器。"
             }
             $sfxWork = Join-Path $workDir "sfx_build"
             New-Item -ItemType Directory -Force -Path $sfxWork | Out-Null
@@ -573,85 +586,20 @@ coll = COLLECT(
             $manEsc = $sfxManifest.Replace('\', '\\')
             $icoLine = if ($hasIcon) { "1 ICON `"$icoEsc`"" } else { "" }
 
-            if ($wantPortableZip) {
-                Write-Host "== compiling native ORCA-View-Setup.exe wrapper & packing Setup ZIP =="
-                $wrapCpp = Join-Path $PSScriptRoot "tools\release\sfx_launcher\setup_wrapper.cpp"
-                $wrapRc = Join-Path $sfxWork "setup_wrapper.rc"
-                $wrapRes = Join-Path $sfxWork "setup_wrapper.res"
-                $wrapExe = Join-Path $sfxWork "ORCA-View-Setup.exe"
-                $wrapRcBody = @"
-#include <winver.h>
-$icoLine
-1 24 "$manEsc"
-
-VS_VERSION_INFO VERSIONINFO
- FILEVERSION $v0,$v1,$v2,$v3
- PRODUCTVERSION $v0,$v1,$v2,$v3
- FILEFLAGSMASK 0x3fL
- FILEFLAGS 0x0L
- FILEOS VOS_NT_WINDOWS32
- FILETYPE VFT_APP
- FILESUBTYPE 0x0L
-BEGIN
-    BLOCK "StringFileInfo"
-    BEGIN
-        BLOCK "040904b0"
-        BEGIN
-            VALUE "CompanyName", "ORCA View Open Source Contributors\0"
-            VALUE "FileDescription", "ORCA View Setup Wizard\0"
-            VALUE "FileVersion", "$v0.$v1.$v2.$v3\0"
-            VALUE "InternalName", "ORCA-View-Setup\0"
-            VALUE "LegalCopyright", "Copyright (c) 2026 ORCA View Contributors. MIT License.\0"
-            VALUE "OriginalFilename", "ORCA-View-Setup.exe\0"
-            VALUE "ProductName", "ORCA View\0"
-            VALUE "ProductVersion", "$verStr\0"
-        END
-    END
-    BLOCK "VarFileInfo"
-    BEGIN
-        VALUE "Translation", 0x409, 1200
-    END
-END
-"@
-                Set-Content -Path $wrapRc -Value $wrapRcBody -Encoding Unicode
-                $wrapBat = Join-Path $sfxWork "build_setup_wrapper.bat"
-                $wrapBatBody = @"
-@echo off
-chcp 65001 >nul
-call "$vcvars" >nul || exit /b 1
-rc /nologo /fo "$wrapRes" "$wrapRc" || exit /b 1
-cl /nologo /utf-8 /O2 /MT /std:c++20 /EHsc /W4 /WX /DUNICODE /D_UNICODE "$wrapCpp" "$wrapRes" /Fe:"$wrapExe" /Fo:"$sfxWork\\" /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF user32.lib || exit /b 1
-"@
-                [System.IO.File]::WriteAllText($wrapBat, $wrapBatBody, (New-Object System.Text.UTF8Encoding($false)))
-                $wOut = & cmd.exe /c "`"$wrapBat`"" 2>&1
-                if ($LASTEXITCODE -ne 0 -or -not (Test-Path $wrapExe)) {
-                    Write-Host ($wOut -join "`n")
-                    throw "Native Setup wrapper compile failed (exit $LASTEXITCODE)"
-                }
-                & $pythonPath (Join-Path $PSScriptRoot "tools\release\pack_sfx.py") setup-zip `
-                    --build-dir "$buildOut" `
-                    --setup-exe "$wrapExe" `
-                    --out "$portableZipOut" `
-                    --root-folder "ORCA-View-v$verStr-Setup"
-                if ($LASTEXITCODE -ne 0) { throw "Setup ZIP packaging failed (exit $LASTEXITCODE)" }
-                $builtZip = $portableZipOut
+            $sfxAppExe = Join-Path $workDir "$appName\ORCA-View-app.exe"
+            if (-not (Test-Path $sfxAppExe)) {
+                $hitApp = Get-ChildItem -Path $workDir -Recurse -Filter "ORCA-View-app.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($hitApp) { $sfxAppExe = $hitApp.FullName }
             }
-
-            if ($wantSingleSfx) {
-                $sfxAppExe = Join-Path $workDir "$appName\ORCA-View-app.exe"
-                if (-not (Test-Path $sfxAppExe)) {
-                    $hitApp = Get-ChildItem -Path $workDir -Recurse -Filter "ORCA-View-app.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-                    if ($hitApp) { $sfxAppExe = $hitApp.FullName }
-                }
-                if (-not (Test-Path $sfxAppExe)) {
-                    throw "Missing embedded SFX app binary: $sfxAppExe"
-                }
-                Write-Host "== compiling native Win32 Setup SFX stub (MSVC C++20 /MT) =="
-                $rcPath = Join-Path $sfxWork "sfx_launcher.rc"
-                $resPath = Join-Path $sfxWork "sfx_launcher.res"
-                $stubExe = Join-Path $sfxWork "sfx_setup_stub.exe"
-                $sfxCpp = Join-Path $PSScriptRoot "tools\release\sfx_launcher\sfx_launcher.cpp"
-                $rcBody = @"
+            if (-not (Test-Path $sfxAppExe)) {
+                throw "Missing embedded SFX app binary: $sfxAppExe"
+            }
+            Write-Host "== compiling native Win32 Setup SFX stub (MSVC C++20 /MT) =="
+            $rcPath = Join-Path $sfxWork "sfx_launcher.rc"
+            $resPath = Join-Path $sfxWork "sfx_launcher.res"
+            $stubExe = Join-Path $sfxWork "sfx_setup_stub.exe"
+            $sfxCpp = Join-Path $PSScriptRoot "tools\release\sfx_launcher\sfx_launcher.cpp"
+            $rcBody = @"
 #include <winver.h>
 $icoLine
 1 24 "$manEsc"
@@ -685,34 +633,33 @@ BEGIN
     END
 END
 "@
-                Set-Content -Path $rcPath -Value $rcBody -Encoding Unicode
-                $compileBat = Join-Path $sfxWork "build_stub.bat"
-                $batBody = @"
+            Set-Content -Path $rcPath -Value $rcBody -Encoding Unicode
+            $compileBat = Join-Path $sfxWork "build_stub.bat"
+            $batBody = @"
 @echo off
 chcp 65001 >nul
 call "$vcvars" >nul || exit /b 1
 rc /nologo /fo "$resPath" "$rcPath" || exit /b 1
 cl /nologo /utf-8 /O2 /MT /std:c++20 /EHsc /W4 /WX /DUNICODE /D_UNICODE /DORCA_VIEW_SFX_SETUP_MODE "$sfxCpp" "$resPath" /Fe:"$stubExe" /Fo:"$sfxWork\\" /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF || exit /b 1
 "@
-                [System.IO.File]::WriteAllText($compileBat, $batBody, (New-Object System.Text.UTF8Encoding($false)))
-                $cOut = & cmd.exe /c "`"$compileBat`"" 2>&1
-                if ($LASTEXITCODE -ne 0 -or -not (Test-Path $stubExe)) {
-                    Write-Host ($cOut -join "`n")
-                    throw "Native Setup SFX stub compile failed (exit $LASTEXITCODE)"
-                }
-
-                Write-Host "== packing single-EXE Setup installer (LZMS chunked) =="
-                & $pythonPath (Join-Path $PSScriptRoot "tools\release\pack_sfx.py") sfx `
-                    --stub "$stubExe" `
-                    --internal (Join-Path $buildOut "_internal") `
-                    --app-exe "$sfxAppExe" `
-                    --install-exe "$finalExe" `
-                    --out "$singleExeOut" `
-                    --alg lzms `
-                    --chunk-mb 16
-                if ($LASTEXITCODE -ne 0) { throw "Single-EXE Setup SFX packaging failed (exit $LASTEXITCODE)" }
-                $builtSingle = $singleExeOut
+            [System.IO.File]::WriteAllText($compileBat, $batBody, (New-Object System.Text.UTF8Encoding($false)))
+            $cOut = & cmd.exe /c "`"$compileBat`"" 2>&1
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $stubExe)) {
+                Write-Host ($cOut -join "`n")
+                throw "Native Setup SFX stub compile failed (exit $LASTEXITCODE)"
             }
+
+            Write-Host "== packing single-EXE Setup installer (LZMS chunked) =="
+            & $pythonPath (Join-Path $PSScriptRoot "tools\release\pack_sfx.py") sfx `
+                --stub "$stubExe" `
+                --internal (Join-Path $buildOut "_internal") `
+                --app-exe "$sfxAppExe" `
+                --install-exe "$finalExe" `
+                --out "$singleExeOut" `
+                --alg lzms `
+                --chunk-mb 16
+            if ($LASTEXITCODE -ne 0) { throw "Single-EXE Setup SFX packaging failed (exit $LASTEXITCODE)" }
+            $builtSingle = $singleExeOut
         }
     }
 } finally {
@@ -724,16 +671,6 @@ cl /nologo /utf-8 /O2 /MT /std:c++20 /EHsc /W4 /WX /DUNICODE /D_UNICODE /DORCA_V
 
 Write-Host "OK"
 Write-Host ""
-# 发版校验值：releases\SHA256SUMS-v<VERSION>.txt
-$sumTargets = @(@($builtZip, $builtSingle) | Where-Object { $_ -and (Test-Path $_) })
-if ($sumTargets.Count -gt 0) {
-    $sumFile = Join-Path (Split-Path $sumTargets[0] -Parent) "SHA256SUMS-v$verStr.txt"
-    $sumLines = foreach ($t in $sumTargets) {
-        "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 -LiteralPath $t).Hash.ToLower(), (Split-Path $t -Leaf)
-    }
-    [System.IO.File]::WriteAllLines($sumFile, $sumLines, (New-Object System.Text.UTF8Encoding($false)))
-    Write-Host "SHA256SUMS: $sumFile"
-}
 Write-Host "== artifacts =="
 if (Test-Path $finalExe) {
     $sz = (Get-Item $finalExe).Length
@@ -744,7 +681,7 @@ if (Test-Path $finalExe) {
     }
     if ($builtZip -and (Test-Path $builtZip)) {
         $zsz = (Get-Item $builtZip).Length
-        Write-Host ("  {0}  {1:N1} MB（安装压缩包版，内含 ORCA-View-Setup.exe）" -f $builtZip, ($zsz / 1MB))
+        Write-Host ("  {0}  {1:N1} MB（便携免安装压缩包，内含 ORCA-View.exe、_internal\ 与 必读-README.txt）" -f $builtZip, ($zsz / 1MB))
     }
     if ($builtSingle -and (Test-Path $builtSingle)) {
         $ssz = (Get-Item $builtSingle).Length

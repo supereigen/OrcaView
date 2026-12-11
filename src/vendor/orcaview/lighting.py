@@ -1664,7 +1664,7 @@ class _IndexedOrbitalCompoundVisual(CompoundVisual):
         self,
         *,
         base_color: tuple[float, float, float, float] = (0.85, 0.18, 0.22, 1.0),
-        opacity: float = 0.80,
+        opacity: float = 0.90,
         style: str = "vmd_semi_rb",
         order: int = 5,
     ):

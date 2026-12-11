@@ -368,6 +368,15 @@ def draw_line_icon(name: str, size: int = T.ICON_SIZE, color: str = T.TEXT_2) ->
         p.drawLine(QPointF(6.5, 17.5), QPointF(14.5, 9.5))
         p.drawArc(QRectF(12.5, 4.0, 7.5, 7.5), 40 * 16, 260 * 16)
 
+    elif name == "refresh":
+        p.drawArc(QRectF(4.5, 4.5, 15.0, 15.0), 30 * 16, 130 * 16)
+        p.drawArc(QRectF(4.5, 4.5, 15.0, 15.0), 210 * 16, 130 * 16)
+        # 顶部右侧与底部左侧箭头
+        p.drawLine(QPointF(18.8, 5.2), QPointF(18.6, 8.6))
+        p.drawLine(QPointF(18.8, 8.6), QPointF(15.4, 8.2))
+        p.drawLine(QPointF(5.2, 18.8), QPointF(5.4, 15.4))
+        p.drawLine(QPointF(5.2, 15.4), QPointF(8.6, 15.8))
+
     p.end()
     return QIcon(pm)
 

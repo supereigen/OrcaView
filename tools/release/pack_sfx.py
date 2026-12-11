@@ -24,6 +24,7 @@ ALG_LZMS = 5
 MAX_CHUNK_BYTES = 64 * 1024 * 1024
 MAX_ARCHIVE_FILES = 100000
 DEFAULT_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB raw per chunk (parallel LZMS + low extraction RAM)
+PORTABLE_README_NAME = "必读-README.txt"
 
 _RESERVED_DOS = {
     "CON", "PRN", "AUX", "NUL",
@@ -210,12 +211,110 @@ def pack_sfx_exe(
     }
 
 
+def render_portable_readme(version: str = "") -> str:
+    """生成便携免安装压缩包根目录的必读说明与完整法律免责声明（CRLF 换行）。"""
+    ver_clean = (version or "").strip().lstrip("vV")
+    ver_tag = f"v{ver_clean}" if ver_clean else "当前版本"
+    setup_name = (
+        f"ORCA-View-v{ver_clean}-win64-setup.exe"
+        if ver_clean
+        else "ORCA-View-v<版本>-win64-setup.exe"
+    )
+    lines = [
+        f"OrcaView {ver_tag} 便携版（免安装）—— 必读说明与免责声明 (README)",
+        "=" * 72,
+        "",
+        "【重要提示：使用本版本即视为您默认同意以下全部协议，并已仔细阅读且完全理解免责声明】",
+        "",
+        "一、使用前必读：协议默认同意声明",
+        "1. 您解压、复制、运行或以任何方式使用本便携版软件，即视为您已仔细阅读、充分理解并默认同意",
+        "   本软件的全部开源许可协议（MIT License 与随包附带的 THIRD_PARTY_NOTICES.md 第三方",
+        "   开源组件许可条款）以及下文第四节所述的完整法律免责声明。",
+        "2. 如您不同意本说明及上述许可/免责条款中的任何内容，请立即停止使用，并彻底删除本压缩包及",
+        "   已解压的全部文件。",
+        "",
+        "二、无安装向导与引导配置声明（便携版与 Setup 安装程序的区别）",
+        "1. 本压缩包为纯便携免安装发行版，不包含 Setup 交互式安装向导与首次引导配置流程，因此不会",
+        "   自动执行以下原本由 Setup 安装程序完成的配置项目：",
+        "   - 不会交互式引导选择系统安装目录，也不会创建桌面快捷方式、开始菜单快捷方式、用户 PATH",
+        "     环境变量或 Windows「设置 -> 应用」卸载注册项；",
+        "   - 不会在安装阶段自动探测或引导配置本机 Windows ORCA 路径、WSL ORCA 路径、NBO 路径",
+        "     以及默认计算核数 / 单核内存参数；",
+        "   - 不会自动注册 .out / .inp / .xyz / .molden / .cube / .gbw / .hess / .cif / .mol /",
+        "     .sdf 等量子化学与分子结构文件类型的默认双击打开关联。",
+        f"2. 如果您需要上述交互式引导安装、环境路径向导配置、快捷方式创建或文件类型关联功能，请前往",
+        f"   Release 页面下载并运行单文件安装程序：{setup_name}",
+        "   下载地址：https://github.com/supereigen/OrcaView/releases",
+        "3. 若继续使用便携版，您可在启动 ORCA-View.exe 后，通过主界面顶栏「设置」自行手动配置",
+        "   ORCA / WSL / NBO 路径与默认计算参数。",
+        "",
+        "三、便携版使用说明",
+        "1. 请先将本压缩包完整解压至任意本地非临时文件夹，再进入目录双击 ORCA-View.exe 启动。",
+        "   切勿直接在压缩软件预览窗口中双击运行，亦勿将 ORCA-View.exe 单独移出 _internal 所在目录。",
+        "2. 系统要求：Windows 10 / 11 x64 与支持 OpenGL 2.1 的显卡。",
+        "3. 许可证文件：本目录随附 LICENSE、THIRD_PARTY_NOTICES.md，第三方许可证全文位于 _internal\\licenses\\。",
+        "",
+        "四、开源软件许可与完整法律免责声明",
+        "1. 软件性质与免费开源声明：",
+        "   - OrcaView（下称“本软件”）是由 Mengyang Han（@WilliamWhite080808，Tsinghua University）与",
+        "     Haozong Guan（@supereigen，Guizhou University）共同发起并维护的完全免费、非商业性质的",
+        "     开源桌面软件项目（源码仓库：https://github.com/supereigen/OrcaView）。",
+        "   - 本软件依据 MIT 开源许可证（MIT License）向公众开放，允许个人、高校、科研机构及企业在",
+        "     遵守 MIT 协议与第三方组件许可条款的前提下自由下载、使用、学习与二次开发，不收取任何",
+        "     许可费或订阅费。作者所在院校名称仅作开发者个人身份识别用途，不代表相关院校或单位的",
+        "     官方立场或背书。",
+        "2. 与 ORCA 官方无任何隶属或合作关系之声明：",
+        "   - 本软件系完全独立的第三方开源可视化与辅助分析工具，与 FACCTs GmbH、德国马克斯·普朗克",
+        "     煤炭研究所（Max-Planck-Institut für Kohlenforschung, MPI-KOFO）以及 ORCA 官方开发团队",
+        "     不存在任何形式的隶属、代理、授权、赞助、联合研发、商业合作或官方背书关系。",
+        "   - 本软件中提及的“ORCA”及相关文件格式名称仅用于描述本软件所兼容解析的量子化学输入/输出",
+        "     文本格式，其商标、著作权及其他知识产权均归其各自合法权利人所有。",
+        "   - 本软件不包含、不捆绑、不内置、亦不以任何形式分发 ORCA 主程序（orca / orca_2mkl /",
+        "     orca_plot 等）、动态链接库、基组专有数据或任何受专有许可限制的 ORCA 官方文件。如需调用",
+        "     ORCA 进行计算或波函数转换，用户须自行从 ORCA 官方渠道合法注册、下载并严格遵守 ORCA",
+        "     最终用户许可协议（EULA）。",
+        "3. 科研数据准确性与责任限制（“按现状”提供）：",
+        "   - 本软件及所有可视化渲染、分子建模、光谱拟合、轨道/静电势等值面与热力学分析结果均按“现状”",
+        "     （AS IS）提供，不附带任何明示或默示担保（包括但不限于适销性、特定用途适用性及无缺陷保证）。",
+        "   - 量子化学计算与科研论文发表对数值精度要求极高，用户在使用本软件处理或呈现任何科研数据、",
+        "     图表、分子坐标及热力学量前，须自行对照原始输出文件及权威计算程序进行独立复核与验证。",
+        "   - 在适用法律允许的最大范围内，无论基于合同、侵权（含过失）或其他法律理论，开发者及项目",
+        "     贡献者均不对因使用或无法使用本软件而导致的任何直接、间接、附带、特殊或后果性损失承担责任。",
+        "4. 知识产权、本地离线隐私与反馈沟通：",
+        "   - 本软件为纯本地离线运行的桌面工具，不会主动收集、上传或向任何第三方传输用户的分子结构、",
+        "     计算结果或个人隐私数据。",
+        "   - 若任何个人、组织或权利人认为本软件的名称、图标、代码、文档或任何内容涉嫌侵犯著作权、",
+        "     商标权或其他合法权益，或存在合规争议，请及时通过下方邮箱或 GitHub Issues 与我们联系并附",
+        "     相关说明，我们将在核实后的第一时间予以核实处理。",
+        "",
+        "联系开发者：",
+        "  Mengyang Han (@WilliamWhite080808) — hanmy26@mails.tsinghua.edu.cn",
+        "  Haozong Guan (@supereigen)         — ce.hzguan24@gzu.edu.cn",
+        "  GitHub Issues                      — https://github.com/supereigen/OrcaView/issues",
+        "",
+        "Disclaimer (EN):",
+        "  By extracting or running this portable build of OrcaView, you agree to the MIT License,",
+        "  THIRD_PARTY_NOTICES.md, and all terms stated above. This portable archive omits the",
+        f"  guided Setup wizard; download {setup_name} if you need guided installation,",
+        "  path configuration, shortcuts, or file associations. OrcaView is an independent open-source",
+        "  project and is NOT affiliated with, endorsed by, or sponsored by FACCTs GmbH, the",
+        "  Max-Planck-Institut für Kohlenforschung, or the official ORCA development team. It does NOT",
+        "  bundle or distribute any ORCA binaries or proprietary files. Provided AS IS; always verify",
+        "  all scientific results independently prior to publication.",
+        "",
+    ]
+    return "\r\n".join(lines)
+
+
 def pack_portable_zip(
     build_dir: Path,
     out_zip: Path,
     *,
     root_folder: str = "ORCA-View",
     compresslevel: int = 6,
+    include_readme: bool = False,
+    version: str = "",
+    readme_name: str = PORTABLE_README_NAME,
 ) -> dict[str, int | str]:
     """将免解压目录版（build/ORCA-View.exe + build/_internal/）打包为便携 ZIP 压缩包。"""
     if "/" in root_folder or "\\" in root_folder:
@@ -235,6 +334,16 @@ def pack_portable_zip(
     file_count = 0
     try:
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=compresslevel) as zf:
+            if include_readme:
+                readme_rel = validate_archive_relpath(f"{root_clean}/{readme_name}")
+                readme_bytes = render_portable_readme(version).encode("utf-8-sig")
+                zf.writestr(readme_rel, readme_bytes)
+                file_count += 1
+            for legal in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+                lp = build_dir / legal
+                if lp.is_file():
+                    zf.write(lp, validate_archive_relpath(f"{root_clean}/{legal}"))
+                    file_count += 1
             zf.write(exe_file, validate_archive_relpath(f"{root_clean}/ORCA-View.exe"))
             file_count += 1
             for p in sorted(internal_dir.rglob("*")):
@@ -326,6 +435,8 @@ def main(argv: list[str] | None = None) -> int:
     p_zip.add_argument("--build-dir", required=True, type=Path)
     p_zip.add_argument("--out", required=True, type=Path)
     p_zip.add_argument("--root-folder", default="ORCA-View")
+    p_zip.add_argument("--version", default="")
+    p_zip.add_argument("--with-readme", action="store_true")
 
     p_szip = sub.add_parser("setup-zip", help="Pack Setup ZIP archive (ORCA-View-Setup.exe + _payload/)")
     p_szip.add_argument("--build-dir", required=True, type=Path)
@@ -353,7 +464,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "zip":
-        info = pack_portable_zip(args.build_dir, args.out, root_folder=args.root_folder)
+        info = pack_portable_zip(
+            args.build_dir,
+            args.out,
+            root_folder=args.root_folder,
+            include_readme=bool(args.with_readme),
+            version=args.version,
+        )
         print(
             f"ZIP OK: {info['out_zip']}  "
             f"{info['zip_bytes'] / 1e6:.2f} MB (files={info['file_count']})"

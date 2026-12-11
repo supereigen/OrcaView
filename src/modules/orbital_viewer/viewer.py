@@ -265,7 +265,7 @@ ISOSURFACE_STYLES: tuple[dict, ...] = (
         "tip": tr("正红/宝蓝通透亮釉等值面（默认）"),
         "style": "vmd_semi_rb",
         "palette": "classic_rb",
-        "opacity": 0.80,
+        "opacity": 0.90,
     },
     {
         "key": "iso_red_blue",
@@ -335,7 +335,7 @@ CLASSIC_FOUR_STYLES: tuple[dict, ...] = (
         "skeleton": "motong",
         "style": "vmd_semi_rb",
         "palette": "classic_rb",
-        "opacity": 0.80,
+        "opacity": 0.90,
     },
     {
         "key": "classic_glossy",

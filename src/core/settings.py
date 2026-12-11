@@ -40,6 +40,7 @@ _DEFAULTS = {
     "length_unit": "A",            # A | bohr
     "confirm_unsaved_on_close": True,
     "show_startup_disclaimer": True,     # 启动时显示免责声明窗口（窗口内可勾选“下次启动时不显示”）
+    "update_include_prerelease": True,   # 检查更新时包含内测版（Pre-release）
     "auto_show_results_on_open": True,   # 打开文件时自动展开优化曲线等结果面板（默认开启，开机首启弹窗可调）
     "vib_vectors_on": True,              # 振动分析：显示三维位移箭头
     "vib_arrow_scale": 1.0,              # 振动分析：位移箭头长度倍率
