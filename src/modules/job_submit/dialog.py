@@ -3466,15 +3466,10 @@ class JobSubmitDialog(QDialog):
         if not self._validate_all_jobs():
             return
         text = self._final_text()
-        active_queued_paths = {
-            os.path.normcase(os.path.abspath(str(j.inp_path)))
-            for j in self._scheduler.jobs
-            if j.status in ("queued", "running")
-        }
         suggested = self.structure.get("suggested_input", "job.inp")
         sug_p = Path(suggested)
         seq = 2
-        while os.path.normcase(os.path.abspath(str(sug_p))) in active_queued_paths:
+        while self._scheduler.find_active(sug_p):
             sug_p = Path(suggested).with_name(f"{Path(suggested).stem}_{seq}{Path(suggested).suffix or '.inp'}")
             seq += 1
         path, _ = QFileDialog.getSaveFileName(
@@ -3484,7 +3479,7 @@ class JobSubmitDialog(QDialog):
             return
         if not path.lower().endswith(".inp"):
             path += ".inp"
-        if os.path.normcase(os.path.abspath(path)) in active_queued_paths:
+        if self._scheduler.find_active(path):
             QMessageBox.warning(
                 self,
                 tr("文件已在调度队列中"),
@@ -3577,13 +3572,6 @@ class JobSubmitDialog(QDialog):
                 um=used_m, mm=self._scheduler.max_memory_mb,
             )
         )
-        status_map = {
-            "queued": tr("排队中"),
-            "running": tr("运行中"),
-            "done": tr("已完成"),
-            "failed": tr("失败"),
-            "cancelled": tr("已取消"),
-        }
         self.sched_table.setRowCount(len(self._scheduler.jobs))
         for i, job in enumerate(self._scheduler.jobs):
             vals = (
@@ -3591,7 +3579,7 @@ class JobSubmitDialog(QDialog):
                 f"{job.nprocs}",
                 f"{job.maxcore_mb} MB",
                 f"{job.total_mem_mb} MB",
-                status_map.get(job.status, job.status),
+                self._scheduler.status_text(job),
             )
             for c, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)

@@ -219,20 +219,39 @@ class V2BridgeMixin:
 
     def _check_composite_thermo_pairs(self) -> None:
         """仅为配对来源文档保存候选，避免改写页面状态与普通热力学数据。"""
-        docs = self._docs
-        metas = [dict(doc["meta"], source_path=doc["path"])
-                 for doc in docs if doc.get("meta", {}).get("geometry")]
-        if len(metas) < 2:
-            for doc in docs:
-                doc["thermo_candidates"] = []
+        self._pair_generation = getattr(self, "_pair_generation", 0) + 1
+        generation = self._pair_generation
+        # Both callers redraw the active document after this check. Invalidate
+        # references to a closed/reloaded source before a new worker can start.
+        for doc in self._docs:
+            doc["thermo_candidates"] = []
+        sources = [(doc, doc.get("path"), doc.get("meta")) for doc in self._docs]
+        metas = [dict(meta, source_path=path) for _, path, meta in sources
+                 if meta and meta.get("geometry")]
+        if (len(metas) < 2 or not any(m.get("thermochemistry") for m in metas)
+                or not any(m.get("task") == "sp" for m in metas)):
             return
         import parsing
-        pairs = parsing.detect_composite_pairs(metas, single_point_only=True)
-        for doc in docs:
-            doc["thermo_candidates"] = [
-                pair for pair in pairs
-                if doc["path"] in (pair["low_level_path"], pair["high_level_path"])
-            ]
+        from core.tasks import run_in_background
+
+        def finished(pairs, err):
+            if generation != self._pair_generation or err is not None:
+                return
+            if len(sources) != len(self._docs) or any(
+                current is not doc or current.get("path") != path or current.get("meta") is not meta
+                for current, (doc, path, meta) in zip(self._docs, sources)
+            ):
+                return
+            for doc, path, _ in sources:
+                doc["thermo_candidates"] = [
+                    p for p in pairs if path in (p["low_level_path"], p["high_level_path"])
+                ]
+            active = self._docs[self._active] if 0 <= self._active < len(self._docs) else None
+            if active and active["thermo_candidates"] and not self._editing:
+                self._refresh_v2_priority_panel(active["meta"], doc=active)
+
+        run_in_background(lambda: parsing.detect_composite_pairs(metas, single_point_only=True),
+                          on_done=finished)
 
     # ------------------------------------------------------------ 右侧统一动态标签结果栏
 

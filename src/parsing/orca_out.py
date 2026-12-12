@@ -638,11 +638,13 @@ def _charges_from_text(text: str) -> dict:
 
 
 def _bond_orders_from_text(text: str) -> list:
-    i = text.find("Mayer bond orders larger than")
+    i = text.rfind("Mayer bond orders larger than")
     if i < 0:
         return []
     out: list = []
-    for line in text[i:i + 20000].splitlines():
+    for line in text[i:].splitlines():
+        if out and "B(" not in line:
+            break
         for m in re.finditer(
                 r"B\(\s*(\d+)-[A-Za-z]{1,2}\s*,\s*(\d+)-[A-Za-z]{1,2}\s*\)"
                 r"\s*:\s*([-+\d.]+)", line):
@@ -1076,7 +1078,6 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
         terminated = mm.find(eb("ORCA TERMINATED NORMALLY")) != -1
 
         head200 = mm[:W(200_000)].decode(enc, errors="replace")
-        tail_txt = mm[max(0, len(mm) - W(64_000)):].decode(enc, errors="replace")
         meta = _meta_from_head(head200)
         input_echo = _input_echo_from_text(head200)
         if progress:
@@ -1254,11 +1255,23 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
             progress(80, "解析内存与热化学")
         memory = _memory_from_mmap(mm, search_enc)
         thermo = parse_thermochemistry_mmap(mm, search_enc)
-        res_chunks = [head200, tail_txt]
-        if not terminated:
-            for mk_t, win_t in (("Total SCF time:", 120), ("Total SCF gradient time", 120)):
-                for pos_t in _find_all(mm, eb(mk_t))[-500:]:
-                    res_chunks.append(mm[pos_t:min(len(mm), pos_t + W(win_t))].decode(search_enc, errors="replace"))
+        # Merge the byte windows before decoding. A timing line must be counted
+        # exactly once, including when the output is complete or the windows overlap.
+        ranges = [(0, W(200_000)), (max(0, len(mm) - W(64_000)), len(mm))]
+        for mk in ("Total SCF time:", "Total SCF gradient time", "Total time"):
+            offsets = _find_all(mm, eb(mk))
+            if mk == "Total time":
+                offsets = offsets[-1:]
+            for pos in offsets:
+                ranges.append((max(0, pos - W(400)), pos + W(3500 if mk == "Total time" else 160)))
+        res_chunks = []
+        start, end = 0, 0
+        for left, right in sorted(ranges):
+            if left > end:
+                res_chunks.append(mm[start:end].decode(search_enc, errors="replace"))
+                start = left
+            end = max(end, right)
+        res_chunks.append(mm[start:end].decode(search_enc, errors="replace"))
         res = parse_compute_resources("\n".join(res_chunks))
         orb_e_large: list[dict] = []
         p_mo = mm.rfind(eb("ORBITAL ENERGIES"))

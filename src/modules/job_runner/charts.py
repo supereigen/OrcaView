@@ -224,6 +224,32 @@ def _nice_ticks(lo: float, hi: float, count: int = 4, *, integer: bool = False) 
     return ticks
 
 
+def _visible_indices(xs, ys, xmin, xmax, width):
+    """Bound paint work to two extrema per pixel. Keep the full series for picking."""
+    count = min(len(xs), len(ys))
+    pixels = max(80, int(width))
+    if count <= 2 * pixels or xmax <= xmin:
+        return range(count)
+    x = np.asarray(xs[:count], dtype=float)
+    if not np.isfinite(x).all() or (np.diff(x) < 0).any():
+        return range(count)  # Nonmonotonic paths must keep their drawing order.
+    lo = max(0, int(x.searchsorted(xmin)) - 1)
+    hi = min(count, int(x.searchsorted(xmax, side="right")) + 1)
+    if hi - lo <= 2 * pixels:
+        return range(lo, hi)
+    cols = np.clip((x[lo:hi] - xmin) * (pixels / (xmax - xmin)), 0, pixels - 1).astype(int)
+    starts = np.r_[0, np.flatnonzero(np.diff(cols)) + 1]
+    y = np.asarray(ys[lo:hi], dtype=float)
+    lengths = np.diff(np.r_[starts, len(y)])
+    positions = np.arange(len(y))
+    def extrema(op):
+        targets = np.repeat(op.reduceat(y, starts), lengths)
+        return np.minimum.reduceat(np.where(y == targets, positions, len(y)), starts)
+    if not np.isfinite(y).all():
+        return range(lo, hi)
+    return np.unique(np.r_[0, extrema(np.minimum), extrema(np.maximum), len(y) - 1]) + lo
+
+
 @dataclass
 class _LineSeries:
     name: str
@@ -646,7 +672,10 @@ class _CanvasChart(QWidget):
             if not s.xs:
                 continue
             to_pt = self._to_screen_y2 if s.y_axis == 2 else self._to_screen
-            pts = [to_pt(x, y, r) for x, y in zip(s.xs, s.ys)]
+            indices = _visible_indices(s.xs, s.ys, self._xmin, self._xmax, r.width())
+            pts = [to_pt(s.xs[i], s.ys[i], r) for i in indices]
+            if not pts:
+                continue
             if s.fill and len(pts) >= 2:
                 fill_path = QPainterPath(QPointF(pts[0].x(), r.bottom()))
                 for pt in pts:
@@ -675,7 +704,8 @@ class _CanvasChart(QWidget):
             if s.markers and len(pts) <= 80:
                 rad = 2.7 if len(pts) <= 28 else 2.0
                 for i, pt in enumerate(pts):
-                    pcol = s.point_colors[i] if (s.point_colors and i < len(s.point_colors)) else s.color
+                    idx = indices[i]
+                    pcol = s.point_colors[idx] if (s.point_colors and idx < len(s.point_colors)) else s.color
                     if s.point_colors is not None:
                         p.setPen(QPen(QColor("#FFFFFF"), 1.15))
                         p.setBrush(QColor(pcol))

@@ -7,7 +7,7 @@
 **所算即所见**<br>
 <sub>面向量子化学程序 ORCA 3.0 – 7.0 的可视化 · 建模 · 作业工作台</sub>
 
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.0.6/ORCA-View-v1.0.6-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
 &nbsp;
 <a href="https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-linux64-setup.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Linux-334155?style=for-the-badge&logo=linux&logoColor=white"></a>
 <br>
@@ -51,7 +51,7 @@
 </table>
 
 > [!NOTE]
-> OrcaView 目前是**公开测试版（v1.0.5）**，功能还在持续迭代。欢迎在 [Issues](https://github.com/supereigen/OrcaView/issues) 反馈问题或建议。
+> OrcaView 目前是**公开测试版（v1.0.6）**，功能还在持续迭代。欢迎在 [Issues](https://github.com/supereigen/OrcaView/issues) 反馈问题或建议。
 
 ## 功能
 
@@ -107,8 +107,8 @@
 
 | 平台 | 安装包 | 大小 | |
 | :-- | :-- | :-: | :-- |
-| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-win64-setup.exe) | 51 MB | 安装向导，**推荐** |
-| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-win64-portable.zip) | 48 MB | 免安装，解压即用 |
+| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.0.6/ORCA-View-v1.0.6-win64-setup.exe) | 51 MB | 安装向导，**推荐** |
+| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.0.6/ORCA-View-v1.0.6-win64-portable.zip) | 48 MB | 免安装，解压即用 |
 | Linux | [`linux64-setup.tar.gz`](https://github.com/supereigen/OrcaView/releases/download/v1.0.5/ORCA-View-v1.0.5-linux64-setup.tar.gz) | 68 MB | x86_64 |
 
 ```bash

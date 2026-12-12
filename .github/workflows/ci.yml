@@ -30,12 +30,15 @@ jobs:
       - name: Architecture check
         run: python tools/check_arch.py
 
+      - name: UI audit
+        run: python tools/ui_audit.py
+
       - name: Unit tests (headless)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_tests.ps1 -SkipNative
 
   build:
-    # 发版标签与手动触发时构建便携版并做冒烟检查（不编译单文件 SFX，免 MSVC）
+    # Verify both Windows deliverables on release tags and manual builds.
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: verify
     runs-on: windows-latest
@@ -53,9 +56,9 @@ jobs:
       - name: Install dependencies (pinned)
         run: python -m pip install -r requirements.txt -c constraints.txt
 
-      - name: Build portable package
+      - name: Build portable package and installer
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Python python -NoSingle
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Python python
 
       - name: Smoke check artifacts
         shell: powershell
@@ -66,9 +69,16 @@ jobs:
                            "build\_internal\vendor\orcaview\iso_native\ov_iso.dll")) {
             if (-not (Test-Path $f)) { throw "missing $f" }
           }
-          Get-ChildItem releases
+          $version = (Get-Content VERSION -Raw).Trim()
+          foreach ($suffix in @("portable.zip", "setup.exe")) {
+            $file = Get-Item "releases/ORCA-View-v$version-win64-$suffix" -ErrorAction Stop
+            if ($file.Length -lt 1MB) { throw "incomplete artifact $file" }
+          }
+          if (Get-ChildItem build -Recurse -Filter "*rdkit*") { throw "unexpected RDKit" }
 
       - uses: actions/upload-artifact@v5
         with:
-          name: orca-view-portable
-          path: releases/*.zip
+          name: orca-view-windows
+          path: |
+            releases/*.zip
+            releases/*-setup.exe

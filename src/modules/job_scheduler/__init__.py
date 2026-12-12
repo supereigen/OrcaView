@@ -236,18 +236,11 @@ class JobSchedulerDialog(QDialog):
                 um=used_m, mm=self.engine.max_memory_mb,
             )
         )
-        status_cn = {
-            "queued": tr("排队中"),
-            "running": tr("运行中"),
-            "done": tr("已完成"),
-            "failed": tr("失败"),
-            "cancelled": tr("已取消"),
-        }
         self.table.setRowCount(len(self.engine.jobs))
         for i, job in enumerate(self.engine.jobs):
             vals = [
                 job.inp_path.name, str(job.nprocs), str(job.maxcore_mb),
-                str(job.total_mem_mb), status_cn.get(job.status, job.status),
+                str(job.total_mem_mb), self.engine.status_text(job),
             ]
             for c, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)

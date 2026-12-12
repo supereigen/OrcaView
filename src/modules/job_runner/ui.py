@@ -708,7 +708,13 @@ class JobRunnerWindow(QMainWindow):
 
         self._proc = None
         self._started_at: float | None = None
-        self._monitor = OutMonitor(self.output_path)
+        self._monitor = OutMonitor(self.output_path, tail_limit=512_000)
+        self._reading = None
+        self._sampling = None
+        self._closed = False
+        self._log_request = 0
+        self._search_active = False
+        self._search_again = False
         self._res_mon = runner.JobResourceMonitor(self.job_dir, self.job_stem)
         self._t0 = time.monotonic()
         self._task_hint: str | None = self._read_inp_route()
@@ -1870,6 +1876,8 @@ class JobRunnerWindow(QMainWindow):
         self._stack.setCurrentIndex(self._view_index[key])
         if key == "log":
             self._refresh_log(force=True)
+        elif key == "opt" and self._last_snap:
+            self._update_opt(self._last_snap)
         elif key == "scf" and self._last_snap:
             self._update_scf(self._last_snap)
         elif key == "irc" and self._last_snap:
@@ -1888,9 +1896,8 @@ class JobRunnerWindow(QMainWindow):
             running = self._is_running()
             root_pid = self._proc.pid if running else None
             ext_watch = (not running) and (not self._last_snap.get("terminated")) and (not self._last_snap.get("error_terminated"))
-            res = self._res_mon.sample(root_pid=root_pid, monitor_external_orca=ext_watch)
-            self._last_res = res
-            self._update_resources(self._last_snap, res, update_memory=True)
+            self._sample_resources(root_pid, ext_watch)
+            self.memory_plot.update_memory(self._last_snap.get("memory") or [], maxcore_mb=self._last_snap.get("maxcore_mb"))
         if self._last_snap:
             self._update_selected_footer(self._last_snap)
         else:
@@ -2067,11 +2074,16 @@ class JobRunnerWindow(QMainWindow):
             jh = getattr(self._proc, "_orca_job_handle", None)
             if jh is not None:
                 setattr(self._proc, "_orca_job_handle", None)
+            if self._sampling is self._res_mon:
+                self._res_mon = runner.JobResourceMonitor(self.job_dir, self.job_stem)
             self._res_mon.reset_io_totals(job_handle=jh)
             self._cpu_plot.reset_series()
             self._mem_plot.reset_series()
             self._scr_plot.reset_series()
-            self._monitor.reset()
+            self._monitor = OutMonitor(self.output_path, tail_limit=512_000)
+            self._log_request += 1
+            self._last_snap = {}
+            self._last_res = {}
         except OSError as exc:
             self._proc = None
             self._sync_buttons()
@@ -2216,9 +2228,63 @@ class JobRunnerWindow(QMainWindow):
             self._nav_track.adjustSize()
             self._relayout_header()
 
+    def _sample_resources(self, root_pid, ext_watch):
+        monitor = self._res_mon
+        if self._sampling is monitor:
+            return
+        self._sampling = monitor
+
+        def ready(res, err):
+            if self._sampling is monitor:
+                self._sampling = None
+            from shiboken6 import isValid
+            if self._closed or not isValid(self) or self._res_mon is not monitor:
+                monitor.close()
+                return
+            if err is None:
+                self._last_res = res
+                self._update_resources(self._last_snap, res, update_memory=False)
+
+        run_in_background(lambda: monitor.sample(root_pid=root_pid, monitor_external_orca=ext_watch),
+                          on_done=ready, control=True)
+
     def _tick(self) -> None:
-        new_data = self._monitor.read_new()
-        snap = self._monitor.snapshot(task_hint=self._task_hint, include_details=False)
+        monitor, hint = self._monitor, self._task_hint
+        if self._closed:
+            return
+        if self._reading is monitor:
+            self._read_again = True
+            return
+        self._read_again = False
+
+        def read():
+            changed = monitor.read_new(cancelled=lambda: self._closed or self._monitor is not monitor,
+                                       max_bytes=65536 if small else None)
+            return changed, monitor.snapshot(task_hint=hint, include_details=False)
+
+        def ready(result, err):
+            if self._reading is monitor:
+                self._reading = None
+            from shiboken6 import isValid
+            if self._closed or not isValid(self) or self._monitor is not monitor or err is not None:
+                return
+            self._render_snapshot(*result)
+            if self._read_again:
+                self._tick()
+
+        # A bounded fast path for tiny local files keeps the first status available
+        # immediately. Large files, including subsequent increments, stay off Qt.
+        try:
+            small = max(monitor.offset, os.path.getsize(self.output_path)) <= 65536
+        except OSError:
+            small = not monitor.offset
+        if small:
+            ready(read(), None)
+        else:
+            self._reading = monitor
+            run_in_background(read, on_done=ready)
+
+    def _render_snapshot(self, new_data, snap):
         self._last_snap = snap
 
         running = self._is_running()
@@ -2238,17 +2304,15 @@ class JobRunnerWindow(QMainWindow):
         )
         need_res = running or ext_watch or self._active_tab == "resources" or not self._has_rendered_snap
         if need_res:
-            res = self._res_mon.sample(root_pid=root_pid, monitor_external_orca=ext_watch)
-            self._last_res = res
-        else:
-            res = self._last_res
+            self._sample_resources(root_pid, ext_watch)
+        res = self._last_res
 
         self._sync_buttons()
         self._apply_task_mode(snap)
         if new_data or need_res or not self._has_rendered_snap:
             self._update_header_footer(snap, res, running)
         if new_data or not self._has_rendered_snap:
-            vis = set(self._visible_nav_keys)
+            vis = {self._active_tab} if self._has_rendered_snap else set(self._visible_nav_keys)
             if "opt" in vis:
                 self._update_opt(snap)
             if "irc" in vis:
@@ -2263,12 +2327,13 @@ class JobRunnerWindow(QMainWindow):
                 self._update_tddft(snap)
             if "md" in vis:
                 self._update_md(snap)
-            self._update_scf(snap)
-        if need_res:
-            self._update_resources(snap, res, update_memory=(new_data or not self._has_rendered_snap))
+            if self._active_tab == "scf" or not self._has_rendered_snap:
+                self._update_scf(snap)
+        if need_res and (new_data or not self._has_rendered_snap):
+            self.memory_plot.update_memory(snap.get("memory") or [], maxcore_mb=snap.get("maxcore_mb"))
         self._has_rendered_snap = True
 
-        if self._active_tab == "log" and new_data:
+        if self._active_tab == "log" and (new_data or self._log_last_len < 0):
             self._refresh_log(force=False)
 
         if self._live_sync and os.path.isfile(self.output_path):
@@ -3241,7 +3306,14 @@ class JobRunnerWindow(QMainWindow):
             self._card_mod.set_readout("—")
 
     def _refresh_log(self, *, force: bool = False) -> None:
+        if force:
+            self._log_request += 1
+        if self._reading is self._monitor:
+            self._log_last_len = -1
+            return
         delta_text, cur_len, was_reset = self._monitor.consume_log_delta()
+        if was_reset:
+            self._log_request += 1
         if not force and not was_reset and cur_len == self._log_last_len:
             return
         self._log_last_len = cur_len
@@ -3277,7 +3349,10 @@ class JobRunnerWindow(QMainWindow):
                 sb.setValue(min(old_val, sb.maximum()))
             return
 
-        full_text = self._monitor.text
+        if (query or self._log_mode != "all") and cur_len > 512_000:
+            self._search_history(query)
+            return
+        full_text = self._monitor.tail_text
         if self._log_mode == "all" and not query:
             tail_src = full_text[-512_000:] if len(full_text) > 512_000 else full_text
             lines = tail_src.splitlines()
@@ -3310,8 +3385,53 @@ class JobRunnerWindow(QMainWindow):
         else:
             sb.setValue(min(old_val, sb.maximum()))
 
+    def _search_history(self, query):
+        """Stream the original file on demand, never queue a scan per keystroke."""
+        from collections import deque
+        if self._search_active:
+            self._search_again = True
+            return
+        self._search_again = False
+        self._search_active = True
+        monitor, token = self._monitor, self._log_request
+        encoding = monitor._encoding or "utf-8"
+        end = monitor.offset
+        pattern = {"key": _KEY_LOG_RE, "alert": _ALERT_LOG_RE}.get(self._log_mode)
+
+        def scan():
+            matches = deque(maxlen=4000)
+            with open(monitor.path, encoding=encoding, errors="replace") as stream:
+                while stream.tell() < end:
+                    line = stream.readline()
+                    if not line or token != self._log_request or self._closed:
+                        break
+                    if pattern and not pattern.search(line):
+                        continue
+                    if not query or query in line.lower():
+                        matches.append(line.rstrip())
+            return "\n".join(matches)
+
+        def ready(shown, err):
+            self._search_active = False
+            from shiboken6 import isValid
+            if self._closed or not isValid(self):
+                return
+            if token != self._log_request:
+                self._refresh_log(force=True)
+            elif err is None:
+                self._log_appended_chars = 0
+                self._log_view.setPlainText(shown)
+                if self._chk_autoscroll.isChecked():
+                    self._scroll_log_bottom()
+
+                if self._search_again:
+                    self._refresh_log(force=True)
+
+        run_in_background(scan, on_done=ready)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._closed = False
         self._relayout_header()
         if getattr(self, "_footer_raw_text", ""):
             QTimer.singleShot(0, lambda: self._set_footer_text(self._footer_raw_text))
@@ -3346,8 +3466,10 @@ class JobRunnerWindow(QMainWindow):
                 return
             if clicked is btn_stop:
                 self.stop_orca()
+        self._closed = True
         self._timer.stop()
-        self._res_mon.close()
+        if self._sampling is not self._res_mon:
+            self._res_mon.close()
         super().closeEvent(event)
 
 

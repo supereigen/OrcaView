@@ -117,6 +117,29 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(s["n_energy"], 3)
         self.assertAlmostEqual(s["energy"], -76.42)
 
+    def test_scf_snapshot_stays_stable_during_next_read(self):
+        from .parser import _IncrementalCoreParser
+        parser = _IncrementalCoreParser()
+        header, first, second = SCF_TEXT.splitlines(keepends=True)[:3]
+        parser.feed(header + first)
+        snap = parser.snapshot()
+        parser.feed(second)
+        self.assertEqual(len(parser.snapshot()["scf"]), 2)
+        self.assertEqual(len(snap["scf"]), 1)
+        self.assertEqual(len(snap["scf_blocks"][-1]["rows"]), 1)
+
+    def test_render_budget_preserves_peaks_and_zoom(self):
+        from .charts import _visible_indices
+        xs = list(range(100000))
+        ys = [1.] * len(xs)
+        ys[3000], ys[3001] = 400, -800
+        indices = list(_visible_indices(xs, ys, 0, 99999, 512))
+        self.assertLessEqual(len(indices), 1026)
+        self.assertEqual(indices, sorted(set(indices)))
+        for i in (0, 3000, 3001, 99999):
+            self.assertIn(i, indices)
+        self.assertEqual(list(_visible_indices(xs, ys, 3000, 3010, 512)), list(range(2999, 3012)))
+
     def test_scf_iterations(self):
         s = parse_snapshot(OPT_OUT)
         self.assertEqual(s["scf_iterations"], 4)
@@ -797,6 +820,25 @@ Maximum memory used throughout the entire GRAD-calculation: 215.8 MB
         del win
         app.processEvents()
 
+    def test_read_backlog_is_coalesced_and_cancelled_on_close(self):
+        from PySide6.QtWidgets import QApplication
+        from . import JobRunnerWindow
+        from unittest.mock import patch
+        app = QApplication.instance() or QApplication([])
+        path = self._write("backlog.out", "long log line\n" * 10000)
+        pending = []
+        with patch("modules.job_runner.ui.run_in_background",
+                   side_effect=lambda fn, **kw: pending.append((fn, kw["on_done"]))):
+            win = JobRunnerWindow(path, auto_start=False)
+            win._tick()
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(win._monitor.offset, 0)
+            win.close()
+            read, ready = pending[0]
+            ready(read(), None)
+            self.assertEqual(win._monitor.offset, 0)
+        app.processEvents()
+
     def test_ring_log_above_6000_lines_caps_at_4000_blocks_with_full_search(self):
         from PySide6.QtWidgets import QApplication
         from . import JobRunnerWindow
@@ -820,6 +862,12 @@ Maximum memory used throughout the entire GRAD-calculation: 215.8 MB
         win._tick()
 
         self.assertLessEqual(win._log_view.document().blockCount(), 4000)
+        from PySide6.QtTest import QTest
+        for _ in range(500):
+            if win._reading is None:
+                break
+            QTest.qWait(10)
+        self.assertIsNone(win._reading)
         self.assertIn("LOG_LINE_06500", win._log_view.toPlainText())
         self.assertNotIn("LOG_LINE_00042", win._log_view.toPlainText())
 

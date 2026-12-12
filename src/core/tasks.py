@@ -6,6 +6,8 @@ on_done 回调自动回到主线程执行（Qt 信号桥），模块不需要懂
 """
 from __future__ import annotations
 
+from queue import SimpleQueue
+from threading import Lock, Thread
 from typing import Any, Callable
 
 from PySide6.QtCore import QObject, Signal
@@ -16,21 +18,49 @@ class _Bridge(QObject):
     done = Signal(object)  # (result, err, on_done, on_error) 打包传输
 
 
+class _WorkerPool:
+    """Finite daemon workers. A long external conversion must not hold up exit."""
+
+    def __init__(self, limit: int, name: str):
+        self._limit, self._name = limit, name
+        self._started = 0
+        self._queue = SimpleQueue()
+        self._lock = Lock()
+
+    def submit(self, work):
+        with self._lock:
+            if self._started < self._limit:
+                Thread(target=self._run, daemon=True,
+                       name=f"{self._name}-{self._started}").start()
+                self._started += 1
+        self._queue.put(work)
+
+    def _run(self):
+        while True:
+            work = self._queue.get()
+            try:
+                work()
+            finally:
+                del work  # Release document and widget references while idle.
+
+
 _BRIDGE = _Bridge()
+_POOL = _WorkerPool(4, "OrcaView")
+_CONTROL = _WorkerPool(2, "OrcaControl")
 
 
 def run_in_background(fn: Callable, args: tuple = (),
                       on_done: Callable[[Any, Exception | None], None] | None = None,
-                      on_error: Callable[[Exception], None] | None = None) -> None:
+                      on_error: Callable[[Exception], None] | None = None, *,
+                      kwargs: dict | None = None, control: bool = False) -> None:
     """在后台线程跑 fn(*args)，完成后在主线程调用 on_done(result, err)。
 
     模块永远不需要自己造线程 —— 用这一个就够（奥卡姆剃刀）。
     """
-    import threading
 
     def worker():
         try:
-            result = fn(*args)
+            result = fn(*args, **(kwargs or {}))
             err = None
         except Exception as exc:  # noqa: BLE001 —— 边界处就是要抓所有异常
             result, err = None, exc
@@ -44,16 +74,7 @@ def run_in_background(fn: Callable, args: tuple = (),
             except RuntimeError:
                 pass
 
-    # 首次使用时把信号接到主线程分发（只需接一次）
-    global _CONNECTED
-    if not _CONNECTED:
-        _BRIDGE.done.connect(_dispatch)
-        _CONNECTED = True
-
-    threading.Thread(target=worker, daemon=True).start()
-
-
-_CONNECTED = False
+    (_CONTROL if control else _POOL).submit(worker)
 
 
 def _dispatch(payload):
@@ -72,3 +93,6 @@ def _dispatch(payload):
     except Exception:  # noqa: BLE001 —— 主线程回调异常：记录后吞掉，避免信号槽异常静默丢失
         from core.logs import log_exception
         log_exception("后台任务完成回调出错", name="tasks")
+
+
+_BRIDGE.done.connect(_dispatch)

@@ -13,8 +13,8 @@ from core.i18n import tr
 
 _GUIDE_TABS_ZH: tuple[tuple[str, str], ...] = (
     ("快速上手", """
-<h3>ORCA View 快速上手</h3>
-<p>ORCA View 是一款以文件为中心的量子化学可视化与分析软件，全面支持 ORCA 3 / 4 / 5 / 6 各版本输出与输入文件。</p>
+<h3>OrcaView 快速上手</h3>
+<p>OrcaView 是一款以文件为中心的量子化学可视化与分析软件，全面支持 ORCA 3 / 4 / 5 / 6 各版本输出与输入文件。</p>
 <h4>支持直接拖入或 Ctrl+O 打开的文件</h4>
 <ul>
   <li><b>ORCA 输出文件（.out / .log）</b>：自动识别单点（SP）、几何优化（Opt）、过渡态（TS）、内禀反应路径（IRC）、柔性扫描（Scan）、NEB、振动频率（Freq）、光谱（IR/Raman/UV-Vis/ECD/VCD/NMR/XPS/XAS/荧光）、电荷、热力学与分子动力学（AIMD）。</li>
@@ -85,8 +85,8 @@ _GUIDE_TABS_ZH: tuple[tuple[str, str], ...] = (
 
 _GUIDE_TABS_EN: tuple[tuple[str, str], ...] = (
     ("Quick Start", """
-<h3>ORCA View Quick Start</h3>
-<p>ORCA View is a file-centric quantum chemistry visualization and analysis application supporting ORCA 3 / 4 / 5 / 6 input and output files.</p>
+<h3>OrcaView Quick Start</h3>
+<p>OrcaView is a file-centric quantum chemistry visualization and analysis application supporting ORCA 3 / 4 / 5 / 6 input and output files.</p>
 <ul>
   <li><b>ORCA Output (.out / .log)</b>: Automatically detects SP, Opt, TS, IRC, Scan, NEB, Freq, Spectra (IR/Raman/UV-Vis/ECD/VCD/NMR/XPS/XAS), Charges, Thermochemistry, and AIMD.</li>
   <li><b>Orbitals & Wavefunctions (.molden / .molden.input / .gbw)</b>: Renders molecular orbitals directly in the main 3D viewport; <code>.gbw</code> converts via <code>orca_2mkl</code>.</li>
@@ -129,19 +129,19 @@ _GUIDE_TABS = _GUIDE_TABS_ZH
 
 
 class HelpGuideDialog(QDialog):
-    """ORCA View 功能介绍与使用说明窗口（支持中英双语）。"""
+    """OrcaView 功能介绍与使用说明窗口（支持中英双语）。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         en = (i18n.get_language() == "en_US")
-        self.setWindowTitle("ORCA View — " + tr("使用说明与功能介绍"))
+        self.setWindowTitle("OrcaView — " + tr("使用说明与功能介绍"))
         self.resize(760, 540)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(10)
 
-        head = QLabel("ORCA View — " + ("User Guide & Shortcuts" if en else "功能介绍与操作指南"))
+        head = QLabel("OrcaView — " + ("User Guide & Shortcuts" if en else "功能介绍与操作指南"))
         head.setStyleSheet("font-size: 13pt; font-weight: 700; color: #0F172A;")
         lay.addWidget(head)
 

@@ -407,10 +407,28 @@ class ThermochemistryWidget(QWidget):
             self, tr("选择高精度单点输出文件"), "", tr("ORCA 输出 (*.out *.log);;所有文件 (*)"))
         if not path:
             return
-        other = parsing.parse_file(path, write_json=False)
-        pairs = parsing.detect_composite_pairs([self._doc, other])
-        if pairs:
-            self.set_document(self._doc)
+        from core.tasks import run_in_background
+        original = self._doc
+        snap = dict(original)
+        self._pair_request = getattr(self, "_pair_request", 0) + 1
+        request = self._pair_request
+
+        def pair():
+            other = parsing.parse_file(path, write_json=False, summary_only=True)
+            return parsing.detect_composite_pairs([snap, other], single_point_only=True)
+
+        def finished(pairs, err):
+            from shiboken6 import isValid
+            if not isValid(self) or self._doc is not original or request != self._pair_request:
+                return
+            if pairs:
+                original["composite_thermochemistry"] = pairs[0]
+                self.set_document(original)
+            else:
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.warning(self, tr("组合计算"), str(err) if err else tr("未找到结构匹配的单点计算。"))
+
+        run_in_background(pair, on_done=finished)
 
     def _export(self):
         if not self._rows_cache:

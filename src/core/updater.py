@@ -652,10 +652,8 @@ def prepare_portable_update_script(
     zp = Path(zip_path).resolve()
     dest_dir = Path(app_dir).resolve()
     base_updates = Path(staging_dir).resolve() if staging_dir is not None else default_updates_dir()
-    extract_dir = base_updates / f"portable_stage_{os.getpid()}"
-    if extract_dir.exists():
-        shutil.rmtree(extract_dir, ignore_errors=True)
-    extract_dir.mkdir(parents=True, exist_ok=True)
+    base_updates.mkdir(parents=True, exist_ok=True)
+    extract_dir = Path(tempfile.mkdtemp(prefix="portable_stage_", dir=base_updates))
 
     _safe_extract_zip(zp, extract_dir)
     src_root = _find_extracted_portable_root(extract_dir)
@@ -663,10 +661,10 @@ def prepare_portable_update_script(
     script_file = (
         Path(script_path).resolve()
         if script_path is not None
-        else (base_updates / "apply_portable_update.ps1")
+        else (base_updates / f"apply_{extract_dir.name}.ps1")
     )
     script_file.parent.mkdir(parents=True, exist_ok=True)
-    backup_dir = dest_dir / f"_old_update_{int(current_pid)}"
+    backup_dir = dest_dir / f"_old_update_{int(current_pid)}_{extract_dir.name}"
 
     body = "\r\n".join([
         "$ErrorActionPreference = 'Stop'",
@@ -681,43 +679,57 @@ def prepare_portable_update_script(
         "    Start-Sleep -Milliseconds 250",
         "}",
         "if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {",
-        "    Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue",
-        "    Start-Sleep -Milliseconds 300",
+        "    throw 'Application is still running. Update cancelled.'",
         "}",
-        "if (-not (Test-Path (Join-Path $srcRoot 'ORCA-View.exe')) -or -not (Test-Path (Join-Path $srcRoot '_internal'))) {",
-        "    throw 'Portable update payload incomplete.'",
-        "}",
-        "if (Test-Path $backupDir) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $backupDir }",
-        "New-Item -ItemType Directory -Force -Path $backupDir | Out-Null",
-        "$movedItems = @()",
+        f"$names = @('ORCA-View.exe', '_internal', 'LICENSE', 'THIRD_PARTY_NOTICES.md', {_ps_single_quote(_PORTABLE_README_NAME)})",
+        "$newDir = Join-Path $backupDir 'staged'",
+        "$moved = @()",
+        "$installed = @()",
+        "if (Test-Path -LiteralPath $backupDir) { throw 'Existing backup, update cancelled.' }",
+        "[IO.Directory]::CreateDirectory($newDir) | Out-Null",
         "try {",
-        f"    $names = @('ORCA-View.exe', '_internal', 'LICENSE', 'THIRD_PARTY_NOTICES.md', {_ps_single_quote(_PORTABLE_README_NAME)})",
         "    foreach ($n in $names) {",
-        "        $oldPath = Join-Path $appDir $n",
-        "        if (Test-Path -LiteralPath $oldPath) {",
-        "            Move-Item -LiteralPath $oldPath -Destination (Join-Path $backupDir $n) -Force",
-        "            $movedItems += $n",
+        "        $src = Join-Path $srcRoot $n",
+        "        if (Test-Path -LiteralPath $src) {",
+        "            Copy-Item -LiteralPath $src -Destination (Join-Path $newDir $n) -Recurse -Force",
         "        }",
         "    }",
-        "    Get-ChildItem -LiteralPath $srcRoot -Force | ForEach-Object {",
-        "        Move-Item -LiteralPath $_.FullName -Destination (Join-Path $appDir $_.Name) -Force",
+        "    if (-not (Test-Path -LiteralPath (Join-Path $newDir 'ORCA-View.exe') -PathType Leaf) -or",
+        "        -not (Test-Path -LiteralPath (Join-Path $newDir '_internal') -PathType Container)) {",
+        "        throw 'Portable update payload incomplete.'",
         "    }",
-        "    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $backupDir",
-        "    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir",
-        "} catch {",
-        "    foreach ($n in $movedItems) {",
+        "    foreach ($n in $names) {",
+        "        $next = Join-Path $newDir $n",
+        "        if (-not (Test-Path -LiteralPath $next)) { continue }",
         "        $cur = Join-Path $appDir $n",
-        "        $bak = Join-Path $backupDir $n",
-        "        if ((Test-Path -LiteralPath $bak) -and (-not (Test-Path -LiteralPath $cur))) {",
-        "            Move-Item -LiteralPath $bak -Destination $cur -Force -ErrorAction SilentlyContinue",
+        "        if (Test-Path -LiteralPath $cur) {",
+        "            Move-Item -LiteralPath $cur -Destination (Join-Path $backupDir $n)",
+        "            $moved += $n",
         "        }",
+        "        Move-Item -LiteralPath $next -Destination $cur",
+        "        $installed += $n",
         "    }",
-        "    throw",
+        "    Start-Process -FilePath (Join-Path $appDir 'ORCA-View.exe') -WorkingDirectory $appDir",
+        "} catch {",
+        "    $cause = $_",
+        "    $failed = @()",
+        "    foreach ($n in $names) {",
+        "        $cur = Join-Path $appDir $n",
+        "        try {",
+        "            if ($installed -contains $n) {",
+        "                Move-Item -LiteralPath $cur -Destination (Join-Path $newDir $n)",
+        "            }",
+        "            if ($moved -contains $n) {",
+        "                Move-Item -LiteralPath (Join-Path $backupDir $n) -Destination $cur",
+        "                if (-not (Test-Path -LiteralPath $cur)) { throw 'Restore failed.' }",
+        "            }",
+        "        } catch { $failed += $n }",
+        "    }",
+        "    if ($failed.Count) { throw \"Restore failed for $failed. Backup retained at $backupDir\" }",
+        "    throw $cause",
         "}",
-        "$newExe = Join-Path $appDir 'ORCA-View.exe'",
-        "if (Test-Path -LiteralPath $newExe) {",
-        "    Start-Process -FilePath $newExe -WorkingDirectory $appDir",
-        "}",
+        "Remove-Item -Recurse -Force -LiteralPath $backupDir -ErrorAction SilentlyContinue",
+        "Remove-Item -Recurse -Force -LiteralPath $extractDir -ErrorAction SilentlyContinue",
         "",
     ])
     script_file.write_bytes(body.encode("utf-8-sig"))

@@ -574,7 +574,7 @@ class DetachedTabWindow(QWidget):
         self._native_release_timer.timeout.connect(self._poll_native_drag_release)
 
         self.setObjectName("detachedTabWindow")
-        self.setWindowTitle(f"{tr(raw_title)} — ORCA View")
+        self.setWindowTitle(f"{tr(raw_title)} — OrcaView")
         self.resize(400, 560)
         self.setMinimumSize(300, 260)
         self.setStyleSheet(f"QWidget#detachedTabWindow {{ background: {T.SURFACE}; }}")
@@ -650,7 +650,7 @@ class DetachedTabWindow(QWidget):
     def set_raw_title(self, raw_title: str) -> None:
         self.raw_title = raw_title
         disp = tr(raw_title)
-        self.setWindowTitle(f"{disp} — ORCA View")
+        self.setWindowTitle(f"{disp} — OrcaView")
         self._tab_chip.setText(disp)
         self._btn_dock.setToolTip(tr("停靠回面板"))
 

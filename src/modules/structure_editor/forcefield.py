@@ -1,12 +1,21 @@
 # -*- coding: utf-8 -*-
 """structure_editor.forcefield —— 选中片段 / 全分子的力场优化。
 
-默认用 RDKit MMFF94（或 UFF）：被"固定"的原子用 AddFixedPoint 钉住，
-只动用户框选/套索选中的那部分。RDKit 缺失时回退到纯 numpy 简谐力场 + 最速下降。
+默认使用 OV_UFF，记录实际引擎和收敛状态，显式选区外的原子保持固定。
 """
 from __future__ import annotations
 
+from core.i18n import tr
 from .model import Structure
+
+
+def optimization_status(result: Structure) -> str:
+    engine, converged, iterations = result.optimization_report
+    status = tr("已收敛") if converged else tr("未收敛，请检查结构")
+    method = engine if engine == "OV_UFF" else tr("备用方法 {engine}", engine=engine)
+    if iterations is not None:
+        status += tr("（迭代 {n} 次）", n=iterations)
+    return f"{method} · {status}"
 
 
 def optimize(struct: Structure, indices: list[int] | None = None,
@@ -74,11 +83,14 @@ def _optimize_ov_native(struct: Structure, indices: list[int] | None,
         bonds=bonds or None,
         bond_orders=orders or None,
         fixed_atoms=fixed,
-        max_iterations=max(100, int(max_iters)),
+        max_iterations=max(1, int(max_iters)),
         restraint_k=float(restraint_k),
     )
     out = struct.copy()
-    opt_xyz = res["coords"]
+    out.optimization_report = (res["engine"], res["converged"], res["iterations"])
+    opt_xyz = np.asarray(res["coords"], dtype=float)
+    if opt_xyz.shape != (n, 3) or not np.isfinite(opt_xyz).all():
+        raise ValueError("Non-finite optimized coordinates")
     for i, a in enumerate(out.atoms):
         a.x, a.y, a.z = float(opt_xyz[i, 0]), float(opt_xyz[i, 1]), float(opt_xyz[i, 2])
     return out
@@ -99,6 +111,7 @@ def _optimize_rdkit(struct, indices, ff, max_iters):
             ffobj = None
     # MMFF 不支持该元素/键态时自动无缝回退到全周期表支持的 UFF
     if ffobj is None:
+        ff = "UFF"
         try:
             ffobj = AllChem.UFFGetMoleculeForceField(mol)
         except Exception:  # noqa: BLE001
@@ -110,8 +123,10 @@ def _optimize_rdkit(struct, indices, ff, max_iters):
         fixed = set(range(n)) - set(indices)
         for i in fixed:
             ffobj.AddFixedPoint(i)
-    ffobj.Minimize(maxIts=max_iters)
-    return from_rdkit(mol)
+    rc = ffobj.Minimize(maxIts=max_iters)
+    out = from_rdkit(mol)
+    out.optimization_report = (ff, rc == 0, None)
+    return out
 
 
 def _optimize_fallback(struct, indices, max_iters):
@@ -139,11 +154,14 @@ def _optimize_fallback(struct, indices, max_iters):
                 angles.append((ns[a], k, ns[b]))
     movable = set(indices) if indices is not None else set(range(len(symbols)))
 
+    bonded = {(min(i, j), max(i, j)) for i, j, _ in bonds}
+    radii = [covalent_radius(s) for s in symbols]
+
     def energy(x):
         e = 0.0
         for i, j, _ in bonds:
             r = np.linalg.norm(x[i] - x[j])
-            r0 = covalent_radius(symbols[i]) + covalent_radius(symbols[j])
+            r0 = radii[i] + radii[j]
             e += 300.0 * (r - r0) ** 2
         for i, j, k in angles:
             v1 = x[i] - x[j]
@@ -153,16 +171,18 @@ def _optimize_fallback(struct, indices, max_iters):
             e += 40.0 * (th - 109.5) ** 2
         for i in range(len(x)):
             for j in range(i + 1, len(x)):
-                if (i, j) in {(b[0], b[1]) for b in bonds}:
+                if (i, j) in bonded:
                     continue
                 r = np.linalg.norm(x[i] - x[j])
-                r0 = covalent_radius(symbols[i]) + covalent_radius(symbols[j])
+                r0 = radii[i] + radii[j]
                 if r < 0.8 * r0:
                     e += 200.0 * (0.8 * r0 - r) ** 2
         return e
 
     step = 0.01
-    for _ in range(max_iters):
+    converged = False
+    iterations = 0
+    for iterations in range(1, max_iters + 1):
         g = np.zeros_like(coords)
         e0 = energy(coords)
         h = 1e-4
@@ -172,10 +192,12 @@ def _optimize_fallback(struct, indices, max_iters):
                 g[i, d] = (energy(coords) - e0) / h
                 coords[i, d] -= h
         if np.linalg.norm(g) < 1e-3:
+            converged = True
             break
         coords -= step * g / (np.linalg.norm(g) + 1e-9)
 
     out = struct.copy()
+    out.optimization_report = ("HARMONIC", converged, iterations)
     for i, a in enumerate(out.atoms):
         a.x, a.y, a.z = float(coords[i, 0]), float(coords[i, 1]), float(coords[i, 2])
     return out

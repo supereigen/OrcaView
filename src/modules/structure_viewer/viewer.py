@@ -114,6 +114,20 @@ _BOND_TPL: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 from display import AxesOverlay as _AxesOverlay
 
 
+def _mesh_lod(n: int, quality: str, animating: bool = False) -> tuple[int, int]:
+    """Use identical geometry budgets for precomputation and display."""
+    subdiv, radial = QUALITY.get(quality, QUALITY["high"])
+    if n > 2000:
+        subdiv, radial = 1, 8
+    elif n > 500:
+        subdiv, radial = 2, 12
+    elif quality == "high" and n > 80:
+        subdiv, radial = 2, 18
+    if animating:
+        return min(subdiv, 1 if n > 500 else 2), min(radial, 8 if n > 500 else 10)
+    return subdiv, radial
+
+
 def precompute_structure_buffers(
     symbols: list[str], coords: np.ndarray, quality: str = "high",
     appearance: dict | None = None, *, bond_overrides=(),
@@ -125,9 +139,7 @@ def precompute_structure_buffers(
     app = dict(DEFAULT_APPEARANCE)
     if isinstance(appearance, dict):
         app.update({k: v for k, v in appearance.items() if k in DEFAULT_APPEARANCE})
-    subdiv, radial = QUALITY.get(quality, QUALITY["high"])
-    if quality == "high" and len(symbols) > 80:
-        subdiv, radial = 2, 18
+    subdiv, radial = _mesh_lod(len(symbols), quality)
     am = build_atom_mesh(
         symbols, coords, subdiv,
         scheme=app["scheme"], mono=tuple(app["mono_color"]),
@@ -156,7 +168,7 @@ def precompute_structure_buffers(
     sphere_n = np.tile(tpl_fv.reshape(-1, 3), (len(symbols), 1)) if len(am["faces"]) else None
     bond_n = None
     if len(bm["faces"]):
-        _, bond_n = build_bond_fast_buffers(coords, bonds, orders, radial, float(app["bond_radius"]))
+        _, bond_n = build_bond_fast_buffers(coords, bonds, orders, radial, float(app["bond_radius"]), symbols)
     return {
         "quality": quality,
         "preset": app.get("preset", "motong"),
@@ -432,16 +444,7 @@ class StructureCanvas(SceneCanvas):
             if n <= 2000:
                 return (3, 20)
             return (2, 12)
-        subdiv, radial = QUALITY.get(self._quality, QUALITY["high"])
-        if self._anim_mode and (subdiv > 2 or n > 25):
-            return (2, 10)
-        if n > 2000:
-            return (1, 8)
-        if n > 500:
-            return (2, 12)
-        if self._quality == "high" and n > 80:
-            return (2, 18)
-        return (subdiv, radial)
+        return _mesh_lod(n, self._quality, self._anim_mode)
 
     def hibernate_secondary_buffers(self) -> None:
         """后台非活动标签页显存休眠（>4 个三维文档时触发）：释放表面/轨道重型 VBO，切回时即时恢复。"""
@@ -764,7 +767,7 @@ class StructureCanvas(SceneCanvas):
                     bn = bond_n_pre
                 else:
                     _, bn = build_bond_fast_buffers(
-                        self.coords, bonds, orders, radial, float(app["bond_radius"]))
+                        self.coords, bonds, orders, radial, float(app["bond_radius"]), self.symbols)
                 f_bond.set_normals_fast(bn)
             self.view.add(self._mesh_bonds)
         else:
@@ -838,7 +841,7 @@ class StructureCanvas(SceneCanvas):
                         f_gb._skip_auto_normals = True
                         _, gbn = build_bond_fast_buffers(
                             self.coords, ghost_bonds, ghost_orders, g_rad,
-                            float(app["bond_radius"]))
+                            float(app["bond_radius"]), self.symbols)
                         f_gb.set_normals_fast(gbn)
                     self._mesh_bonds_ghost.order = 3
                     self.view.add(self._mesh_bonds_ghost)
@@ -885,6 +888,35 @@ class StructureCanvas(SceneCanvas):
                 self._apply_surface_visual()
         self.update()
 
+    def set_trajectory_frame(self, symbols, coords, quality, *, refit=False):
+        """Reuse buffers only if the new frame still has the same colored bond segments."""
+        if list(symbols) != list(self.symbols) or self.coords.shape != coords.shape:
+            self.load_structure(symbols, coords, quality, preserve_view=True, refit=refit)
+            return
+        self.coords = np.asarray(coords, dtype=np.float64)
+        self._cached_pivot = None
+        self._vib_base = self._vib_vectors = None
+        bonds, orders = self._current_bonds()
+        visible, ghost = [], []
+        for pair, order in zip(bonds, orders):
+            target = ghost if pair[0] in self._hidden or pair[1] in self._hidden else visible
+            target.append((pair, order))
+        unchanged = (quality == self._quality and not self._show_nonbonded
+                     and not self.appearance["publication"]
+                     and visible == list(zip(self._cached_bonds, self._cached_orders))
+                     and ghost == list(zip(self._anim_ghost_bonds, self._anim_ghost_orders)))
+        if unchanged:
+            self.set_coords(self.coords)
+        else:
+            self._quality = quality
+            self._surface_result = self._esp_extrema_info = None
+            self._rebuild_meshes()
+            self._schedule_surface()
+            self._rebuild_atom_labels()
+            self.update()
+        if refit:
+            self._fit_camera(preserve_rotation=True)
+
     def set_coords(self, coords: np.ndarray) -> None:
         """极速更新坐标（振动动画/滑杆实时位移）：含隐藏原子(Ctrl+H)也全程直写 GPU VertexBuffer，60 FPS 无卡顿。"""
         self.coords = np.asarray(coords, dtype=np.float64)
@@ -920,7 +952,7 @@ class StructureCanvas(SceneCanvas):
         if self._mesh_bonds is not None and self._cached_bonds:
             bv, bn = build_bond_fast_buffers(
                 self.coords, self._cached_bonds, self._cached_orders,
-                self._anim_radial, float(self.appearance["bond_radius"]))
+                self._anim_radial, float(self.appearance["bond_radius"]), self.symbols)
             self._mesh_bonds._vertices.set_data(bv, convert=False)
             f_bond = self._mesh_bonds.shading_filter
             if f_bond is not None and hasattr(f_bond, "set_normals_fast"):
@@ -942,7 +974,7 @@ class StructureCanvas(SceneCanvas):
         if self._mesh_bonds_ghost is not None and getattr(self, "_anim_ghost_bonds", None):
             gbv, gbn = build_bond_fast_buffers(
                 self.coords, self._anim_ghost_bonds, self._anim_ghost_orders,
-                self._anim_ghost_radial, float(self.appearance["bond_radius"]))
+                self._anim_ghost_radial, float(self.appearance["bond_radius"]), self.symbols)
             self._mesh_bonds_ghost._vertices.set_data(gbv, convert=False)
             f_gb = self._mesh_bonds_ghost.shading_filter
             if f_gb is not None and hasattr(f_gb, "set_normals_fast"):
@@ -3456,6 +3488,6 @@ def run(path: str, quality: str = "high") -> None:
 
     win = StructureCanvas()  # 默认浅色背景（行为活化能：跟随系统默认白底）
     win.load_structure(symbols, coords, quality)
-    win.title = f"ORCA View · structure_viewer {path}"
+    win.title = f"OrcaView · structure_viewer {path}"
     win.show()
     sys.exit(app.exec())

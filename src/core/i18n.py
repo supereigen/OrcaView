@@ -65,6 +65,17 @@ def tr(zh_text: str, *, _lang: str | None = None, **kwargs) -> str:
 
 
 _EN_CATALOG = {
+    "正在取消": "Cancelling",
+    "超出资源上限": "Exceeds resource limits",
+    "终止失败，仍在监控": "Termination failed, still monitoring",
+    "未找到结构匹配的单点计算。": "No single-point calculation matched this structure.",
+    "正在计算轨道 {n}…": "Computing orbital {n}…",
+    "网格 {x}×{y}×{z}（{step} Å · {size}k 点）": "Grid {x}×{y}×{z} ({step} Å · {size}k points)",
+    "重建网格（{quality}）…": "Rebuilding the grid ({quality})…",
+    "轨道计算失败：{error}": "Orbital calculation failed: {error}",
+    "未收敛，请检查结构": "Not converged. Check the structure.",
+    "备用方法 {engine}": "Fallback method {engine}",
+    "（迭代 {n} 次）": " ({n} iterations)",
     # Top bar
     "工具 ▾": "Tools ▾",
     "设置": "Settings",
@@ -176,9 +187,9 @@ _EN_CATALOG = {
     "关闭前提示未保存修改": "Warn of Unsaved Changes on Close",
     "自动检测已打开文件的外部修改": "Detect External Changes to Open Files",
     "启动时显示免责声明": "Show Disclaimer at Startup",
-    "每次启动软件时显示项目免责声明窗口": "Show the project disclaimer window each time ORCA View starts",
+    "每次启动软件时显示项目免责声明窗口": "Show the project disclaimer window each time OrcaView starts",
     "开启后，当前文档对应的磁盘文件被外部程序（如正在运行的 ORCA）修改后，将弹窗询问是否重新载入":
-        "When enabled, ORCA View asks whether to reload the active document after its file is modified by "
+        "When enabled, OrcaView asks whether to reload the active document after its file is modified by "
         "another program (for example, a running ORCA job)",
     # 3D display
     "分子外观": "Molecular Appearance",

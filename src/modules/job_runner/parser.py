@@ -2142,8 +2142,6 @@ class _IncrementalCoreParser:
         }
 
         scf_blocks = [b for b in self._scf_blocks if b["rows"]]
-        latest_scf_block = scf_blocks[-1] if scf_blocks else None
-        scf = latest_scf_block["rows"] if latest_scf_block else []
         scf_history = [
             {
                 "index": b["index"],
@@ -2176,10 +2174,11 @@ class _IncrementalCoreParser:
         # 绝不原地修改 self._opt_cycles 内部状态，仅在快照副本上派生态能量差与 SCF 步数
         resolved_blocks: list[dict] = []
         for b in scf_blocks:
-            bc = dict(b)
+            bc = dict(b, rows=list(b["rows"]), algos=list(b["algos"]))
             bc["tols"] = resolve_scf_tolerances(b.get("tols"), route=route, task=task)
             resolved_blocks.append(bc)
         scf_blocks = resolved_blocks
+        scf = scf_blocks[-1]["rows"] if scf_blocks else []
         latest_scf_block = scf_blocks[-1] if scf_blocks else None
         scf_tols = (
             dict(latest_scf_block["tols"])
@@ -2395,8 +2394,10 @@ class OutMonitor:
 
     _READ_CHUNK_BYTES = 1024 * 1024  # 1 MB 分片读取，避免大积压单次分配峰值
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, tail_limit: int | None = None):
         self.path = str(path)
+        self.tail_limit = tail_limit
+        self._retained = 0
         self.offset = 0
         self._encoding: str | None = None
         self._decoder = None
@@ -2438,6 +2439,7 @@ class OutMonitor:
         self._last_mtime_ns = -1
         self._head_sample = b""
         self._chunks.clear()
+        self._retained = 0
         self._text = ""
         self._text_dirty = False
         self._total_chars = 0
@@ -2448,7 +2450,7 @@ class OutMonitor:
         self._cached_snap = None
         self._cached_offset = -1
 
-    def read_new(self) -> bool:
+    def read_new(self, *, cancelled=None, max_bytes=None) -> bool:
         if not os.path.isfile(self.path):
             return False
         try:
@@ -2484,11 +2486,15 @@ class OutMonitor:
             return was_reset
 
         remaining = size - self.offset
+        if max_bytes is not None:
+            remaining = min(remaining, max_bytes)
         read_any = False
         try:
             with open(self.path, "rb") as fh:
                 fh.seek(self.offset)
                 while remaining > 0:
+                    if cancelled is not None and cancelled():
+                        return read_any
                     chunk = fh.read(min(remaining, self._READ_CHUNK_BYTES))
                     if not chunk:
                         break
@@ -2509,6 +2515,11 @@ class OutMonitor:
                     decoded = self._decoder.decode(chunk, final=False)
                     if decoded:
                         self._chunks.append(decoded)
+                        self._retained += len(decoded)
+                        if self.tail_limit and self._retained > self.tail_limit * 2:
+                            self._chunks = ["".join(self._chunks)[-self.tail_limit:]]
+                            self._retained = self.tail_limit
+                            self._text = ""
                         self._delta_chunks.append(decoded)
                         self._delta_chars += len(decoded)
                         if self._delta_chars > 280_000:
@@ -2545,7 +2556,7 @@ class OutMonitor:
         return delta, self._total_chars, was_rst
 
     @property
-    def text(self) -> str:
+    def tail_text(self) -> str:
         if self._text_dirty:
             self._text = "".join(self._chunks)
             self._chunks = [self._text] if self._text else []
@@ -2555,6 +2566,13 @@ class OutMonitor:
                 return ""
             return self._pending_bytes.decode("utf-8", errors="replace")
         return self._text
+
+    @property
+    def text(self) -> str:
+        if self._retained >= self._total_chars:
+            return self.tail_text
+        with open(self.path, "rb") as source:
+            return source.read(self.offset).decode(self._encoding or "utf-8", errors="replace")
 
     def snapshot(self, task_hint: str | None = None, *, include_details: bool = True) -> dict:
         if (

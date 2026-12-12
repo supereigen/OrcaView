@@ -6,6 +6,8 @@ import hashlib
 import io
 from pathlib import Path
 import tempfile
+import subprocess
+import os
 import threading
 import unittest
 from unittest.mock import patch
@@ -215,6 +217,33 @@ class UpdaterTests(unittest.TestCase):
                 with self.assertRaises(updater.UpdateError):
                     updater.download_asset(asset, dest, cancel_event=evt)
             self.assertFalse(list(dest.glob("*.part")))
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell rollback")
+    def test_partial_upgrade_restores_all_old_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = root / "旧版 [test]"
+            (app / "_internal").mkdir(parents=True)
+            (app / "_internal" / "VERSION").write_bytes(b"old")
+            (app / "ORCA-View.exe").write_bytes(b"old-exe")
+            (app / "user.xyz").write_bytes(b"keep")
+            zip_path = root / "test.zip"
+            zip_path.write_bytes(_make_zip_bytes({
+                "ORCA-View.exe": b"new-exe", "_internal/VERSION": b"new", "user.xyz": b"unsafe",
+            }))
+            script = updater.prepare_portable_update_script(
+                zip_path, app, current_pid=99999999, staging_dir=root / "stage")
+            body = script.read_text(encoding="utf-8-sig")
+            injection = "if ($n -eq '_internal') { throw 'Injected failure' }"
+            script.write_text(body.replace("Move-Item -LiteralPath $next -Destination $cur", injection +
+                              "\n        Move-Item -LiteralPath $next -Destination $cur"), encoding="utf-8-sig")
+            result = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                     "-File", str(script)], capture_output=True, timeout=20)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"Injected failure", result.stderr)
+            self.assertEqual((app / "ORCA-View.exe").read_bytes(), b"old-exe")
+            self.assertEqual((app / "_internal" / "VERSION").read_bytes(), b"old")
+            self.assertEqual((app / "user.xyz").read_bytes(), b"keep")
 
     def test_prepare_portable_update_script_and_zip_slip_guard(self):
         with tempfile.TemporaryDirectory() as td:

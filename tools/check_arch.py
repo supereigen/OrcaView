@@ -23,10 +23,17 @@ MIN_SCANNED = 100  # 防假通过：扫描文件数低于此值即视为路径�
 
 _FORBIDDEN_BY_LAYER: dict[str, set[str]] = {
     "core": {"app", "modules", "parsing", "display", "file_output", "vendor"},
-    "parsing": {"app", "modules", "display", "file_output"},
+    "parsing": {"app", "modules", "display", "file_output", "vendor"},
     "file_output": {"app", "modules", "parsing", "display"},
     "display": {"app", "modules", "parsing"},
 }
+
+
+def _parsing_allowed(own: str, full: str) -> bool:
+    if own in {"thermochemistry", "batch_processor"}:
+        return True
+    return (own in {"structure_viewer", "structure_editor"}
+            and full.split(".")[:2] == ["parsing", "structure_formats"])
 
 
 def _imported_roots(py: Path) -> list[tuple[int, str, str]]:
@@ -40,14 +47,16 @@ def _imported_roots(py: Path) -> list[tuple[int, str, str]]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root = alias.name.split(".", 1)[0]
-                found.append((node.lineno, root, alias.name))
+                target = alias.name.removeprefix("src.")
+                found.append((node.lineno, target.split(".", 1)[0], target))
         elif isinstance(node, ast.ImportFrom):
-            if node.level and node.level > 0:
-                continue  # 模块内部相对导入合法
+            package = py.relative_to(SRC_ROOT).parts[:-1]
+            base = package[:len(package) - node.level + 1] if node.level else ()
             if node.module:
-                root = node.module.split(".", 1)[0]
-                found.append((node.lineno, root, node.module))
+                base += tuple(node.module.split("."))
+            for alias in node.names:
+                full = ".".join((*base, alias.name)).removeprefix("src.")
+                found.append((node.lineno, full.split(".", 1)[0], full))
     return found
 
 
@@ -68,6 +77,11 @@ def violations() -> tuple[list[str], int]:
                     msgs.append(f"src/modules/{rel}:{lineno} 语法错误: {full}")
                 elif root == "app":
                     msgs.append(f"src/modules/{rel}:{lineno} 禁止反向依赖 app ({full})")
+                elif root == "parsing" and not _parsing_allowed(own, full):
+                    if (own == "vibration_viewer" and py.name.startswith("test_")
+                            and full == "parsing.parse_file"):
+                        continue
+                    msgs.append(f"src/modules/{rel}:{lineno} -> {full}（超出解析层接口范围）")
                 elif root == "modules":
                     parts = full.split(".")
                     if len(parts) >= 2 and parts[1] != own:
@@ -86,8 +100,8 @@ def violations() -> tuple[list[str], int]:
                 if root == "__syntax_error__":
                     msgs.append(f"{rel}:{lineno} 语法错误: {full}")
                 elif root in forbidden:
-                    # 单元测试允许测试 file_output 联动，但严禁跨功能模块
-                    if is_test and layer == "display" and root == "file_output":
+                    # Parsing regression tests use the grid value type as a fixture.
+                    if is_test and layer == "parsing" and full == "vendor.orcaview.grid.Grid":
                         continue
                     msgs.append(f"{rel}:{lineno} -> {full}（违反 {layer}/ 层依赖边界）")
 

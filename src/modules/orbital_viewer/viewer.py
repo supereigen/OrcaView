@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import math
 import threading
-import time
 from collections import OrderedDict
 
 import numpy as np
@@ -32,21 +31,21 @@ from PySide6.QtWidgets import (  # noqa: E402
 from core import settings, ui_tokens as T
 from core.i18n import tr  # noqa: E402
 from core.elements import hill_formula  # noqa: E402
-from core.tasks import run_in_background  # noqa: E402
+from .render_queue import OrbitalRenderQueue  # noqa: E402
 from display.progress_overlay import LoadingProgressOverlay  # noqa: E402
 from display.ui_kit import draw_line_icon  # noqa: E402
 from display.workspace_docks import LightDirectionPad  # noqa: E402
 from modules.orbital_viewer.basis import (GRID_QUALITY, MOEvaluator,  # noqa: E402
                                           make_grid)
 from modules.orbital_viewer.cache import (  # noqa: E402
-    OrbitalDiskCache, frontier_indices, frontier_prefetch_targets, frontier_window,
+    OrbitalDiskCache, frontier_indices, frontier_window,
 )
 from modules.orbital_viewer.levels_widget import (  # noqa: E402
     OrbitalEntry, OrbitalLevelListWidget,
 )
 from modules.orbital_viewer.molden import Molden, MoldenError, parse_molden  # noqa: E402
 from modules.orbital_viewer.surface import (  # noqa: E402
-    Surface, apply_analytical_normals, extract_both,
+    Surface,
 )
 
 
@@ -77,153 +76,22 @@ def _molden_to_entries(molden: Molden, disk_cache: OrbitalDiskCache, grid) -> li
 
 
 class _OrbProgressBridge(QObject):
-    updated = Signal(int, str)
+    updated = Signal(int, int, str)
     prefetched = Signal(int, int, int)  # (orbital_idx, done_count, total_count)
     previewReady = Signal(int, int, object)  # (eval_seq, orbital_idx, coarse_surfaces)
 
 
-def _prepare_surfaces_background(
-    surfs: list[Surface],
-    eval_snap: MOEvaluator | None,
-    orb_idx: int,
-    molden_snap: Molden | None,
-    *,
-    analytic: bool = True,
-    fast_preview: bool = False,
-) -> list[Surface]:
-    """在后台线程一步到位完成解析 GTO 顶点法线 ∇ψ 与 Tachyon 轨道 AO 遮挡预计算（Qt 主线程 0 计算）。"""
-    non_empty = [s for s in (surfs or ()) if not s.is_empty]
-    if not non_empty:
-        return surfs
-    for s in non_empty:
-        try:
-            setattr(s, "_fast_preview", bool(fast_preview))
-        except Exception:  # noqa: BLE001
-            pass
-    if fast_preview:
-        return surfs
-
-    if eval_snap is not None and orb_idx >= 0:
-        apply_analytical_normals(non_empty, eval_snap, orb_idx, enabled=analytic)
-
-    if molden_snap is not None and len(molden_snap.coords) > 0:
-        try:
-            from core.elements import lookup
-            from vendor.orcaview.lighting import compute_orbital_ao
-            coords = molden_snap.coords
-            atom_r = np.array([float(lookup(sym)["rcov"]) * 0.48 for sym in molden_snap.symbols], dtype=np.float32)
-            raw_ao = compute_orbital_ao(non_empty, coords, atom_r, strength=0.75)
-            for s, a in zip(non_empty, raw_ao):
-                occ = np.clip((1.0 - a) / np.float32(0.75), 0.0, 1.0).astype(np.float32)
-                setattr(s, "_occ_cache", occ)
-                setattr(s, "_occ_cache_n", len(coords))
-        except Exception:  # noqa: BLE001
-            pass
-    return surfs
-
-
-def _prefetch_frontier_worker(
-    owner,
-    gen: int,
-    targets: list[int],
-    grid_snap,
-    iso_snap: float,
-    eval_snap: MOEvaluator,
-) -> None:
-    """后台预计算前线轨道：命中缓存立即跳过，未命中轨道按批调用 values_on_grid_batch 单遍多轨道求值。"""
-    import os
-    import time as _t
-
-    total = len(targets)
-    bg_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
-    molden_snap = getattr(owner, "molden", None)
-    analytic_snap = bool(getattr(owner, "_analytic_normals", True))
-    done = 0
-    to_compute: list[int] = []
-
-    for orb_idx in targets:
-        if owner._closed or gen != owner._prefetch_gen:
-            return
-        if owner._get_surf_cache(orb_idx, iso_snap) is not None:
-            done += 1
-            owner._prog_bridge.prefetched.emit(orb_idx, done, total)
-            continue
-        disk_surfs = owner._disk_cache.get_surfaces(orb_idx, grid_snap, iso_snap)
-        if disk_surfs is not None:
-            if owner._closed or gen != owner._prefetch_gen:
-                return
-            owner._put_surf_cache(orb_idx, iso_snap, disk_surfs)
-            done += 1
-            owner._prog_bridge.prefetched.emit(orb_idx, done, total)
-            continue
-        vals = owner._get_ram_cache(orb_idx)
-        if vals is None:
-            vals = owner._disk_cache.get(orb_idx, grid_snap)
-        if vals is not None:
-            surfs = extract_both(vals, grid_snap, iso_snap)
-            del vals
-            if owner._closed or gen != owner._prefetch_gen:
-                return
-            _prepare_surfaces_background(
-                surfs, eval_snap, orb_idx, molden_snap, analytic=analytic_snap,
-            )
-            owner._disk_cache.put_surfaces(orb_idx, grid_snap, iso_snap, surfs)
-            owner._put_surf_cache(orb_idx, iso_snap, surfs)
-            done += 1
-            owner._prog_bridge.prefetched.emit(orb_idx, done, total)
-            continue
-        to_compute.append(orb_idx)
-
-    if not to_compute:
-        return
-
-    # 限制每批体数据内存 ≤128 MB，默认每批 4 条轨道共用一次 C++20 单遍径向收缩
-    grid_bytes = max(1, int(grid_snap.size) * 4)
-    batch_size = max(1, min(4, (128 * 1024 * 1024) // grid_bytes))
-
-    for start in range(0, len(to_compute), batch_size):
-        if owner._closed or gen != owner._prefetch_gen:
-            return
-        chunk = to_compute[start:start + batch_size]
-        if len(chunk) == 1:
-            orb_idx = chunk[0]
-            batch_map = {orb_idx: eval_snap.values_on_grid(orb_idx, grid_snap, n_threads=bg_threads)}
-        else:
-            batch_map = eval_snap.values_on_grid_batch(chunk, grid_snap, n_threads=bg_threads)
-        if owner._closed or gen != owner._prefetch_gen:
-            return
-        for orb_idx in chunk:
-            if owner._closed or gen != owner._prefetch_gen:
-                return
-            vals = batch_map.pop(orb_idx, None)
-            if vals is None:
-                continue
-            surfs = extract_both(vals, grid_snap, iso_snap)
-            _prepare_surfaces_background(
-                surfs, eval_snap, orb_idx, molden_snap, analytic=analytic_snap,
-            )
-            if owner._closed or gen != owner._prefetch_gen:
-                del vals
-                return
-            owner._disk_cache.put_surfaces(orb_idx, grid_snap, iso_snap, surfs)
-            owner._disk_cache.put(orb_idx, grid_snap, vals)
-            del vals
-            owner._put_surf_cache(orb_idx, iso_snap, surfs)
-            done += 1
-            owner._prog_bridge.prefetched.emit(orb_idx, done, total)
-        _t.sleep(0.01)
-
-VIEW_BG = "#FFFFFF"
+VIEW_BG = T.VIEW_BG
 TXT = "#101828"
 DIM = "#667085"
 BORDER = "#E4E7EC"
 BORDER_STRONG = "#D0D5DD"
-ACCENT = "#2563EB"
+ACCENT = T.ACCENT
 ACCENT_SOFT = "#EAF0FE"
-SURFACE = "#FFFFFF"
+SURFACE = T.SURFACE
 SURFACE_2 = "#FBFCFD"
-ACCENT_HOMO = "#C2410C"   # HOMO 标记（琥珀）
-ACCENT2 = "#1D4ED8"       # LUMO
+ACCENT_HOMO = T.ORANGE_ACCENT   # HOMO 标记（琥珀）
+ACCENT2 = T.ACCENT_HOVER       # LUMO
 VIRTUAL = "#98A2B3"
 
 # 精选四大经典科研轨道渲染风格（严格对齐 VMD / Tachyon 物理光照与配色）
@@ -461,14 +329,14 @@ class _StyleChipButton(QPushButton):
         checked = self.isChecked()
         hovered = self.underMouse()
         if checked:
-            p.setPen(QPen(QColor("#2563EB"), 1.5))
+            p.setPen(QPen(QColor(T.ACCENT), 1.5))
             p.setBrush(QColor("#EFF6FF"))
         elif hovered:
             p.setPen(QPen(QColor("#CBD5E1"), 1.0))
-            p.setBrush(QColor("#F8FAFC"))
+            p.setBrush(QColor(T.SURFACE_ALT))
         else:
             p.setPen(QPen(QColor("#E2E8F0"), 1.0))
-            p.setBrush(QColor("#FFFFFF"))
+            p.setBrush(QColor(T.SURFACE))
         p.drawRoundedRect(r, 7.0, 7.0)
 
         cy = self.height() * 0.5
@@ -483,7 +351,7 @@ class _StyleChipButton(QPushButton):
         f.setPointSize(9)
         f.setBold(checked)
         p.setFont(f)
-        p.setPen(QColor("#1D4ED8") if checked else QColor("#334155"))
+        p.setPen(QColor(T.ACCENT_HOVER) if checked else QColor("#334155"))
         p.drawText(QRectF(33.0, 0.0, self.width() - 37.0, float(self.height())),
                    Qt.AlignLeft | Qt.AlignVCenter, self._title)
 
@@ -1125,7 +993,7 @@ class OrbitalCanvas(SceneCanvas):
 # 主窗口
 # ---------------------------------------------------------------------------
 
-class OrbitalWindow(QMainWindow):
+class OrbitalWindow(OrbitalRenderQueue, QMainWindow):
     """拖入 .molden 后打开的轨道查看窗口。"""
 
     def __init__(self, path: str, molden: Molden | None = None, parent=None,
@@ -1154,11 +1022,10 @@ class OrbitalWindow(QMainWindow):
         self._prefetch_gen = 0
         self._closed = False
         self._prog_bridge = _OrbProgressBridge(self)
-        self._prog_bridge.updated.connect(self._on_progress)
+        self._prog_bridge.updated.connect(self._progress_for_request)
         self._prog_bridge.prefetched.connect(self._on_prefetched)
         self._prog_bridge.previewReady.connect(self._on_coarse_preview)
         from PySide6.QtCore import QTimer
-        self._iso_seq = 0
         self._iso_timer = QTimer(self)
         self._iso_timer.setSingleShot(True)
         self._iso_timer.timeout.connect(self._dispatch_iso_refresh)
@@ -1186,13 +1053,13 @@ class OrbitalWindow(QMainWindow):
     def _on_coarse_preview(self, seq: int, idx: int, surfs: object) -> None:
         if self._closed or self.molden is None or seq != self._eval_seq or idx != self._current:
             return
+        self._displayed_idx = idx
         self.canvas.set_surfaces(list(surfs or ()), fast_preview=True)
 
     def closeEvent(self, event):
         self._closed = True
         self._prefetch_gen += 1
-        self._eval_seq += 1
-        self._iso_seq += 1
+        self._invalidate_render()
         if getattr(self, "_disk_cache", None) is not None:
             self._disk_cache.cancel_pending()
         if getattr(self, "_iso_timer", None) is not None:
@@ -1679,7 +1546,7 @@ class OrbitalWindow(QMainWindow):
         ew, eh = int(sp_w.value()), int(sp_h.value())
         ss = 2 if cb_ssaa.isChecked() else 1
 
-        tag = f"MO{self._current + 1}" if self._current >= 0 else "MO"
+        tag = f"MO{self._displayed_idx + 1}" if self._displayed_idx >= 0 else "MO"
         src = _P(self.path)
         default = str(src.with_name(f"{src.stem}_{tag}.{fmt}"))
         filters = {
@@ -1723,7 +1590,8 @@ class OrbitalWindow(QMainWindow):
         self.spin.blockSignals(False)
         self._iso = iso
         if self.slider.isSliderDown():
-            self._iso_timer.start(16)
+            if not self._iso_timer.isActive():
+                self._iso_timer.start(16)
         else:
             self._refresh_surface(interactive=False)
 
@@ -1748,8 +1616,10 @@ class OrbitalWindow(QMainWindow):
             return
         self._quality = str(key)
         settings.set("orbital_quality", self._quality)
-        self.lbl_status.setText(f"重建网格（{self.combo_quality.currentText()}）…")
+        self.lbl_status.setText(tr("重建网格（{quality}）…", quality=self.combo_quality.currentText()))
         self.lbl_status.show()
+        self._invalidate_render()
+        self._prefetch_gen += 1
         self.grid = make_grid(self.molden.coords, padding=3.0, quality=self._quality)
         with self._cache_lock:
             self._cache.clear()
@@ -1760,268 +1630,21 @@ class OrbitalWindow(QMainWindow):
             self._show_orbital(self._current)
         self._start_frontier_prefetch()
 
-    # ------------------------------------------------------------ 预计算前线 8 条轨道（HOMO-3..LUMO+3）
-
-    @staticmethod
-    def _iso_key(iso: float) -> int:
-        return int(round(float(iso) * 10000.0))
-
-    def _put_surf_cache(self, idx: int, iso: float, surfs: list[Surface]) -> None:
-        key = (idx, self._iso_key(iso))
-        with self._cache_lock:
-            self._surf_cache[key] = surfs
-            self._surf_cache.move_to_end(key)
-            while len(self._surf_cache) > 16:
-                self._surf_cache.popitem(last=False)
-
-    def _get_surf_cache(self, idx: int, iso: float) -> list[Surface] | None:
-        key = (idx, self._iso_key(iso))
-        with self._cache_lock:
-            surfs = self._surf_cache.get(key)
-            if surfs is not None:
-                self._surf_cache.move_to_end(key)
-            return surfs
-
-    def _get_ram_cache(self, idx: int, *, touch: bool = False) -> np.ndarray | None:
-        with self._cache_lock:
-            vals = self._cache.get(idx)
-            if touch and vals is not None:
-                self._cache.move_to_end(idx)
-            return vals
-
-    def _start_frontier_prefetch(self):
-        """后台仅预计算 HOMO-3 至 LUMO+3 共 8 条前线轨道，其余轨道按需点击渲染。"""
-        if self._closed or self.molden is None or self.evaluator is None:
-            return
-        targets = frontier_prefetch_targets(self.molden, below=3, above=3, max_count=8)
-        if not targets:
-            return
-        self._prefetch_gen += 1
-        gen = self._prefetch_gen
-        grid_snap = self.grid
-        iso_snap = self._iso
-        eval_snap = self.evaluator
-        run_in_background(
-            lambda: _prefetch_frontier_worker(self, gen, targets, grid_snap, iso_snap, eval_snap)
-        )
-
-    def _put_ram_cache(self, idx: int, vals: np.ndarray):
-        """仅在内存中常驻极少数原始体数据网格（≤2 条且总计 ≤48 MB），其余走磁盘缓存与轻量等值面网格。"""
-        with self._cache_lock:
-            self._cache[idx] = vals
-            self._cache.move_to_end(idx)
-            max_bytes = 48 * 1024 * 1024
-            while len(self._cache) > 2 or (
-                len(self._cache) > 1
-                and sum(a.nbytes for a in self._cache.values()) > max_bytes
-            ):
-                self._cache.popitem(last=False)
-
-    # ------------------------------------------------------------ 计算与渲染
-
-    def _values_for(self, idx: int, progress=None) -> np.ndarray:
-        vals = self._get_ram_cache(idx, touch=True)
-        if vals is not None:
-            return vals
-        disk_vals = self._disk_cache.get(idx, self.grid)
-        if disk_vals is not None:
-            self._put_ram_cache(idx, disk_vals)
-            return disk_vals
-        vals = self.evaluator.values_on_grid(idx, self.grid, progress=progress)
-        self._disk_cache.put(idx, self.grid, vals)
-        self._put_ram_cache(idx, vals)
-        return vals
-
-    def _show_orbital(self, idx: int):
-        iso_snap = self._iso
-        grid_snap = self.grid
-
-        # 1. 内存等值面网格命中 → 跳过 Marching Cubes，直接刷新 GPU（< 15 ms）
-        cached_surfs = self._get_surf_cache(idx, iso_snap)
-        if cached_surfs is not None:
-            t0 = time.perf_counter()
-            vals = self._get_ram_cache(idx)
-            self._finish_orbital_render(idx, vals, cached_surfs, time.perf_counter() - t0, source_tag="内存缓存")
-            return
-
-        # 2. 磁盘预提取网格命中 → 直接加载三角网格，跳过 Marching Cubes（< 25 ms）
-        t0 = time.perf_counter()
-        disk_surfs = self._disk_cache.get_surfaces(idx, grid_snap, iso_snap)
-        if disk_surfs is not None:
-            self._put_surf_cache(idx, iso_snap, disk_surfs)
-            self._mark_orbital_cached(idx)
-            vals = self._get_ram_cache(idx)
-            self._finish_orbital_render(idx, vals, disk_surfs, time.perf_counter() - t0, source_tag="磁盘缓存")
-            return
-
-        # 3. 已有格点体数据（内存或磁盘），仅需按新等值面在后台线程提取网格（绝不阻塞界面）
-        cached_vals = self._get_ram_cache(idx)
-        if cached_vals is None:
-            cached_vals = self._disk_cache.get(idx, grid_snap)
-            if cached_vals is not None:
-                self._put_ram_cache(idx, cached_vals)
-
-        self._eval_seq += 1
-        seq = self._eval_seq
-        t0 = time.perf_counter()
-
-        eval_snap = self.evaluator
-        molden_snap = self.molden
-
-        if cached_vals is not None:
-            self.lbl_status.setText(f"正在提取轨道 {idx + 1} 等值面…")
-            self.lbl_status.show()
-
-            def _extract_only():
-                surfs = extract_both(cached_vals, grid_snap, iso_snap)
-                _prepare_surfaces_background(surfs, eval_snap, idx, molden_snap, analytic=True)
-                self._disk_cache.put_surfaces_async(idx, grid_snap, iso_snap, surfs)
-                return cached_vals, surfs
-
-            def _extract_done(res, err):
-                if self._closed or self.molden is None or seq != self._eval_seq or err is not None or res is None:
-                    return
-                vals, surfs = res
-                self._put_surf_cache(idx, iso_snap, surfs)
-                self._mark_orbital_cached(idx)
-                self._finish_orbital_render(idx, vals, surfs, time.perf_counter() - t0, source_tag="磁盘缓存")
-
-            run_in_background(_extract_only, on_done=_extract_done)
-            return
-
-        # 4. 首次计算 → 大网格先 20 ms 粗预览上屏，再后台精细求值并异步无阻塞落盘
-        self.lbl_status.setText(f"正在计算轨道 {idx + 1} …")
-        self.lbl_status.show()
-        self._on_progress(5, f"准备计算轨道 {idx + 1}（物理步长 {grid_snap.step:.3f} Å）")
-
-        def _work():
-            if eval_snap is None:
-                return None
-            if grid_snap.size >= 1_200_000 and molden_snap is not None and not self._closed and seq == self._eval_seq:
-                try:
-                    coarse_step = max(0.26, float(grid_snap.step) * 2.2)
-                    coarse_grid = make_grid(molden_snap.coords, padding=3.0, step=coarse_step, max_points=1_200_000)
-                    c_vals = eval_snap.values_on_grid(idx, coarse_grid)
-                    if not self._closed and seq == self._eval_seq:
-                        c_surfs = extract_both(c_vals, coarse_grid, iso_snap)
-                        _prepare_surfaces_background(
-                            c_surfs, eval_snap, idx, molden_snap, analytic=False, fast_preview=True,
-                        )
-                        self._prog_bridge.previewReady.emit(seq, idx, c_surfs)
-                except Exception:  # noqa: BLE001
-                    pass
-            if self._closed or seq != self._eval_seq:
-                return None
-            vals = eval_snap.values_on_grid(
-                idx, grid_snap,
-                progress=lambda pct, st: self._prog_bridge.updated.emit(min(88, pct), st),
-            )
-            if self._closed or seq != self._eval_seq:
-                return None
-            self._prog_bridge.updated.emit(92, "正在提取正负相位等值面…")
-            surfs = extract_both(vals, grid_snap, iso_snap)
-            _prepare_surfaces_background(surfs, eval_snap, idx, molden_snap, analytic=True)
-            self._disk_cache.put_surfaces_async(idx, grid_snap, iso_snap, surfs)
-            self._disk_cache.put_async(idx, grid_snap, vals)
-            return vals, surfs
-
-        def _done(res, err):
-            if self._closed or self.molden is None or seq != self._eval_seq:
-                return
-            if getattr(self, "_progress_overlay", None) is not None:
-                self._progress_overlay.hide_progress()
-            if err is not None or res is None:
-                self.lbl_status.setText(f"轨道计算失败：{err}")
-                self.lbl_status.show()
-                return
-            vals, surfs = res
-            self._put_ram_cache(idx, vals)
-            self._put_surf_cache(idx, iso_snap, surfs)
-            self._mark_orbital_cached(idx)
-            self._finish_orbital_render(idx, vals, surfs, time.perf_counter() - t0, source_tag="已缓存")
-
-        run_in_background(_work, on_done=_done)
-
-    def _finish_orbital_render(self, idx: int, vals: np.ndarray | None, surfs: list,
-                               dt: float, *, source_tag: str = ""):
-        self._values = vals
-        is_fast = any(getattr(s, "_fast_preview", False) for s in (surfs or ()))
-        if not is_fast and self.evaluator is not None and idx >= 0:
-            need_norm = any(
-                not s.is_empty and getattr(s, "_analytic_orb_idx", None) != int(idx)
-                for s in (surfs or ())
-            )
-            if need_norm:
-                apply_analytical_normals(surfs, self.evaluator, idx, enabled=True)
-        self.canvas.set_surfaces(surfs, fast_preview=is_fast)
-        self.lbl_status.hide()
-
-    def _refresh_surface(self, *, interactive: bool = False):
-        if self._current < 0 or self._closed:
-            return
-        idx = self._current
-        iso_snap = self._iso
-        grid_snap = self.grid
-        cached_surfs = self._get_surf_cache(idx, iso_snap)
-        if cached_surfs is not None:
-            for s in cached_surfs:
-                try:
-                    setattr(s, "_fast_preview", bool(interactive))
-                except Exception:  # noqa: BLE001
-                    pass
-            t0 = time.perf_counter()
-            self._finish_orbital_render(idx, self._values, cached_surfs, time.perf_counter() - t0, source_tag="内存缓存")
-            return
-        vals = self._values
-        if vals is None:
-            vals = self._get_ram_cache(idx)
-        if vals is None:
-            vals = self._disk_cache.get(idx, grid_snap)
-            if vals is not None:
-                self._put_ram_cache(idx, vals)
-        if vals is None:
-            self._show_orbital(idx)
-            return
-        self._values = vals
-        self._iso_seq += 1
-        iso_seq = self._iso_seq
-        eval_seq = self._eval_seq
-        eval_snap = self.evaluator
-        molden_snap = self.molden
-
-        def _extract():
-            surfs = extract_both(vals, grid_snap, iso_snap)
-            _prepare_surfaces_background(
-                surfs, eval_snap, idx, molden_snap,
-                analytic=not interactive, fast_preview=bool(interactive),
-            )
-            if not interactive:
-                self._disk_cache.put_surfaces_async(idx, grid_snap, iso_snap, surfs)
-            return surfs
-
-        def _done(surfs, err):
-            if (self._closed or err is not None or surfs is None
-                    or iso_seq != self._iso_seq or eval_seq != self._eval_seq
-                    or idx != self._current):
-                return
-            if not interactive:
-                self._put_surf_cache(idx, iso_snap, surfs)
-            self.canvas.set_surfaces(surfs, fast_preview=interactive)
-            self.lbl_status.hide()
-
-        run_in_background(_extract, on_done=_done)
+    def _present_surfaces(self, surfs, preview):
+        self.canvas.set_surfaces(surfs, fast_preview=preview)
 
     def _grid_label(self) -> str:
         g = self.grid
-        return (f"网格 {g.shape[0]}×{g.shape[1]}×{g.shape[2]}"
-                f"（{g.step:.3f} Å · {g.size / 1000:.0f}k 点）")
+        return tr("网格 {x}×{y}×{z}（{step} Å · {size}k 点）",
+                  x=g.shape[0], y=g.shape[1], z=g.shape[2],
+                  step=f"{g.step:.3f}", size=f"{g.size / 1000:.0f}")
 
 
 # ---------------------------------------------------------------------------
 # 嵌入式分子轨道面板（挂载于主窗口右侧统一标签栏，直接在主 3D 画布渲染轨道）
 # ---------------------------------------------------------------------------
 
-class OrbitalPanel(QWidget):
+class OrbitalPanel(OrbitalRenderQueue, QWidget):
     """可嵌入主窗口右侧标签栏的分子轨道控制面板（默认精度为「中」0.12 Å）。"""
 
     surfacesReady = Signal(list, object, object, float)
@@ -2086,7 +1709,6 @@ class OrbitalPanel(QWidget):
         self._proj_ortho: bool = False
         self._fov_deg: int = 25
         self._eval_seq = 0
-        self._iso_seq = 0
         self._prefetch_gen = 0
         self._closed = False
 
@@ -2096,7 +1718,7 @@ class OrbitalPanel(QWidget):
         self._iso_timer.timeout.connect(self._dispatch_iso_refresh)
 
         self._prog_bridge = _OrbProgressBridge(self)
-        self._prog_bridge.updated.connect(self._on_progress)
+        self._prog_bridge.updated.connect(self._progress_for_request)
         self._prog_bridge.prefetched.connect(self._on_prefetched)
         self._prog_bridge.previewReady.connect(self._on_coarse_preview)
 
@@ -2116,18 +1738,22 @@ class OrbitalPanel(QWidget):
         QTimer.singleShot(200, self._start_frontier_prefetch)
 
     def current_orbital_tag(self) -> str:
-        if 0 <= self._current < len(self.molden.orbitals):
+        if 0 <= self._displayed_idx < len(self.molden.orbitals):
             homo = self.molden.homo_index()
             lumo = self.molden.lumo_index()
-            if self._current == homo:
-                return f"MO{self._current + 1}_HOMO"
-            if self._current == lumo:
-                return f"MO{self._current + 1}_LUMO"
-            return f"MO{self._current + 1}"
+            if self._displayed_idx == homo:
+                return f"MO{self._displayed_idx + 1}_HOMO"
+            if self._displayed_idx == lumo:
+                return f"MO{self._displayed_idx + 1}_LUMO"
+            return f"MO{self._displayed_idx + 1}"
         return "MO"
 
     def set_orbitals_shown(self, shown: bool, *, emit: bool = False) -> None:
         self._orbitals_shown = bool(shown)
+        if not shown:
+            self._invalidate_render()
+            self._displayed_idx = -1
+            self._end_progress()
         self.cb_show_mo.blockSignals(True)
         self.cb_show_mo.setChecked(self._orbitals_shown)
         self.cb_show_mo.blockSignals(False)
@@ -2139,13 +1765,13 @@ class OrbitalPanel(QWidget):
             return
         if self._orbitals_shown:
             pos_col, neg_col = self._palette_colors()
+            self._displayed_idx = idx
             self.surfacesReady.emit(list(surfs or ()), pos_col, neg_col, self._opacity)
 
     def stop_background(self) -> None:
         self._closed = True
         self._prefetch_gen += 1
-        self._eval_seq += 1
-        self._iso_seq += 1
+        self._invalidate_render()
         if getattr(self, "_disk_cache", None) is not None:
             self._disk_cache.cancel_pending()
         if getattr(self, "_iso_timer", None) is not None:
@@ -2762,12 +2388,9 @@ class OrbitalPanel(QWidget):
 
     def _on_analytic_normals_toggled(self, checked: bool) -> None:
         self._analytic_normals = bool(checked)
+        self._prefetch_gen += 1
         if self._current >= 0 and self._orbitals_shown and not self._closed:
-            surfs = self._get_surf_cache(self._current, self._iso)
-            if surfs is not None and self.evaluator is not None:
-                apply_analytical_normals(surfs, self.evaluator, self._current, enabled=self._analytic_normals)
-                pos_col, neg_col = self._palette_colors()
-                self.surfacesReady.emit(surfs, pos_col, neg_col, self._opacity)
+            self._refresh_surface()
 
     def _on_depth_cue_changed(self, *_args) -> None:
         on = bool(self.cb_depth_cue.isChecked())
@@ -2953,7 +2576,7 @@ class OrbitalPanel(QWidget):
         self._show_orbital(idx)
 
     def _on_show_mo_toggled(self, checked: bool):
-        self._orbitals_shown = bool(checked)
+        self.set_orbitals_shown(checked)
         pos_col, neg_col = self._palette_colors()
         if not self._orbitals_shown:
             self.surfacesReady.emit([], pos_col, neg_col, self._opacity)
@@ -3070,7 +2693,8 @@ class OrbitalPanel(QWidget):
         self.spin.blockSignals(False)
         self._iso = iso
         if self.slider.isSliderDown():
-            self._iso_timer.start(16)
+            if not self._iso_timer.isActive():
+                self._iso_timer.start(16)
         else:
             self._refresh_surface(interactive=False)
 
@@ -3096,6 +2720,8 @@ class OrbitalPanel(QWidget):
         self._quality = str(key)
         self.lbl_status.setText(f"正在重建网格（{self.combo_quality.currentText()}）…")
         self.lbl_status.show()
+        self._invalidate_render()
+        self._prefetch_gen += 1
         self.grid = make_grid(self.molden.coords, padding=3.0, quality=self._quality)
         with self._cache_lock:
             self._cache.clear()
@@ -3107,252 +2733,16 @@ class OrbitalPanel(QWidget):
                 self._show_orbital(self._current)
         self._start_frontier_prefetch()
 
-    @staticmethod
-    def _iso_key(iso: float) -> int:
-        return int(round(float(iso) * 10000.0))
-
-    def _put_ram_cache(self, idx: int, vals: np.ndarray):
-        """仅常驻 ≤2 条（且总计 ≤48 MB）原始体数据网格，避免大分子撑爆内存。"""
-        with self._cache_lock:
-            self._cache[idx] = vals
-            self._cache.move_to_end(idx)
-            max_bytes = 48 * 1024 * 1024
-            while len(self._cache) > 2 or (
-                len(self._cache) > 1
-                and sum(a.nbytes for a in self._cache.values()) > max_bytes
-            ):
-                self._cache.popitem(last=False)
-
-    def _put_surf_cache(self, idx: int, iso: float, surfs: list[Surface]) -> None:
-        key = (idx, self._iso_key(iso))
-        with self._cache_lock:
-            self._surf_cache[key] = surfs
-            self._surf_cache.move_to_end(key)
-            while len(self._surf_cache) > 16:
-                self._surf_cache.popitem(last=False)
-
-    def _get_surf_cache(self, idx: int, iso: float) -> list[Surface] | None:
-        key = (idx, self._iso_key(iso))
-        with self._cache_lock:
-            surfs = self._surf_cache.get(key)
-            if surfs is not None:
-                self._surf_cache.move_to_end(key)
-            return surfs
-
-    def _get_ram_cache(self, idx: int, *, touch: bool = False) -> np.ndarray | None:
-        with self._cache_lock:
-            vals = self._cache.get(idx)
-            if touch and vals is not None:
-                self._cache.move_to_end(idx)
-            return vals
-
-    def _start_frontier_prefetch(self):
-        """初次打开仅预计算 HOMO-3 至 LUMO+3 共 8 条前线轨道，其余轨道点击时按需渲染。"""
-        if self._closed or self.molden is None or self.evaluator is None:
-            return
-        targets = frontier_prefetch_targets(self.molden, below=3, above=3, max_count=8)
-        if not targets:
-            return
-        self._prefetch_gen += 1
-        gen = self._prefetch_gen
-        grid_snap = self.grid
-        iso_snap = self._iso
-        eval_snap = self.evaluator
-        run_in_background(
-            lambda: _prefetch_frontier_worker(self, gen, targets, grid_snap, iso_snap, eval_snap)
-        )
-
-    def _show_orbital(self, idx: int):
-        iso_snap = self._iso
-        grid_snap = self.grid
-
-        cached_surfs = self._get_surf_cache(idx, iso_snap)
-        if cached_surfs is not None:
-            t0 = time.perf_counter()
-            vals = self._get_ram_cache(idx)
-            self._finish_orbital_render(idx, vals, cached_surfs, time.perf_counter() - t0, source_tag="内存缓存")
-            return
-
-        t0 = time.perf_counter()
-        disk_surfs = self._disk_cache.get_surfaces(idx, grid_snap, iso_snap)
-        if disk_surfs is not None:
-            self._put_surf_cache(idx, iso_snap, disk_surfs)
-            self._mark_orbital_cached(idx)
-            vals = self._get_ram_cache(idx)
-            self._finish_orbital_render(idx, vals, disk_surfs, time.perf_counter() - t0, source_tag="磁盘缓存")
-            return
-
-        cached_vals = self._get_ram_cache(idx)
-        if cached_vals is None:
-            cached_vals = self._disk_cache.get(idx, grid_snap)
-            if cached_vals is not None:
-                self._put_ram_cache(idx, cached_vals)
-
-        self._eval_seq += 1
-        seq = self._eval_seq
-        t0 = time.perf_counter()
-
-        eval_snap = self.evaluator
-        molden_snap = self.molden
-        analytic_snap = bool(self._analytic_normals)
-
-        if cached_vals is not None:
-            self.lbl_status.setText(f"正在提取轨道 {idx + 1} 等值面…")
-            self.lbl_status.show()
-
-            def _extract_only():
-                surfs = extract_both(cached_vals, grid_snap, iso_snap)
-                _prepare_surfaces_background(
-                    surfs, eval_snap, idx, molden_snap, analytic=analytic_snap,
-                )
-                self._disk_cache.put_surfaces_async(idx, grid_snap, iso_snap, surfs)
-                return cached_vals, surfs
-
-            def _extract_done(res, err):
-                if self._closed or self.molden is None or seq != self._eval_seq or err is not None or res is None:
-                    return
-                vals, surfs = res
-                self._put_surf_cache(idx, iso_snap, surfs)
-                self._mark_orbital_cached(idx)
-                self._finish_orbital_render(idx, vals, surfs, time.perf_counter() - t0, source_tag="磁盘缓存")
-
-            run_in_background(_extract_only, on_done=_extract_done)
-            return
-
-        self.lbl_status.setText(f"正在计算轨道 {idx + 1} …")
-        self.lbl_status.show()
-        self._on_progress(5, f"准备计算轨道 {idx + 1}（物理步长 {grid_snap.step:.3f} Å）")
-
-        def _work():
-            if eval_snap is None:
-                return None
-            if grid_snap.size >= 1_200_000 and molden_snap is not None and not self._closed and seq == self._eval_seq:
-                try:
-                    coarse_step = max(0.26, float(grid_snap.step) * 2.2)
-                    coarse_grid = make_grid(molden_snap.coords, padding=3.0, step=coarse_step, max_points=1_200_000)
-                    c_vals = eval_snap.values_on_grid(idx, coarse_grid)
-                    if not self._closed and seq == self._eval_seq:
-                        c_surfs = extract_both(c_vals, coarse_grid, iso_snap)
-                        _prepare_surfaces_background(
-                            c_surfs, eval_snap, idx, molden_snap, analytic=False, fast_preview=True,
-                        )
-                        self._prog_bridge.previewReady.emit(seq, idx, c_surfs)
-                except Exception:  # noqa: BLE001
-                    pass
-            if self._closed or seq != self._eval_seq:
-                return None
-            vals = eval_snap.values_on_grid(
-                idx, grid_snap,
-                progress=lambda pct, st: self._prog_bridge.updated.emit(min(88, pct), st),
-            )
-            if self._closed or seq != self._eval_seq:
-                return None
-            self._prog_bridge.updated.emit(92, "正在提取正负相位等值面…")
-            surfs = extract_both(vals, grid_snap, iso_snap)
-            _prepare_surfaces_background(
-                surfs, eval_snap, idx, molden_snap, analytic=analytic_snap,
-            )
-            self._disk_cache.put_surfaces_async(idx, grid_snap, iso_snap, surfs)
-            self._disk_cache.put_async(idx, grid_snap, vals)
-            return vals, surfs
-
-        def _done(res, err):
-            if self._closed or self.molden is None or seq != self._eval_seq:
-                return
-            self.progressFinished.emit()
-            if err is not None or res is None:
-                self.lbl_status.setText(f"轨道计算失败：{err}")
-                self.lbl_status.show()
-                return
-            vals, surfs = res
-            self._put_ram_cache(idx, vals)
-            self._put_surf_cache(idx, iso_snap, surfs)
-            self._mark_orbital_cached(idx)
-            self._finish_orbital_render(idx, vals, surfs, time.perf_counter() - t0, source_tag="已缓存")
-
-        run_in_background(_work, on_done=_done)
-
-    def _finish_orbital_render(self, idx: int, vals: np.ndarray | None, surfs: list,
-                               dt: float, *, source_tag: str = ""):
-        self._values = vals
-        is_fast = any(getattr(s, "_fast_preview", False) for s in (surfs or ()))
-        if not is_fast and self.evaluator is not None and idx >= 0:
-            need_norm = any(
-                not s.is_empty
-                and (
-                    not self._analytic_normals
-                    or getattr(s, "_analytic_orb_idx", None) != int(idx)
-                )
-                for s in (surfs or ())
-            )
-            if need_norm:
-                apply_analytical_normals(surfs, self.evaluator, idx, enabled=self._analytic_normals)
-        pos_col, neg_col = self._palette_colors()
+    def _present_surfaces(self, surfs, preview):
         if self._orbitals_shown:
+            pos_col, neg_col = self._palette_colors()
             self.surfacesReady.emit(surfs, pos_col, neg_col, self._opacity)
-        self.lbl_status.hide()
-
-    def _refresh_surface(self, *, interactive: bool = False):
-        if self._current < 0 or not self._orbitals_shown or self._closed:
-            return
-        idx = self._current
-        iso_snap = self._iso
-        grid_snap = self.grid
-        cached_surfs = self._get_surf_cache(idx, iso_snap)
-        if cached_surfs is not None:
-            for s in cached_surfs:
-                try:
-                    setattr(s, "_fast_preview", bool(interactive))
-                except Exception:  # noqa: BLE001
-                    pass
-            t0 = time.perf_counter()
-            self._finish_orbital_render(idx, self._values, cached_surfs, time.perf_counter() - t0, source_tag="内存缓存")
-            return
-        vals = self._values
-        if vals is None:
-            vals = self._get_ram_cache(idx)
-        if vals is None:
-            vals = self._disk_cache.get(idx, grid_snap)
-            if vals is not None:
-                self._put_ram_cache(idx, vals)
-        if vals is None:
-            self._show_orbital(idx)
-            return
-        self._values = vals
-        self._iso_seq += 1
-        iso_seq = self._iso_seq
-        eval_seq = self._eval_seq
-        eval_snap = self.evaluator
-        molden_snap = self.molden
-        analytic_snap = bool(self._analytic_normals)
-        t0 = time.perf_counter()
-
-        def _extract():
-            surfs = extract_both(vals, grid_snap, iso_snap)
-            _prepare_surfaces_background(
-                surfs, eval_snap, idx, molden_snap,
-                analytic=(analytic_snap and not interactive),
-                fast_preview=bool(interactive),
-            )
-            if not interactive:
-                self._disk_cache.put_surfaces_async(idx, grid_snap, iso_snap, surfs)
-            return surfs
-
-        def _done(surfs, err):
-            if (self._closed or not self._orbitals_shown or err is not None or surfs is None
-                    or iso_seq != self._iso_seq or eval_seq != self._eval_seq
-                    or idx != self._current):
-                return
-            if not interactive:
-                self._put_surf_cache(idx, iso_snap, surfs)
-            self._finish_orbital_render(idx, vals, surfs, time.perf_counter() - t0)
-
-        run_in_background(_extract, on_done=_done)
 
     def _grid_label(self) -> str:
         g = self.grid
-        return (f"网格 {g.shape[0]}×{g.shape[1]}×{g.shape[2]}"
-                f"（{g.step:.3f} Å · {g.size / 1000:.0f}k 点）")
+        return tr("网格 {x}×{y}×{z}（{step} Å · {size}k 点）",
+                  x=g.shape[0], y=g.shape[1], z=g.shape[2],
+                  step=f"{g.step:.3f}", size=f"{g.size / 1000:.0f}")
 
 
 class OrbitalOutBridgePanel(QWidget):

@@ -3024,7 +3024,7 @@ class ViewerCanvas(DialogMixin, BuilderMixin, GimbalMixin):
             self._future.clear()
             self.struct.atoms = out.atoms
             self.struct._bond_overrides = out._bond_overrides
-            self._changed(f"力场优化完成{frozen_hint}", keep_selection=True)
+            self._changed(forcefield.optimization_status(out) + frozen_hint, keep_selection=True)
 
         run_in_background(forcefield.optimize, (snap, idxs, "OV_UFF", 800), on_done=_done)
 
@@ -3078,7 +3078,7 @@ class ViewerCanvas(DialogMixin, BuilderMixin, GimbalMixin):
             self._future.clear()
             self.struct.atoms = out.atoms
             self.struct._bond_overrides = out._bond_overrides
-            self._changed(f"氢原子优化完成（{len(movable)} H）", keep_selection=True)
+            self._changed(f"{forcefield.optimization_status(out)} · {len(movable)} H", keep_selection=True)
 
         run_in_background(forcefield.optimize, (snap, movable, "OV_UFF", 600), on_done=_done)
 

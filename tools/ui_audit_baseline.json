@@ -8,8 +8,8 @@
   "untranslated_cjk": 110
  },
  "display": {
-  "hex_colors": 122,
-  "untranslated_cjk": 132
+  "hex_colors": 121,
+  "untranslated_cjk": 127
  },
  "file_output": {
   "hex_colors": 1,
@@ -48,8 +48,8 @@
   "untranslated_cjk": 7
  },
  "modules/job_runner": {
-  "hex_colors": 124,
-  "untranslated_cjk": 132
+  "hex_colors": 110,
+  "untranslated_cjk": 124
  },
  "modules/job_scheduler": {
   "hex_colors": 0,
@@ -72,8 +72,8 @@
   "untranslated_cjk": 25
  },
  "modules/orbital_viewer": {
-  "hex_colors": 75,
-  "untranslated_cjk": 198
+  "hex_colors": 66,
+  "untranslated_cjk": 169
  },
  "modules/process_manager": {
   "hex_colors": 0,
@@ -89,7 +89,7 @@
  },
  "modules/structure_editor": {
   "hex_colors": 134,
-  "untranslated_cjk": 1024
+  "untranslated_cjk": 1021
  },
  "modules/structure_viewer": {
   "hex_colors": 16,

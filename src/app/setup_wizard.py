@@ -381,7 +381,7 @@ def register_file_associations(exe_path: Path, extensions: list[str]) -> list[st
     registered: list[str] = []
     exe_str = str(exe_path.resolve())
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\{_PROG_ID}") as k:
-        winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "ORCA View Quantum Chemistry File")
+        winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "OrcaView Quantum Chemistry File")
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\{_PROG_ID}\DefaultIcon") as k:
         winreg.SetValueEx(k, "", 0, winreg.REG_SZ, f'"{exe_str}",0')
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\{_PROG_ID}\shell\open\command") as k:
@@ -463,9 +463,9 @@ def _register_uninstall_entry(install_dir: Path, exe_path: Path) -> None:
         winreg.HKEY_CURRENT_USER,
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ORCAView",
     ) as k:
-        winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, "ORCA View")
+        winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, "OrcaView")
         winreg.SetValueEx(k, "DisplayVersion", 0, winreg.REG_SZ, __version__)
-        winreg.SetValueEx(k, "Publisher", 0, winreg.REG_SZ, "ORCA View Open Source Contributors")
+        winreg.SetValueEx(k, "Publisher", 0, winreg.REG_SZ, "OrcaView Open Source Contributors")
         winreg.SetValueEx(k, "InstallLocation", 0, winreg.REG_SZ, inst_str)
         winreg.SetValueEx(k, "DisplayIcon", 0, winreg.REG_SZ, f'"{exe_path.resolve()}",0')
         winreg.SetValueEx(k, "UninstallString", 0, winreg.REG_SZ, f'"{uninst_cmd}"')
@@ -777,7 +777,7 @@ class SetupWizard(QtWidgets.QDialog):
         qlay.setSpacing(7)
 
         q_title = QtWidgets.QLabel(
-            tr("安装前确认题：请问是否可以将 ORCA View 视为 ORCA 程序的官方发布程序？"),
+            tr("安装前确认题：请问是否可以将 OrcaView 视为 ORCA 程序的官方发布程序？"),
             quiz,
         )
         q_title.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {T.TEXT};")
@@ -785,11 +785,11 @@ class SetupWizard(QtWidgets.QDialog):
 
         self._quiz_group = QtWidgets.QButtonGroup(self)
         self.rb_quiz_yes = QtWidgets.QRadioButton(
-            tr("是，ORCA View 是由 ORCA 官方团队发布的配套程序"),
+            tr("是，OrcaView 是由 ORCA 官方团队发布的配套程序"),
             quiz,
         )
         self.rb_quiz_no = QtWidgets.QRadioButton(
-            tr("否，ORCA View 是由量子化学爱好者开发的第三方免费开源程序，与 ORCA 官方无任何背书、授权或合作关系"),
+            tr("否，OrcaView 是由量子化学爱好者开发的第三方免费开源程序，与 ORCA 官方无任何背书、授权或合作关系"),
             quiz,
         )
         self._quiz_group.addButton(self.rb_quiz_yes, 1)
@@ -816,7 +816,7 @@ class SetupWizard(QtWidgets.QDialog):
         head = QtWidgets.QLabel(tr("选择安装位置"), page)
         head.setStyleSheet(f"font-size: 18px; font-weight: 700; color: {T.TEXT};")
         sub = QtWidgets.QLabel(
-            tr("安装程序将把 ORCA View 及所需运行库安装至以下目录（默认位于 C 盘 Program Files 目录）。"),
+            tr("安装程序将把 OrcaView 及所需运行库安装至以下目录（默认位于 C 盘 Program Files 目录）。"),
             page,
         )
         sub.setWordWrap(True)
@@ -856,7 +856,7 @@ class SetupWizard(QtWidgets.QDialog):
         olay = QtWidgets.QVBoxLayout(opt_card)
         olay.setContentsMargins(18, 14, 18, 14)
         olay.setSpacing(9)
-        self.chk_desktop = QtWidgets.QCheckBox(tr("在桌面创建 ORCA View 快捷方式"), opt_card)
+        self.chk_desktop = QtWidgets.QCheckBox(tr("在桌面创建 OrcaView 快捷方式"), opt_card)
         self.chk_desktop.setChecked(True)
         self.chk_startmenu = QtWidgets.QCheckBox(tr("在「开始」菜单创建快捷方式与卸载入口"), opt_card)
         self.chk_startmenu.setChecked(True)
@@ -1102,7 +1102,7 @@ class SetupWizard(QtWidgets.QDialog):
         lay.setContentsMargins(36, 36, 36, 24)
         lay.setSpacing(14)
 
-        self.lbl_prog_title = QtWidgets.QLabel(tr("正在安装 ORCA View…"), page)
+        self.lbl_prog_title = QtWidgets.QLabel(tr("正在安装 OrcaView…"), page)
         self.lbl_prog_title.setStyleSheet(f"font-size: 19px; font-weight: 700; color: {T.TEXT};")
         self.lbl_prog_status = QtWidgets.QLabel(tr("正在准备安装环境…"), page)
         self.lbl_prog_status.setWordWrap(True)
@@ -1117,7 +1117,7 @@ class SetupWizard(QtWidgets.QDialog):
         self.lbl_summary.setWordWrap(True)
         self.lbl_summary.setStyleSheet(f"font-size: 13px; color: {T.TEXT_2};")
 
-        self.chk_launch_now = QtWidgets.QCheckBox(tr("安装完成后立即启动 ORCA View"), page)
+        self.chk_launch_now = QtWidgets.QCheckBox(tr("安装完成后立即启动 OrcaView"), page)
         self.chk_launch_now.setChecked(True)
         self.chk_launch_now.hide()
 
@@ -1182,11 +1182,11 @@ class SetupWizard(QtWidgets.QDialog):
     def _sync_agreement_gate(self) -> None:
         if self.rb_quiz_yes.isChecked():
             self.lbl_quiz_feedback.setText(
-                tr("回答不正确：ORCA View 并非 ORCA 官方发布程序，而是第三方免费开源软件，请重新选择。")
+                tr("回答不正确：OrcaView 并非 ORCA 官方发布程序，而是第三方免费开源软件，请重新选择。")
             )
             self.lbl_quiz_feedback.setStyleSheet(f"font-size: 12px; color: {T.DANGER}; font-weight: 600;")
         elif self.rb_quiz_no.isChecked():
-            self.lbl_quiz_feedback.setText(tr("✓ 回答正确：感谢确认 ORCA View 的第三方开源属性。"))
+            self.lbl_quiz_feedback.setText(tr("✓ 回答正确：感谢确认 OrcaView 的第三方开源属性。"))
             self.lbl_quiz_feedback.setStyleSheet(f"font-size: 12px; color: {T.SUCCESS}; font-weight: 600;")
         else:
             self.lbl_quiz_feedback.setText(tr("请选择正确选项后继续安装。"))
@@ -1199,7 +1199,7 @@ class SetupWizard(QtWidgets.QDialog):
     def _browse_install_dir(self) -> None:
         picked = QtWidgets.QFileDialog.getExistingDirectory(
             self,
-            tr("选择 ORCA View 安装目录"),
+            tr("选择 OrcaView 安装目录"),
             self.edit_install_dir.text().strip() or default_install_dir(),
         )
         if picked:
@@ -1412,7 +1412,7 @@ class SetupWizard(QtWidgets.QDialog):
                 if want_desktop and os.name == "nt":
                     self._signals.progress.emit(92, tr("正在创建桌面快捷方式…"))
                     desk = Path(os.environ.get("USERPROFILE", "")) / "Desktop" / "ORCA View.lnk"
-                    _create_shortcut(desk, installed_exe, "ORCA View Quantum Chemistry Visualizer")
+                    _create_shortcut(desk, installed_exe, "OrcaView Quantum Chemistry Visualizer")
 
                 if want_startmenu and os.name == "nt":
                     self._signals.progress.emit(95, tr("正在创建开始菜单快捷方式与卸载入口…"))
@@ -1421,7 +1421,7 @@ class SetupWizard(QtWidgets.QDialog):
                         / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "ORCA View"
                         / "ORCA View.lnk"
                     )
-                    _create_shortcut(sm, installed_exe, "ORCA View Quantum Chemistry Visualizer")
+                    _create_shortcut(sm, installed_exe, "OrcaView Quantum Chemistry Visualizer")
                     _register_uninstall_entry(target_dir, installed_exe)
 
                 summary = tr(
@@ -1433,7 +1433,7 @@ class SetupWizard(QtWidgets.QDialog):
                     orca=orca_dir or tr("已跳过（可随时在软件设置中配置）"),
                     exts=", ".join(exts) if exts else tr("未关联"),
                 )
-                self._signals.progress.emit(100, tr("ORCA View v{ver} 已安装完成！").format(ver=__version__))
+                self._signals.progress.emit(100, tr("OrcaView v{ver} 已安装完成！").format(ver=__version__))
                 self._signals.finished.emit(True, str(installed_exe), summary)
             except Exception as exc:  # noqa: BLE001
                 self._signals.finished.emit(False, "", str(exc))

@@ -4,8 +4,7 @@
 判定策略（两阶段，兼顾速度与鲁棒性）：
 1. 粗筛：一个文档含热化学频率结果（thermochemistry），另一个文档为不同计算级别的单点能
    （final_energy 且无频率热化学，或明显更高级别方法/基组），且电荷/多重度/原子数一致。
-2. 精判：化学式（Hill 记法）完全一致，且按元素配对的距离矩阵排序特征（与原子顺序/旋转/
-   平移均无关）最大偏差在容差内（允许单点与优化几何存在合理微小差异，默认 RMS <= 0.35 Å）。
+2. 精判：按元素建立一一映射，用保留手性的刚体对齐核验坐标与局部成键关系。
 
 组合热力学公式：
     G_composite = E_high + (G_low - E_el_low) = E_high + G_corr_low
@@ -15,12 +14,12 @@
 """
 from __future__ import annotations
 
-import re
+from functools import lru_cache
 from collections import Counter
 
 import numpy as np
 
-from core.elements import hill_formula
+from core.elements import hill_formula, lookup
 
 KCAL_PER_EH = 627.509474
 
@@ -64,20 +63,84 @@ def _doc_formula(doc: dict) -> str:
     return hill_formula(Counter(a["symbol"] for a in geom))
 
 
-def _geometry_distance_rmsd(geom_a: list[dict], geom_b: list[dict]) -> float:
-    """对旋转/平移/原子排列均不敏感的几何差异估计（排序距离矩阵 RMSD，单位 Å）。"""
-    if len(geom_a) != len(geom_b) or not geom_a:
-        return float("inf")
-    if len(geom_a) == 1:
+def _geometry_key(atoms):
+    return tuple((a["symbol"], a["x"], a["y"], a["z"]) for a in atoms)
+
+
+@lru_cache(maxsize=24)
+def _aligned_rmsd(a: tuple, b: tuple) -> float:
+    """RMSD after a proper rotation. Never interchange different elements.
+
+    Most SP files keep the optimization atom order. Only take the more
+    expensive path for reordered structures. Reject ambiguous matches safely.
+    """
+    inf = float("inf")
+    if not a or len(a) != len(b):
+        return inf
+    if a == b:
         return 0.0
-    ca = np.array([[a["x"], a["y"], a["z"]] for a in geom_a], dtype=np.float64)
-    cb = np.array([[a["x"], a["y"], a["z"]] for a in geom_b], dtype=np.float64)
-    da = np.linalg.norm(ca[:, None, :] - ca[None, :, :], axis=-1)
-    db = np.linalg.norm(cb[:, None, :] - cb[None, :, :], axis=-1)
-    iu = np.triu_indices(len(geom_a), k=1)
-    va = np.sort(da[iu])
-    vb = np.sort(db[iu])
-    return float(np.sqrt(np.mean((va - vb) ** 2)))
+    sa, sb = [p[0] for p in a], [p[0] for p in b]
+    if Counter(sa) != Counter(sb):
+        return inf
+    x, y = (np.array([p[1:] for p in g], dtype=float) for g in (a, b))
+    if not np.isfinite(x).all() or not np.isfinite(y).all():
+        return inf
+    x -= x.mean(axis=0)
+    y -= y.mean(axis=0)
+    n = len(x)
+    radii = np.array([lookup(s)["rcov"] for s in sa])
+
+    def score(target):
+        u, _, vt = np.linalg.svd(x.T @ target)
+        u[:, -1] *= np.sign(np.linalg.det(u @ vt))
+        residual = np.linalg.norm(x @ u @ vt - target, axis=1)
+        # A moved substituent must not disappear into a large molecule's mean.
+        if residual.max() > 0.45:
+            return inf
+        if residual.max() > 0.075:
+            for start in range(0, n, 64):
+                block = slice(start, start + 64)
+                cut = 1.2 * (radii[block, None] + radii)
+                dx, dy = (np.linalg.norm(c[block, None] - c, axis=2) for c in (x, target))
+                if np.any((np.minimum(dx, dy) < cut - 0.075) & (np.maximum(dx, dy) > cut + 0.075)):
+                    return inf
+        return float(np.sqrt(np.mean(residual ** 2)))
+
+    best = score(y) if sa == sb else inf
+    if best < 1e-5:
+        return best
+    # Resolve permutations with signatures invariant to translation and rotation.
+    # Limit quadratic storage to small structures. Alignment validates the result.
+    if n > 256:
+        ia, ib = (np.lexsort((np.linalg.norm(c, axis=1), symbols))
+                  for c, symbols in ((x, sa), (y, sb)))
+        return min(best, score(y[ib[np.argsort(ia)]]))
+
+    def signatures(c, symbols):
+        distances = np.linalg.norm(c[:, None] - c, axis=2)
+        parts = [np.sort(distances[:, np.array(symbols) == s], axis=1) for s in sorted(set(symbols))]
+        return distances, np.hstack(parts)
+
+    da, fa = signatures(x, sa)
+    db, fb = signatures(y, sb)
+    order = sorted(range(n), key=lambda i: sa.count(sa[i]))
+    assigned = []
+    remaining = set(range(n))
+    for i in order:
+        options = [j for j in remaining if sb[j] == sa[i]]
+        # Previous anchors disambiguate atoms in symmetric groups.
+        def cost(j):
+            return np.mean((fa[i] - fb[j]) ** 2) + sum(
+                (da[i, k] - db[j, l]) ** 2 for k, l in assigned)
+        selected = min(options, key=cost)
+        assigned.append((i, selected))
+        remaining.remove(selected)
+    perm = [j for i, j in sorted(assigned)]
+    return min(best, score(y[perm]))
+
+
+def _geometry_distance_rmsd(geom_a: list[dict], geom_b: list[dict]) -> float:
+    return _aligned_rmsd(_geometry_key(geom_a), _geometry_key(geom_b))
 
 
 def compute_composite(low_doc: dict, high_doc: dict, geom_rmsd: float) -> dict | None:
@@ -159,7 +222,7 @@ def detect_composite_pairs(docs: list[dict], *, rmsd_tol: float = 0.35,
         low_mult = low.get("multiplicity")
         low_score = sum(_route_level_score(low.get("route")))
 
-        best_match: tuple[float, int, dict] | None = None
+        best_match: tuple[float, int, dict, float] | None = None
         for hi_idx, high in enumerate(sp_cands):
             if high is low or hi_idx in used_high:
                 continue
@@ -190,11 +253,10 @@ def detect_composite_pairs(docs: list[dict], *, rmsd_tol: float = 0.35,
                 # 优先选精度级别更高、几何更接近的
                 rank = (rmsd - (0.05 if high_score > low_score else 0.0))
                 if best_match is None or rank < best_match[0]:
-                    best_match = (rank, hi_idx, high)
+                    best_match = (rank, hi_idx, high, rmsd)
 
         if best_match is not None:
-            _, hi_idx, high = best_match
-            rmsd = _geometry_distance_rmsd(low["geometry"], high["geometry"])
+            _, hi_idx, high, rmsd = best_match
             comp = compute_composite(low, high, rmsd)
             if comp is not None:
                 used_high.add(hi_idx)

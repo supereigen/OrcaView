@@ -12,7 +12,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-import threading
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
 from typing import Callable
 
 from core import sniff
@@ -20,7 +21,7 @@ from .composite import compute_composite, detect_composite_pairs
 from .formats import parse_cube_meta, parse_inp, parse_molden_meta, parse_xyz, parse_xyz_frames
 from .hess import parse_hess
 from .orca_out import SCHEMA_VERSION, parse_orca_out, quick_peek_orca_out
-from .shards import load_shard, read_cached_sharded_json, write_sharded_json
+from .shards import source_revision, load_shard, read_cached_sharded_json, write_sharded_json
 from .structure_formats import (
     STRUCTURE_2D_EXTS,
     SUPPORTED_STRUCTURE_EXTS,
@@ -52,15 +53,21 @@ __all__ = [
 ]
 
 
+_CACHE_SLOTS = BoundedSemaphore(3)
+_CACHE_WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ParsingShardWriter")
+
+
 def parse_file(path: str | Path, *, output_dir: str | Path | None = None,
                write_json: bool = True,
                async_write: bool = False,
                use_cache: bool = True,
+               summary_only: bool = False,
                progress: Callable[[int, str], None] | None = None) -> dict:
     """解析任意合法输入文件并可选归置分片 JSON 到磁盘（命中 mtime/size 缓存时 <20 ms 秒回）。"""
     p = Path(path)
+    revision = source_revision(p) if write_json else None
     if use_cache:
-        cached = read_cached_sharded_json(p, schema_version=SCHEMA_VERSION, output_dir=output_dir)
+        cached = read_cached_sharded_json(p, schema_version=SCHEMA_VERSION, output_dir=output_dir, summary_only=summary_only)
         if cached is not None:
             if progress:
                 progress(100, "解析完成（缓存命中）")
@@ -107,21 +114,27 @@ def parse_file(path: str | Path, *, output_dir: str | Path | None = None,
         raise ValueError(f"无法识别为合法的量子化学输入/结构文件：{p.name}")
 
     if write_json:
-        if async_write:
+        if async_write and _CACHE_SLOTS.acquire(blocking=False):
             doc_snap = dict(doc)
 
             def _bg_write():
                 try:
-                    write_sharded_json(doc_snap, p, output_dir=output_dir)
+                    write_sharded_json(doc_snap, p, output_dir=output_dir, revision=revision)
                 except OSError:
                     pass
 
-            threading.Thread(target=_bg_write, name="ParsingShardWriter", daemon=True).start()
-        else:
+                finally:
+                    _CACHE_SLOTS.release()
+
+            try:
+                _CACHE_WRITER.submit(_bg_write)
+            except RuntimeError:  # Interpreter shutdown, skip this optional write.
+                _CACHE_SLOTS.release()
+        elif not async_write:
             if progress:
                 progress(90, "归置磁盘 JSON 与任务分片")
             try:
-                write_sharded_json(doc, p, output_dir=output_dir)
+                write_sharded_json(doc, p, output_dir=output_dir, revision=revision)
             except OSError:
                 pass  # 只读目录允许退化为纯内存解析
 
@@ -151,7 +164,7 @@ def parse_files(paths: list[str | Path], *, output_dir: str | Path | None = None
 
     if progress:
         progress(95, "检测多文件热力学组合计算配对")
-    pairs = detect_composite_pairs(docs)
+    pairs = detect_composite_pairs(docs, single_point_only=True)
     if progress:
         progress(100, "全部文件解析完成")
     return {

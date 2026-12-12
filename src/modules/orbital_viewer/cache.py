@@ -172,7 +172,7 @@ class OrbitalDiskCache:
     def _source_signature(self) -> str:
         try:
             st = self.source.stat()
-            raw = f"{self.source.name}|{st.st_size}|{int(st.st_mtime)}"
+            raw = f"2|{self.source.name}|{st.st_size}|{st.st_mtime_ns}|{st.st_ino}"
         except OSError:
             raw = self.source.name
         return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:10]

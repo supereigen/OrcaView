@@ -64,7 +64,7 @@ def batch_extract_xyz(paths: list[str | Path], output_dir: str | Path) -> list[f
     for raw_p in paths:
         p = Path(raw_p)
         try:
-            doc = parsing.parse_file(p, write_json=False)
+            doc = parsing.parse_file(p, write_json=False, summary_only=True)
             geom = doc.get("geometry") or []
             if not geom:
                 continue
@@ -91,7 +91,7 @@ def batch_xyz_to_inp(xyz_paths: list[str | Path], output_dir: str | Path, *,
     for raw_p in xyz_paths:
         p = Path(raw_p)
         try:
-            doc = parsing.parse_file(p, write_json=False)
+            doc = parsing.parse_file(p, write_json=False, summary_only=True)
             geom = doc.get("geometry") or []
             if not geom:
                 continue

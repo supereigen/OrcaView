@@ -40,7 +40,7 @@ from app.analysis_mixin import AnalysisMixin
 from app.v2_bridge_mixin import V2BridgeMixin
 from display.left_toolbar import ChemToolSidebar
 
-APP_NAME = "ORCA View"
+APP_NAME = "OrcaView"
 VERSION = get_version()
 
 # ---- 现代浅色主题（色值集中在 app/theme.py；行为活化能：跟随电脑默认白色） ----
@@ -94,7 +94,7 @@ class DropArea(QWidget):
         v.addWidget(icon)
         v.addSpacing(20)
 
-        title = QLabel("ORCA View")
+        title = QLabel(APP_NAME)
         title.setAlignment(Qt.AlignCenter)
         title.setStyleSheet(
             f"font-size: 24px; font-weight: 700; color: {T.TEXT};"
@@ -3692,8 +3692,7 @@ class MainWindow(V2BridgeMixin, AnalysisMixin, QMainWindow):
             frame = self._frames[idx]
             symbols = [a["symbol"] for a in frame["atoms"]]
             coords = np.array([[a["x"], a["y"], a["z"]] for a in frame["atoms"]])
-            self.canvas.load_structure(symbols, coords, self._quality,
-                                       preserve_view=True, refit=not playback)
+            self.canvas.set_trajectory_frame(symbols, coords, self._quality, refit=not playback)
             if getattr(self, "_overview_widget", None) is not None or "overview" in self._structure_panels:
                 self._overview_timer.start()
         self._update_frame_label()

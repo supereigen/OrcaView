@@ -592,7 +592,7 @@ def build_bond_mesh(symbols: list[str], coords: np.ndarray,
 
 def build_bond_fast_buffers(coords: np.ndarray, bonds: list[tuple[int, int]],
                             orders: list[float], radial: int,
-                            radius: float) -> tuple[np.ndarray, np.ndarray]:
+                            radius: float, symbols=None) -> tuple[np.ndarray, np.ndarray]:
     """动画热路径：向量化生成所有化学键的 face-indexed 顶点与解析柱面法线 (float32)。
 
     保证与 build_bond_mesh 顶点数和面序完全一致，可直接写入 GPU VertexBuffer，
@@ -604,70 +604,45 @@ def build_bond_fast_buffers(coords: np.ndarray, bonds: list[tuple[int, int]],
 
     coords = np.asarray(coords, dtype=np.float64)
     sep = radius * 2.4
-    p_list: list[np.ndarray] = []
-    q_list: list[np.ndarray] = []
+    # Offset and fractional endpoints per colored segment, in build_bond_mesh order.
+    halves = [(0., .5), (.5, 1.)]
+    dashed = [(.25 * i + .04, .25 * i + .19) for i in range(4)]
+    def lines(*offsets):
+        return [(f, s, e) for f in offsets for s, e in halves]
 
-    for k, (i, j) in enumerate(bonds):
-        a, b = coords[i], coords[j]
-        axis = b - a
-        length = float(np.linalg.norm(axis))
-        if length < 1e-6:
-            w = np.array([1.0, 0.0, 0.0])
-        else:
-            w = axis / length
-        helper = np.array([0.0, 0.0, 1.0]) if abs(w[2]) <= 0.9 else np.array([1.0, 0.0, 0.0])
-        u = np.cross(w, helper)
-        un = float(np.linalg.norm(u))
-        u = u / un if un > 1e-8 else np.array([1.0, 0.0, 0.0])
+    def dashes(offset):
+        return [(offset, s, e) for s, e in dashed]
 
-        order = 1.5 if abs(float(orders[k]) - 15.0) < 0.1 else float(orders[k])
-        mid = 0.5 * (a + b)
-        if 0.0 < order < 0.85:
-            step = 0.25
-            for d_i in range(4):
-                t0 = d_i * step + 0.04
-                t1 = min((d_i + 1) * step - 0.06, 0.98)
-                p_list.append(a + axis * t0)
-                q_list.append(a + axis * t1)
-        elif 1.35 <= order < 1.80:
-            off_neg = u * (sep / 2.0)
-            off_pos = u * (sep / 2.0)
-            p_list.append(a - off_neg); q_list.append(mid - off_neg)
-            p_list.append(mid - off_neg); q_list.append(b - off_neg)
-            p0 = a + off_pos
-            step = 0.25
-            for d_i in range(4):
-                t0 = d_i * step + 0.04
-                t1 = min((d_i + 1) * step - 0.06, 0.98)
-                p_list.append(p0 + axis * t0)
-                q_list.append(p0 + axis * t1)
-        elif 2.25 <= order < 2.75:
-            for sgn in (-1.0, 0.0):
-                sh = u * (sgn * sep * 0.92)
-                p_list.append(a + sh); q_list.append(mid + sh)
-                p_list.append(mid + sh); q_list.append(b + sh)
-            p0 = a + u * (sep * 0.92)
-            step = 0.25
-            for d_i in range(4):
-                t0 = d_i * step + 0.04
-                t1 = min((d_i + 1) * step - 0.06, 0.98)
-                p_list.append(p0 + axis * t0)
-                q_list.append(p0 + axis * t1)
-        else:
-            n_lines = 3 if order >= 2.75 else (2 if order >= 1.80 else 1)
-            for line_i in range(n_lines):
-                if n_lines == 1:
-                    off = 0.0
-                elif n_lines == 2:
-                    off = (line_i - 0.5) * sep
-                else:
-                    off = (line_i - 1) * sep
-                shift = u * off
-                p_list.append(a + shift); q_list.append(mid + shift)
-                p_list.append(mid + shift); q_list.append(b + shift)
-
-    P = np.asarray(p_list, dtype=np.float32)          # (M, 3)
-    Q = np.asarray(q_list, dtype=np.float32)          # (M, 3)
+    templates = [dashes(0), lines(0), lines(-.5) + dashes(.5), lines(-.5, .5),
+                 lines(-.92, 0) + dashes(.92), lines(-1, 0, 1)]
+    order = np.asarray(orders, dtype=float)
+    order = np.where(np.abs(order - 15.) < .1, 1.5, order)
+    kind = np.searchsorted([.85, 1.35, 1.8, 2.25, 2.75], order, side="right")
+    kind[order <= 0] = 1
+    counts = np.array([len(t) for t in templates])
+    repeats = counts[kind]
+    parent = np.repeat(np.arange(len(bonds)), repeats)
+    starts = np.cumsum(counts) - counts
+    local = np.arange(len(parent)) - (np.cumsum(repeats) - repeats)[parent]
+    segments = np.vstack(templates)[starts[kind[parent]] + local]
+    ends = np.asarray(bonds, dtype=np.intp)
+    a = coords[ends[:, 0]]
+    delta = coords[ends[:, 1]] - a
+    length = np.linalg.norm(delta, axis=1)
+    w = delta / np.maximum(length[:, None], 1e-6)
+    w[length < 1e-6] = (1, 0, 0)
+    helper = np.where((np.abs(w[:, 2]) <= .9)[:, None], (0, 0, 1), (1, 0, 0))
+    u = np.cross(w, helper)
+    u *= sep / np.linalg.norm(u, axis=1, keepdims=True)
+    if symbols is not None:
+        # Same insets as the static mesh, including the color split of polar bonds.
+        radii = {s: atom_radius(s) * .42 for s in set(symbols)}
+        trims = np.minimum(np.asarray([radii[s] for s in symbols])[ends], length[:, None] * .28)
+        a += w * trims[:, :1]
+        delta -= w * trims.sum(axis=1, keepdims=True)
+    origin = a[parent] + u[parent] * segments[:, :1]
+    P = (origin + delta[parent] * segments[:, 1:2]).astype(np.float32)
+    Q = (origin + delta[parent] * segments[:, 2:3]).astype(np.float32)
     axis = Q - P                                      # (M, 3)
     length = np.linalg.norm(axis, axis=1, keepdims=True)
     safe_len = np.where(length > 1e-6, length, 1.0)
@@ -683,19 +658,15 @@ def build_bond_fast_buffers(coords: np.ndarray, bonds: list[tuple[int, int]],
     V = np.cross(W, U)
 
     tpl_v, tpl_f = cylinder_template(radial)
-    tv = tpl_v[tpl_f].astype(np.float32)              # (Fc, 3, 3)
-    c0 = tv[..., 0:1]                                 # cos
-    s0 = tv[..., 1:2]                                 # sin
-    z0 = tv[..., 2:3]                                 # 0 or 1
-
-    # 广播到 (M, Fc, 3, 3)
-    # 法线 = U*cos + V*sin（精确解析单位法线！）
-    normals = (U[:, None, None, :] * c0[None, ...]
-               + V[:, None, None, :] * s0[None, ...])
-    verts = (P[:, None, None, :]
-             + normals * np.float32(radius)
-             + (W * length)[:, None, None, :] * z0[None, ...])
-    return np.ascontiguousarray(verts.reshape(-1, 3)), np.ascontiguousarray(normals.reshape(-1, 3))
+    # Compute each unique ring direction once. The two ends share normals,
+    # and indexed gathers expand them in the exact static triangle order.
+    circle = tpl_v[:radial, :2].astype(np.float32)
+    normals = U[:, None, :] * circle[:, 0:1] + V[:, None, :] * circle[:, 1:2]
+    offsets = normals * np.float32(radius)
+    rings = np.concatenate((P[:, None] + offsets, Q[:, None] + offsets), axis=1)
+    indices = tpl_f.ravel()
+    return (np.take(rings, indices, axis=1).reshape(-1, 3),
+            np.take(normals, indices % radial, axis=1).reshape(-1, 3))
 
 
 def _bond_orders_for(bonds: list[tuple[int, int]], bond_orders) -> list[float]:

@@ -14,7 +14,7 @@ import shutil
 import subprocess
 from typing import Callable
 
-from core import settings
+from core import settings, textio
 from core.i18n import tr
 
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -30,28 +30,40 @@ class ScheduledJob:
     returncode: int | None = None
     _proc: subprocess.Popen | None = None
     _log_fh: object | None = None
+    _active_run_inp: Path | None = None
+    diagnostic: str = ""
+    cancelling: bool = False
+    peak_memory_mb: int | None = None
 
     @property
     def total_mem_mb(self) -> int:
-        return self.nprocs * self.maxcore_mb
+        return self.peak_memory_mb or self.nprocs * self.maxcore_mb
+
+
+def _resource_peaks(inp_path: str | Path) -> tuple[int, int, int]:
+    """Peak cores, per-core budget and simultaneous memory of sequential jobs."""
+    text, _ = textio.read_text(inp_path)
+    text = re.sub(r"#[^\r\n]*", "", text)
+    cores, budget = 1, 1500
+    peak_cores = peak_budget = peak_memory = 0
+    for section in re.split(r"(?im)^[ \t]*\$new_job\b", text):
+        if not section.strip():
+            continue
+        counts = re.findall(r"(?i)%pal\b(?:(?!\bend\b)[\s\S])*?\bnprocs\s+(\d+)", section)
+        counts += re.findall(r"(?im)^\s*![^\r\n]*?\bPAL(\d+)\b", section)
+        budgets = re.findall(r"(?i)%maxcore\s+(\d+)", section)
+        if counts:
+            cores = max(1, max(map(int, counts)))
+        if budgets:
+            budget = max(128, max(map(int, budgets)))
+        peak_cores = max(peak_cores, cores)
+        peak_budget = max(peak_budget, budget)
+        peak_memory = max(peak_memory, cores * budget)
+    return peak_cores or 1, peak_budget or 1500, peak_memory or 1500
 
 
 def parse_inp_resources(inp_path: str | Path) -> tuple[int, int]:
-    """从 `.inp` 提取默认 `(nprocs, maxcore_mb)`；缺省按 `(1, 1500)`。"""
-    text = Path(inp_path).read_text(encoding="utf-8", errors="replace")
-    nprocs = 1
-    m = re.search(r"%pal[\s\S]*?nprocs\s+(\d+)", text, re.I)
-    if m:
-        nprocs = max(1, int(m.group(1)))
-    else:
-        m2 = re.search(r"^\s*![^\r\n]*\bPAL(\d+)\b", text, re.I | re.M)
-        if m2:
-            nprocs = max(1, int(m2.group(1)))
-    maxcore = 1500
-    mc = re.search(r"%maxcore\s+(\d+)", text, re.I)
-    if mc:
-        maxcore = max(128, int(mc.group(1)))
-    return nprocs, maxcore
+    return _resource_peaks(inp_path)[:2]
 
 
 def apply_resource_override(inp_text: str, nprocs: int, maxcore_mb: int) -> str:
@@ -113,6 +125,11 @@ def find_orca_exe() -> str | None:
     return None
 
 
+def _job_key(path: Path) -> str:
+    """One output prefix per working directory, including aliases of the same path."""
+    return os.path.normcase(str(path.resolve().with_suffix(".out")))
+
+
 def _external_orca_cores(managed_pids: set[int]) -> int:
     """探测本机非本调度器托管的外部运行中 ORCA 进程占用的核数估算（避免 CPU 超载）。"""
     if os.name != "nt":
@@ -158,6 +175,7 @@ class DynamicJobScheduler:
         self.is_running: bool = False
         self.count_external: bool = True
         self.poll_interval_sec: int = 2
+        self._probe_pending = False
         self._listeners: list[Callable[[], None]] = []
 
     def set_inp_writer(self, writer: Callable[[Path, str], object]) -> None:
@@ -187,17 +205,37 @@ class DynamicJobScheduler:
         nprocs: int | None = None,
         maxcore_mb: int | None = None,
     ) -> ScheduledJob:
-        p = Path(inp_path)
-        def_np, def_mc = parse_inp_resources(p)
+        p = Path(inp_path).resolve()
+        existing = self.find_active(p)
+        if existing is not None:
+            return existing
+        def_np, def_mc, peak_memory = _resource_peaks(p)
         job = ScheduledJob(
             inp_path=p,
             nprocs=int(nprocs) if (override and nprocs) else def_np,
             maxcore_mb=int(maxcore_mb) if (override and maxcore_mb) else def_mc,
             override_resources=override,
+            peak_memory_mb=None if override else peak_memory,
         )
         self.jobs.append(job)
         self.notify_listeners()
         return job
+
+    def find_active(self, path: str | Path) -> ScheduledJob | None:
+        key = _job_key(Path(path))
+        return next((j for j in self.jobs if j.status in ("queued", "running")
+                     and (key == _job_key(j.inp_path) or
+                          (j._active_run_inp and key == _job_key(j._active_run_inp)))), None)
+
+    def status_text(self, job: ScheduledJob) -> str:
+        if job.cancelling:
+            return tr("正在取消")
+        if job.status == "queued" and (job.nprocs > self.max_cores or job.total_mem_mb > self.max_memory_mb):
+            return tr("超出资源上限")
+        if job.diagnostic:
+            return job.diagnostic
+        return {"queued": tr("排队中"), "running": tr("运行中"), "done": tr("已完成"),
+                "failed": tr("失败"), "cancelled": tr("已取消")}.get(job.status, job.status)
 
     def used_resources(self) -> tuple[int, int]:
         cores = sum(j.nprocs for j in self.jobs if j.status == "running")
@@ -210,61 +248,92 @@ class DynamicJobScheduler:
             raise FileNotFoundError(tr("未找到 ORCA 可执行文件，请先配置 ORCA 路径。"))
         run_inp = job.inp_path
         if job.override_resources:
-            orig = job.inp_path.read_text(encoding="utf-8", errors="replace")
+            orig, _ = textio.read_text(job.inp_path)
             patched = apply_resource_override(orig, job.nprocs, job.maxcore_mb)
-            busy_paths = {
-                os.path.normcase(str(getattr(j, "_active_run_inp", j.inp_path)))
-                for j in self.jobs
-                if j is not job and j.status == "running"
-            }
-            cand = job.inp_path.with_name(f"{job.inp_path.stem}_sched{job.inp_path.suffix}")
-            seq = 2
-            while os.path.normcase(str(cand)) in busy_paths:
-                cand = job.inp_path.with_name(f"{job.inp_path.stem}_sched_{seq}{job.inp_path.suffix}")
-                seq += 1
-            run_inp = cand
             if self._inp_writer is None:
                 raise RuntimeError(tr("未绑定输入文件写出器"))
-            self._inp_writer(run_inp, patched)
-        job._active_run_inp = run_inp  # type: ignore[attr-defined]
+            for seq in range(1, 10001):
+                suffix = "_sched" if seq == 1 else f"_sched_{seq}"
+                cand = job.inp_path.with_stem(job.inp_path.stem + suffix)
+                if (self.find_active(cand) or cand.exists() or cand.with_suffix(".out").exists()
+                        or cand.with_suffix(".gbw").exists()):
+                    continue
+                run_inp = cand
+                break
+            else:
+                raise FileExistsError(job.inp_path)
+        job._active_run_inp = run_inp
         out_path = run_inp.with_suffix(".out")
-        with open(out_path, "wb") as fh:
-            return subprocess.Popen(
-                [orca, str(run_inp.name)],
-                cwd=str(run_inp.parent),
-                stdout=fh,
-                stderr=subprocess.STDOUT,
-                creationflags=_NO_WIN,
-            )
+        # Reserve the output before writing any resource copy. Other instances
+        # sharing this folder must never replace a running job's input.
+        with out_path.open("xb") as fh:
+            try:
+                gbw = run_inp.with_suffix(".gbw")
+                if gbw.exists():
+                    raise FileExistsError(gbw)
+                if job.override_resources:
+                    if run_inp.exists():
+                        raise FileExistsError(run_inp)
+                    written = self._inp_writer(run_inp, patched)
+                    if not getattr(written, "ok", False) or not run_inp.is_file():
+                        raise OSError(getattr(written, "message", "") or tr("写入失败"))
+                return subprocess.Popen(
+                    [orca, run_inp.name], cwd=str(run_inp.parent), stdout=fh,
+                    stderr=subprocess.STDOUT, creationflags=_NO_WIN,
+                )
+            except Exception:
+                fh.close()
+                out_path.unlink(missing_ok=True)
+                raise
 
     def cancel_job(self, index: int) -> bool:
         if not (0 <= index < len(self.jobs)):
             return False
         job = self.jobs[index]
-        if job.status not in ("queued", "running"):
+        if job.status == "queued":
+            job.status = "cancelled"
+            self.notify_listeners()
+            return True
+        proc = job._proc
+        if job.status != "running" or proc is None or job.cancelling:
             return False
-        if job.status == "running" and job._proc is not None:
-            try:
-                if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(job._proc.pid)],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        timeout=5, creationflags=_NO_WIN,
-                    )
-                else:
-                    job._proc.terminate()
-            except Exception:  # noqa: BLE001
-                pass
-            job._proc = None
-            if job._log_fh is not None:
-                try:
-                    job._log_fh.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                job._log_fh = None
-        job.status = "cancelled"
+        job.cancelling = True
+        job.diagnostic = ""
         self.notify_listeners()
-        return True
+
+        def terminate():
+            if proc.poll() is None:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=5, creationflags=_NO_WIN, check=True)
+                else:
+                    proc.terminate()
+                proc.wait(timeout=5)
+            return proc.poll()
+
+        def complete(rc, err):
+            if job._proc is not proc:
+                return
+            job.cancelling = False
+            if err or rc is None:
+                job.diagnostic = tr("终止失败，仍在监控")
+            else:
+                job.status = "cancelled"
+                job.returncode = rc
+                job._proc = None
+            self.notify_listeners()
+
+        if self is _SHARED_SCHEDULER:
+            from core.tasks import run_in_background
+            run_in_background(terminate, on_done=complete, control=True)
+            return True
+        try:
+            rc = terminate()
+        except (OSError, subprocess.SubprocessError):
+            rc = None
+        complete(rc, None)
+        return job.status == "cancelled"
 
     def move_job(self, index: int, delta: int) -> int:
         target = index + delta
@@ -289,12 +358,31 @@ class DynamicJobScheduler:
             self.notify_listeners()
         return removed
 
-    def tick(self, *, count_external: bool = False) -> list[ScheduledJob]:
+    def request_tick(self) -> None:
+        """Run the slow process census off the Qt thread. Commit decisions only on it."""
+        if self._probe_pending or not self.is_running:
+            return
+        if not self.count_external or not any(j.status == "queued" for j in self.jobs):
+            self.tick()
+            return
+        from core.tasks import run_in_background
+        self._probe_pending = True
+        managed = {int(j._proc.pid) for j in self.jobs if j._proc is not None}
+
+        def ready(count, err):
+            self._probe_pending = False
+            if self.is_running and err is None:
+                self.tick(external_cores=count)
+
+        run_in_background(_external_orca_cores, (managed,), on_done=ready, control=True)
+
+    def tick(self, *, count_external: bool = False, external_cores: int = 0) -> list[ScheduledJob]:
         """执行一次调度心跳：回收已完成任务并按装箱策略启动可装入的下一批任务。"""
         for job in self.jobs:
-            if job.status == "running" and job._proc is not None:
+            if job.status == "running" and job._proc is not None and not job.cancelling:
                 rc = job._proc.poll()
                 if rc is not None:
+                    job.diagnostic = ""
                     job.returncode = rc
                     job.status = "done" if rc == 0 else "failed"
                     job._proc = None
@@ -307,6 +395,7 @@ class DynamicJobScheduler:
 
         started: list[ScheduledJob] = []
         used_c, used_m = self.used_resources()
+        used_c += external_cores
         if count_external:
             managed = {
                 int(pid) for j in self.jobs
@@ -317,18 +406,25 @@ class DynamicJobScheduler:
         queued = [j for j in self.jobs if j.status == "queued"]
         queued.sort(key=lambda j: j.nprocs, reverse=True)
         for job in queued:
-            idle_all = (used_c == 0 and used_m == 0)
-            fits_cores = (used_c + job.nprocs <= self.max_cores) or idle_all
-            fits_mem = (used_m + job.total_mem_mb <= self.max_memory_mb) or idle_all
-            if fits_cores and fits_mem:
+            if any(j.status == "running" and _job_key(job.inp_path) in
+                   (_job_key(j.inp_path), _job_key(j._active_run_inp or j.inp_path)) for j in self.jobs):
+                continue
+            if not job.override_resources and job.peak_memory_mb is not None:
+                try:
+                    job.nprocs, job.maxcore_mb, job.peak_memory_mb = _resource_peaks(job.inp_path)
+                except OSError as exc:
+                    job.status, job.diagnostic = "failed", str(exc)
+                    continue
+            if used_c + job.nprocs <= self.max_cores and used_m + job.total_mem_mb <= self.max_memory_mb:
                 try:
                     job._proc = self._launcher(job)
                     job.status = "running"
                     used_c += job.nprocs
                     used_m += job.total_mem_mb
                     started.append(job)
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
                     job.status = "failed"
+                    job.diagnostic = f"{tr('失败')} · {exc}"
         self.notify_listeners()
         return started
 
@@ -361,10 +457,10 @@ def set_shared_scheduler_running(running: bool) -> None:
         if app is not None:
             if _SHARED_TIMER is None:
                 _SHARED_TIMER = QTimer(app)
-                _SHARED_TIMER.timeout.connect(lambda: sched.tick(count_external=sched.count_external))
+                _SHARED_TIMER.timeout.connect(sched.request_tick)
             _SHARED_TIMER.setInterval(max(1, int(sched.poll_interval_sec)) * 1000)
             if running:
-                sched.tick(count_external=sched.count_external)
+                sched.request_tick()
                 _SHARED_TIMER.start()
             else:
                 _SHARED_TIMER.stop()
