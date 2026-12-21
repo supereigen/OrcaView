@@ -108,7 +108,7 @@
 ### 输入生成与作业监控
 <sub>本地任务 &nbsp;·&nbsp; SSH 输出文件 &nbsp;·&nbsp; SSH 作业队列 &emsp; <a href="docs/ssh-monitor.zh-CN.md">集群配置指南 →</a></sub>
 
-<img src="assets/screenshots/job-monitor.png" width="100%" alt="频率计算的残差、收敛方程数与迭代耗时">
+<img src="assets/screenshots/job-monitor.png" width="100%" alt="锌卟啉几何优化的六张收敛曲线，分别显示能量、能量变化、均方根梯度、最大梯度、均方根步长和最大步长">
 
 - **输入向导**　涵盖常见计算任务，提供计算模板与关键词说明，也可由已有输出文件生成输入文件。详见[基组选择](docs/ssh-monitor.zh-CN.md#基组选择)。
 - **超算集群**　通过 SSH 提交作业、查看队列并跟踪 ORCA 输出。内置 Slurm、PBS、LSF 模板，也可自定义调度命令。

@@ -108,7 +108,7 @@
 
 <sub>Local jobs &nbsp;·&nbsp; Remote output files &nbsp;·&nbsp; Cluster queues &emsp; <a href="docs/ssh-monitor.zh-CN.md">SSH setup guide (Chinese) →</a></sub>
 
-<img src="assets/screenshots/job-monitor.en.png" width="100%" alt="Frequency calculation monitor with the residual, solved equations, and time per iteration">
+<img src="assets/screenshots/job-monitor.en.png" width="100%" alt="Zinc porphyrin geometry optimization with six plots for energy, energy change, RMS and maximum gradients, and RMS and maximum steps">
 
 - **Input wizard** — Start from a template or recover the original input from an ORCA output file. Search methods, select basis sets, and check keywords before submission. [Basis set guide (Chinese)](docs/ssh-monitor.zh-CN.md#基组选择)
 - **HPC clusters** — Submit jobs over SSH, inspect the queue, and follow ORCA output. Use the Slurm, PBS, or LSF templates, or enter commands for your scheduler.
