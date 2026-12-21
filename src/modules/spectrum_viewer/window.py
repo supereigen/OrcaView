@@ -15,17 +15,19 @@ import math
 
 import numpy as np
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QColor, QFontMetrics, QPainter, QPainterPath,
                            QPen)
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDialog,
-                               QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
+from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog,
+                               QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMainWindow, QMenu, QPushButton, QSpinBox, QSplitter,
-                               QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QStackedWidget, QVBoxLayout, QWidget)
 
 import file_output
 from core import ui_tokens as T
 from core.i18n import tr
+from .peak_list import PeakList
+from . import peak_labels
 from modules.spectrum_viewer import ALL_SPECTRUM_TYPES, SPEC_HINTS
 from modules.spectrum_viewer.plot import (autoscale, broaden, export_peaks,
                                           export_xy, to_transmittance)
@@ -98,7 +100,11 @@ class SpectrumPlot(QWidget):
         self.stick_color = STICK       # 棒谱颜色
         self.font_size = 8             # 坐标轴刻度字号
         self.show_minor_ticks = False  # 次刻度线开关
-        self.show_peak_labels = False  # 主要峰位标注开关
+        self.show_peak_labels = False
+        self.assignment_mask = None
+        self.label_assigned = True
+        self._drawn_labels = []
+        self._exporting = False
         self.plot_title = ""           # 自定义图表标题
         self._is_popout = False
         self._popout_windows: list[QMainWindow] = []
@@ -143,6 +149,9 @@ class SpectrumPlot(QWidget):
         if invert_x is not None:
             self.invert_x = bool(invert_x)
         self.y_mode = y_mode
+        self._hover = None
+        self.assignment_mask = None
+        self._drawn_labels = []
         self.selected = None
         self._views.clear()
         self._reset_view()
@@ -319,7 +328,7 @@ class SpectrumPlot(QWidget):
 
     def _peak_display_y(self, raw_y: float, ref_max: float) -> float:
         if self.y_mode == "transmittance":
-            return float(to_transmittance(np.array([raw_y]), ref_max=ref_max)[0])
+            return 100.*10.**(-max(0.,raw_y)/ref_max) if ref_max > 1.e-12 else 100.
         return raw_y
 
     def _nearest(self, pos) -> int | None:
@@ -364,12 +373,12 @@ class SpectrumPlot(QWidget):
 
         r = self._pr()
         f = self.font()
-        f.setPointSize(max(6, int(self.font_size)))
+        f.setPixelSize(max(8, round(self.font_size * 4 / 3)))
         p.setFont(f)
 
         if self.plot_title:
             ft = self.font()
-            ft.setPointSize(max(9, int(self.font_size) + 2))
+            ft.setPixelSize(max(12, round((self.font_size+2)*4/3)))
             ft.setBold(True)
             p.setFont(ft)
             p.setPen(QColor(TXT))
@@ -451,14 +460,19 @@ class SpectrumPlot(QWidget):
             p.setPen(QPen(QColor(BORDER_STRONG), 1.0, Qt.DashLine))
             p.drawLine(QPointF(r.left(), py0), QPointF(r.right(), py0))
         vis_peaks: list[tuple[float, float, float]] = []
+        strokes = []
+        baseline_y = self._y_to_px(baseline)
         for x, raw_y in self.peaks:
             sx = x + self.stokes_shift_nm
             if self._xmin <= sx <= self._xmax:
                 dy = self._peak_display_y(raw_y, ref_max)
-                p.setPen(QPen(QColor(self.stick_color), self.stick_width))
-                p.drawLine(QPointF(self._x_to_px(sx), self._y_to_px(baseline)),
-                           QPointF(self._x_to_px(sx), self._y_to_px(dy)))
-                vis_peaks.append((sx, raw_y, dy))
+                pixel = self._x_to_px(sx)
+                strokes.append(QLineF(pixel, baseline_y, pixel, self._y_to_px(dy)))
+                if self.show_peak_labels and self.assignment_mask is None:
+                    vis_peaks.append((sx, raw_y, dy))
+        if strokes:
+            p.setPen(QPen(QColor(self.stick_color), self.stick_width))
+            p.drawLines(strokes)
 
         # 叠加实验谱：按计算谱包络最大值归一化，灰色虚线
         if self.overlay is not None and len(self.overlay[0]) > 1:
@@ -489,19 +503,6 @@ class SpectrumPlot(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawPath(opath)
 
-        # 选中谱线：加粗高亮 + 顶端圆点
-        if self.selected is not None and 0 <= self.selected < len(self.peaks):
-            sx0, sy0 = self.peaks[self.selected]
-            sx0 += self.stokes_shift_nm
-            sdy = self._peak_display_y(sy0, ref_max)
-            spx = self._x_to_px(sx0)
-            p.setPen(QPen(QColor("#F97316"), self.stick_width + 2.0))
-            p.drawLine(QPointF(spx, self._y_to_px(baseline)), QPointF(spx, self._y_to_px(sdy)))
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#F97316"))
-            p.drawEllipse(QPointF(spx, self._y_to_px(sdy)), 4.0, 4.0)
-            p.setBrush(Qt.NoBrush)
-
         path = QPainterPath()
         if self.link_type == "step":
             prev_py = None
@@ -525,7 +526,11 @@ class SpectrumPlot(QWidget):
         p.drawPath(path)
 
         # 主要峰位数值标注（最多标出前 8 个最显著峰且防水平重叠）
-        if self.show_peak_labels and vis_peaks:
+        self._drawn_labels = []
+        if self.assignment_mask is not None:
+            if self.label_assigned:
+                self._drawn_labels = peak_labels.draw(self, p, r, xs, ys, ref_max)
+        elif self.show_peak_labels and vis_peaks:
             ranked = sorted(vis_peaks, key=lambda it: abs(it[1]), reverse=True)[:12]
             placed_px: list[float] = []
             p.setPen(QColor(TXT))
@@ -543,7 +548,7 @@ class SpectrumPlot(QWidget):
         p.restore()
 
         f2 = self.font()
-        f2.setPointSize(9)
+        f2.setPixelSize(12)
         p.setFont(f2)
         p.setPen(QColor(DIM))
         p.drawText(QRectF(r.left(), r.bottom() + 26, r.width(), 18),
@@ -561,7 +566,23 @@ class SpectrumPlot(QWidget):
         p.restore()
 
     def _markers(self,p,r,ref_max):
-        if self.selected is not None and 0 <= self.selected < len(self.peaks) and self._hover != self.selected:
+        if self._exporting:
+            return
+        if self.selected is not None and 0 <= self.selected < len(self.peaks):
+            x, y = self.peaks[self.selected]
+            px = self._x_to_px(x + self.stokes_shift_nm)
+            baseline = 100. if self.y_mode == "transmittance" else 0.
+            tip = self._y_to_px(self._peak_display_y(y, ref_max))
+            p.save()
+            p.setClipRect(r)
+            p.setPen(QPen(QColor(T.WARNING), self.stick_width + 1.2))
+            p.drawLine(QPointF(px, self._y_to_px(baseline)), QPointF(px,tip))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(T.WARNING))
+            p.drawEllipse(QPointF(px,tip),3.,3.)
+            p.restore()
+        if (self.assignment_mask is None and self.selected is not None
+                and 0 <= self.selected < len(self.peaks) and self._hover != self.selected):
             x, raw_y = self.peaks[self.selected]
             dy = self._peak_display_y(raw_y, ref_max)
             self._draw_hover(p, x + self.stokes_shift_nm, raw_y, dy, r, index=self.selected, accent=True)
@@ -578,9 +599,9 @@ class SpectrumPlot(QWidget):
         from PySide6.QtGui import QPixmap
         from core.i18n import get_language
         dpr=self.devicePixelRatioF()
-        key=(tuple(self.peaks),tuple(self.peak_labels),self.size(),dpr,get_language(),self.font().toString(),
+        key=(tuple(self.peaks),tuple(self.peak_labels),self.assignment_mask,self._exporting,self.size(),dpr,get_language(),self.font().toString(),
              self._xmin,self._xmax,self._ymin,self._ymax,id(self.overlay),
-             tuple((k,v) for k,v in vars(self).items() if not k.startswith("_")
+             tuple((k,v) for k,v in vars(self).items() if k != "selected" and not k.startswith("_")
                    and isinstance(v,(int,str,float,bool))))
         p=QPainter(self)
         if self.width()*self.height()*dpr**2>12000000:
@@ -681,6 +702,20 @@ class SpectrumPlot(QWidget):
         self._drag = None
         self._press = None
 
+    def sync_annotations(self):
+        """Share new evidence with an open copy of this same spectrum only."""
+        for window in self._popout_windows:
+            clone = window.centralWidget()
+            if (clone is not None
+                    and getattr(clone, "_source_spec", None) is getattr(self, "_source_spec", None)):
+                if clone.peaks != self.peaks:
+                    clone.set_data(self.peaks, self.xlabel, self.fwhm, self.y_mode, invert_x=self.invert_x)
+                clone.xlabel = self.xlabel
+                clone.assignment_mask = self.assignment_mask
+                clone.label_assigned = self.label_assigned
+                clone.peak_labels = self.peak_labels.copy()
+                clone.update()
+
     def popout_window(self) -> QMainWindow:
         win = QMainWindow(self.window())
         win.setWindowTitle(tr("光谱图表 — {axis}", axis=self.xlabel))
@@ -692,11 +727,15 @@ class SpectrumPlot(QWidget):
         for attr in ("axis_width", "curve_width", "stick_width", "tick_count_x", "tick_count_y",
                      "tick_interval_x", "tick_interval_y", "tick_direction", "tick_length",
                      "tick_width", "link_type", "show_grid_x", "show_grid_y",
-                     "x_label_fmt", "y_label_fmt", "stokes_shift_nm", "shape"):
+                     "x_label_fmt", "y_label_fmt", "stokes_shift_nm", "shape", "invert_x",
+                     "show_peak_labels", "font_size", "curve_color", "stick_color", "plot_title",
+                     "show_minor_ticks", "overlay"):
             setattr(clone, attr, getattr(self, attr))
         clone.set_data(self.peaks, xlabel=self.xlabel, fwhm=self.fwhm, y_mode=self.y_mode)
+        clone._source_spec = getattr(self, "_source_spec", None)
         win.setCentralWidget(clone)
         self._popout_windows.append(win)
+        self.sync_annotations()
         win.destroyed.connect(
             lambda *_: self._popout_windows.remove(win) if win in self._popout_windows else None
         )
@@ -1011,7 +1050,7 @@ class SpectrumWindow(QMainWindow):
 
     def _build_ui(self):
         self.setWindowTitle(tr("光谱图"))
-        self.resize(1080, 640)
+        self.resize(1200, 692)
         cw = QWidget()
         self.setCentralWidget(cw)
         root = QVBoxLayout(cw)
@@ -1032,7 +1071,8 @@ class SpectrumWindow(QMainWindow):
         lab.setStyleSheet(f"color:{TXT}; font-size:12px;")
         bar.addWidget(lab)
         self.combo = QComboBox()
-        self.combo.setMinimumWidth(130)
+        self.combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo.setMinimumWidth(128)
         # 全部谱种按固定顺序列出：有数据的可选，未计算的置灰并在悬停提示中给出所需关键词
         model = self.combo.model()
         for name in ALL_SPECTRUM_TYPES:
@@ -1065,7 +1105,8 @@ class SpectrumWindow(QMainWindow):
             "磷光": "phosphorescence",
         }
         uncomputed_specs = [nm for nm in ALL_SPECTRUM_TYPES if nm not in self.specs]
-        self.btn_calc_spec = QPushButton(tr("生成未算谱输入 ▾"))
+        self.btn_calc_spec = QPushButton(tr("生成输入"))
+        self.btn_calc_spec.setToolTip(tr("为尚未计算的光谱生成输入文件"))
         self._calc_spec_menu = QMenu(self)
         self._calc_spec_actions: list[tuple[object, str]] = []
         for nm in uncomputed_specs:
@@ -1078,93 +1119,109 @@ class SpectrumWindow(QMainWindow):
         self.btn_calc_spec.setVisible(bool(uncomputed_specs))
         bar.addWidget(self.btn_calc_spec)
 
-        # 红外专用：吸光度 / 透过率 (%T) 切换
+        bar.addStretch(1)
+        controls = QHBoxLayout()
+        controls.setSpacing(7)
+        # IR-only ordinate controls. Normalized harmonic intensities do not
+        # predict a sample's absolute optical transmission.
+
         self.lab_ir_mode = QLabel(tr("纵轴"))
         self.lab_ir_mode.setStyleSheet(f"color:{TXT}; font-size:12px;")
-        bar.addWidget(self.lab_ir_mode)
+        controls.addWidget(self.lab_ir_mode)
         self.ir_mode = QComboBox()
         self.ir_mode.addItem(tr("吸光度"), "absorbance")
         self.ir_mode.addItem(tr("透过率"), "transmittance")
+        self.ir_mode.setCurrentIndex(self.ir_mode.findData("transmittance"))
+        self.ir_mode.setToolTip(tr("模拟透过率按全谱最大吸光度归一化，未使用实验浓度和光程。"))
         self.ir_mode.currentIndexChanged.connect(
-            lambda _i: self.plot.set_y_mode(self.ir_mode.currentData()))
-        bar.addWidget(self.ir_mode)
+            lambda _i: self.plot.set_y_mode(self.ir_mode.currentData()) if self.current_spec_name().upper().startswith("IR") else None)
+        controls.addWidget(self.ir_mode)
 
-        bar.addSpacing(8)
+        controls.addSpacing(8)
         lab2 = QLabel(tr("线型"))
         lab2.setStyleSheet(f"color:{TXT}; font-size:12px;")
-        bar.addWidget(lab2)
+        controls.addWidget(lab2)
         self.shape = QComboBox()
         self.shape.addItem(tr("洛伦兹"), "lorentzian")
         self.shape.addItem(tr("高斯"), "gaussian")
         self.shape.currentIndexChanged.connect(
             lambda _i: self.plot.set_shape(self.shape.currentData()))
-        bar.addWidget(self.shape)
+        controls.addWidget(self.shape)
 
         lab3 = QLabel(tr("半峰宽"))
         lab3.setStyleSheet(f"color:{TXT}; font-size:12px;")
-        bar.addWidget(lab3)
+        controls.addWidget(lab3)
         self.fwhm = QDoubleSpinBox()
         self.fwhm.setRange(0.1, 5000.0)
         self.fwhm.setDecimals(1)
         self.fwhm.setValue(20.0)
         self.fwhm.valueChanged.connect(self.plot.set_fwhm)
-        bar.addWidget(self.fwhm)
+        controls.addWidget(self.fwhm)
 
         self.lbl_scale = QLabel("")
         self.lbl_scale.setStyleSheet(f"color:{DIM}; font-size:11px;")
-        bar.addWidget(self.lbl_scale)
-        bar.addStretch(1)
+        controls.addStretch(1)
 
         btn_reset = QPushButton(tr("复位视图"))
         btn_reset.clicked.connect(self._reset_view)
-        bar.addWidget(btn_reset)
+        controls.addWidget(btn_reset)
         self.btn_overlay = QPushButton(tr("叠加实验谱…"))
         self.btn_overlay.setToolTip(tr("导入两列数据（x, 强度）的实验光谱，与计算谱叠加对比"))
         self.btn_overlay.clicked.connect(self._load_overlay)
         bar.addWidget(self.btn_overlay)
-        btn_data = QPushButton(tr("导出数据…"))
-        btn_data.clicked.connect(self._export_data)
-        bar.addWidget(btn_data)
+        self.btn_data = QPushButton(tr("导出数据"))
+        self.btn_data.clicked.connect(self._export_data)
+        self._data_menu = QMenu(self.btn_data)
+        self._data_menu.addAction(tr("当前谱图数据…"), self._export_data)
+        self._data_menu.addAction(tr("峰表与归属…"), self._export_assignments)
+        bar.addWidget(self.btn_data)
         btn_img = QPushButton(tr("导出图像…"))
+        btn_img.setToolTip(tr("导出图像…"))
         btn_img.clicked.connect(self._export_image)
         bar.addWidget(btn_img)
-        btn_style = QPushButton(tr("绘图设置…"))
+        btn_style = QPushButton(tr("绘图设置"))
         btn_style.clicked.connect(self._open_style_dialog)
         bar.addWidget(btn_style)
         root.addLayout(bar)
+        root.addLayout(controls)
 
         hint = QLabel(tr("单击谱线选中（←/→ 切换）· 左键拖框放大 · 右键缩小 · 中键拖动平移 · 滚轮缩放 · 双击弹出大图"))
         hint.setStyleSheet(f"color:{FAINT}; font-size:10px;")
-        root.addWidget(hint)
+        hint.setWordWrap(True)
+        hint_row = QHBoxLayout()
+        hint_row.addWidget(hint, 1)
+        hint_row.addWidget(self.lbl_scale)
+        root.addLayout(hint_row)
 
         # 右侧峰列表：与谱图选中状态同步
-        self.peak_table = QTableWidget(0, 3)
-        self.peak_table.setHorizontalHeaderLabels([tr("位置"), tr("强度"), tr("归属")])
-        self.peak_table.verticalHeader().setVisible(False)
-        self.peak_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.peak_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.peak_table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.peak_table.setShowGrid(False)
-        hdr = self.peak_table.horizontalHeader()
-        hdr.setSectionResizeMode(QHeaderView.Stretch)
-        self.peak_table.setStyleSheet(
-            f"QTableWidget {{ border:1px solid {BORDER}; border-radius:6px; font-size:11px; }}"
-            f"QTableWidget::item:selected {{ background:#FFEDD5; color:{TXT}; }}"
-            f"QHeaderView::section {{ background:#F8FAFC; color:{DIM}; border:none;"
-            f" border-bottom:1px solid {BORDER}; padding:4px; font-size:11px; }}")
+        self.peak_list = PeakList(self.plot, self)
+        self.peak_table = self.peak_list.table
         self.peak_table.currentCellChanged.connect(self._on_table_row)
-        self.peak_table.setMinimumWidth(200)
-
-        split = QSplitter(Qt.Horizontal)
-        split.addWidget(self.plot_stack)
-        split.addWidget(self.peak_table)
-        split.setStretchFactor(0, 1)
-        split.setStretchFactor(1, 0)
-        split.setSizes([800, 240])
-        root.addWidget(split, 1)
+        self.split = QSplitter(Qt.Horizontal)
+        self.split.setChildrenCollapsible(False)
+        self.split.addWidget(self.plot_stack)
+        self.split.addWidget(self.peak_list)
+        self.split.setStretchFactor(0, 1)
+        self.split.setStretchFactor(1, 0)
+        self.split.setSizes([770, 418])
+        root.addWidget(self.split, 1)
+        self._fit_controls()
         self.statusBar()
 
+    def _fit_controls(self):
+        for combo in (self.shape, self.ir_mode, self.combo):
+            widths = [combo.fontMetrics().horizontalAdvance(combo.itemText(i))
+                      for i in range(combo.count())]
+            available = [width for i, width in enumerate(widths)
+                         if combo.itemData(i, Qt.UserRole+2) is not False]
+            combo.setMinimumWidth(max(110, max(available, default=72) + 70))
+            combo.view().setMinimumWidth(max(widths, default=104) + 52)
+
     # ── 谱线选择与联动 ──────────────────────────────────────────────────
+    def closeEvent(self, event):
+        self.peak_list.cancel()
+        super().closeEvent(event)
+
     def on_language_changed(self) -> None:
         """语言切换：重设谱种下拉的显示文本（数据键不变）并刷新当前谱的轴标签与谱线表。"""
         for row in range(self.combo.count()):
@@ -1175,10 +1232,16 @@ class SpectrumWindow(QMainWindow):
             available = self.combo.itemData(row, Qt.UserRole + 2)
             self.combo.setItemText(row, label if available in (None, True) else label + tr("（未计算）"))
         if hasattr(self, "btn_calc_spec"):
-            self.btn_calc_spec.setText(tr("生成未算谱输入 ▾"))
+            self.btn_calc_spec.setText(tr("生成输入"))
             for act, nm in getattr(self, "_calc_spec_actions", ()):
                 act.setText(tr(nm))
+        self._fit_controls()
+        # A language switch must not discard a zoomed region of the plot.
+        limits = self.plot._xmin,self.plot._xmax,self.plot._ymin,self.plot._ymax
+        history = self.plot._views.copy()
         self._on_switch(self.combo.currentIndex())
+        self.plot._set_view(*limits)
+        self.plot._views = history
 
     def current_spec_name(self) -> str:
         return str(self.combo.currentData(Qt.UserRole + 1) or self.combo.currentText())
@@ -1199,35 +1262,18 @@ class SpectrumWindow(QMainWindow):
             return tr("原子 {atom}", atom=int(pid) + 1)
         return str(pid)
 
-    def _fill_peak_table(self, spec: dict, peaks: list) -> None:
-        ids = list(spec.get("ids") or [])
-        self.peak_table.blockSignals(True)
-        self.peak_table.setRowCount(len(peaks))
-        for r, (x, y) in enumerate(peaks):
-            vals = (f"{x:.1f}", f"{y:.4g}", self._label_for(spec, ids[r] if r < len(ids) else None))
-            for c, v in enumerate(vals):
-                it = QTableWidgetItem(v)
-                it.setTextAlignment(Qt.AlignCenter)
-                self.peak_table.setItem(r, c, it)
-        self.peak_table.blockSignals(False)
-
     def _clear_table_selection(self) -> None:
-        self.peak_table.blockSignals(True)
-        self.peak_table.clearSelection()
-        self.peak_table.setCurrentCell(-1, -1)
-        self.peak_table.blockSignals(False)
+        self.peak_list.select_source(-1)
 
     def _on_plot_peak(self, index: int) -> None:
-        self.peak_table.blockSignals(True)
-        self.peak_table.selectRow(index)
-        self.peak_table.scrollToItem(self.peak_table.item(index, 0))
-        self.peak_table.blockSignals(False)
+        self.peak_list.select_source(index)
         self._emit_peak(index)
 
     def _on_table_row(self, row: int, _c: int, _pr: int, _pc: int) -> None:
-        if 0 <= row < len(self.plot.peaks):
-            self.plot.select_peak(row)
-            self._emit_peak(row)
+        source = self.peak_table.source_row(row)
+        if 0 <= source < len(self.plot.peaks):
+            self.plot.select_peak(source)
+            self._emit_peak(source)
 
     def _emit_peak(self, index: int) -> None:
         ids = self._ids()
@@ -1244,15 +1290,13 @@ class SpectrumWindow(QMainWindow):
         ids = list(spec.get("ids") or [])
         if pid not in ids:
             self.plot.select_peak(None)
-            self.peak_table.clearSelection()
+            self._clear_table_selection()
             return False
         index = ids.index(pid)
         self._suspend_link = True
         try:
             self.plot.select_peak(index)
-            self.peak_table.blockSignals(True)
-            self.peak_table.selectRow(index)
-            self.peak_table.blockSignals(False)
+            self.peak_list.select_source(index)
         finally:
             self._suspend_link = False
         return True
@@ -1451,6 +1495,7 @@ class SpectrumWindow(QMainWindow):
         self._cb_grid_y.setChecked(pl.show_grid_y)
         self._cb_pk_lbl = QCheckBox(tr("标注主峰位"))
         self._cb_pk_lbl.setChecked(pl.show_peak_labels)
+        self._cb_pk_lbl.setVisible(not self.peak_list.ir)
         g.addWidget(_lab(tr("辅助元素")), r, 0)
         g.addWidget(self._cb_grid_x, r, 1); g.addWidget(self._cb_grid_y, r, 2); g.addWidget(self._cb_pk_lbl, r, 3, 1, 2); r += 1
 
@@ -1566,10 +1611,17 @@ class SpectrumWindow(QMainWindow):
         if name not in self.specs:
             return
         spec = self.specs[name]
+        same_spec = getattr(self.plot, "_source_spec", None) is spec
+        keep = self.plot.selected if same_spec else None
+        self.plot._source_spec = spec
+        is_ir = name.upper().startswith("IR")
+        if getattr(self, "_style_dialog", None) is not None:
+            self._cb_pk_lbl.setVisible(not is_ir)
+        self.btn_data.setMenu(self._data_menu if is_ir else None)
         if spec.get("is_2d"):
             self.lab_ir_mode.setVisible(False)
             self.ir_mode.setVisible(False)
-            self.peak_table.setVisible(False)
+            self.peak_list.setVisible(False)
             self.plot_2d.set_cross_peaks(
                 spec.get("cross_peaks") or [],
                 xlabel=spec.get("xlabel", "F2 δ (ppm)"),
@@ -1580,12 +1632,11 @@ class SpectrumWindow(QMainWindow):
             return
         self.plot_stack.setCurrentWidget(self.plot)
         self.btn_overlay.setEnabled(True)
-        self.peak_table.setVisible(True)
-        is_ir = name.upper().startswith("IR")
+        self.peak_list.setVisible(True)
         self.lab_ir_mode.setVisible(is_ir)
         self.ir_mode.setVisible(is_ir)
         y_mode = self.ir_mode.currentData() if is_ir else "absorbance"
-        fwhm_val = float(spec.get("fwhm", 20.0))
+        fwhm_val = self.fwhm.value() if same_spec else float(spec.get("fwhm", 20.0))
         self.fwhm.blockSignals(True)
         self.fwhm.setValue(fwhm_val)
         self.fwhm.blockSignals(False)
@@ -1598,15 +1649,37 @@ class SpectrumWindow(QMainWindow):
         else:
             self.lbl_scale.setText("")
         self.plot.set_data(
-            peaks, spec.get("xlabel", "x"),
+            peaks, tr("波数 (cm⁻¹)") if spec.get("vibrational") else spec.get("xlabel", "x"),
             fwhm=fwhm_val, y_mode=y_mode,
             invert_x=bool(spec.get("invert_x", False)),
         )
         ids = list(spec.get("ids") or [])
-        self.plot.peak_labels = [self._label_for(spec, ids[i]) if i < len(ids) else "" for i in range(len(peaks))]
-        self._fill_peak_table(spec, peaks)
-        self._clear_table_selection()
+        labels = [self._label_for(spec, ids[i]) if i < len(ids) else "" for i in range(len(peaks))]
+        self.peak_list.set_spectrum(name, spec, peaks, labels)
+        self.plot.select_peak(keep, ensure_visible=False)
+        self.peak_list.select_source(keep if keep is not None else -1)
         self._apply_overlay()
+
+    def _export_assignments(self):
+        if not self.peak_list.ir:
+            return
+        if self.peak_list._pending:
+            self.statusBar().showMessage(tr("正在分析振动位移…"), 3000)
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, tr("导出红外峰表"), "IR_peaks.csv",
+            tr("CSV (*.csv);;TXT 制表符文本 (*.txt);;所有文件 (*)"))
+        if not path:
+            return
+        if not path.lower().endswith((".csv", ".txt")):
+            path += ".csv"
+        headers = ["Mode", "Wavenumber (cm^-1)", "IR intensity (km/mol)",
+                   "Assignment", "Match score (%)"]
+        result = file_output.export_table(path, headers, list(self.peak_list.export_rows()),
+                                           fmt="txt" if path.lower().endswith(".txt") else "csv",
+                                           overwrite=True)
+        self.statusBar().showMessage(tr("已导出：{path}", path=result.path) if result.ok else
+                                     tr("导出失败：{error}", error=result.message))
 
     def _export_data(self):
         name = self.current_spec_name()
@@ -1667,10 +1740,15 @@ class SpectrumWindow(QMainWindow):
                 path += ".pdf"
                 ext = "pdf"
         target_plot = self._active_plot()
-        if ext in ("pdf", "svg"):
-            res = file_output.export_vector(path, target_plot, fmt=ext, overwrite=True)
-        else:
-            res = file_output.export_image(path, target_plot, fmt=ext, scale=2.0, overwrite=True)
+        self.plot._exporting = True
+        try:
+            if ext in ("pdf", "svg"):
+                res = file_output.export_vector(path, target_plot, fmt=ext, overwrite=True)
+            else:
+                res = file_output.export_image(path, target_plot, fmt=ext, scale=2.0, overwrite=True)
+        finally:
+            self.plot._exporting = False
+            self.plot.update()
         self.statusBar().showMessage(
             tr("已导出：{path}", path=res.path) if res.ok else tr("导出失败：{error}", error=res.message)
         )

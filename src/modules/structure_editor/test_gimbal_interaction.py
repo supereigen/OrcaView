@@ -419,12 +419,12 @@ class ModifierMouseTests(unittest.TestCase):
             self.assertIsNone(editor._frag_state)
         np.testing.assert_allclose(editor._coords, before, atol=1e-12)
 
-        # 2) _mutate 前先落盘 _live_snapshot，且 _load_path 清空 _live_snapshot
+        # 2) 未应用的测量预览不进撤销栈，只记录实际编辑。
         editor._live_snapshot = editor.struct.copy()
         editor._live_was_dirty = False
         editor._mutate("测试编辑", lambda: editor.struct.set_position(0, 0.5, 0.0, 0.0))
         self.assertIsNone(editor._live_snapshot)
-        self.assertEqual(len(editor._history), 2)
+        self.assertEqual(len(editor._history), 1)
 
         # 3) 对称约束激活时，整分子万向节释放必须强制 rebuild=True
         editor._selected = []

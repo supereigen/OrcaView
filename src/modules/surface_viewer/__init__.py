@@ -15,7 +15,7 @@ from core.i18n import attach_retranslator, tr
 from display.ui_kit import (
     GhostButton, SecondaryButton, SegmentedControl, ToggleSwitch, make_font,
 )
-from display.viewport3d import SKELETON_PRESETS
+from display.viewport3d import SKELETON_PRESETS, ESP_COLORMAPS
 
 __version__ = "0.3.0"
 
@@ -52,27 +52,48 @@ SURFACE_STYLES = {
     "wireframe": (tr("线框", _lang="zh_CN"), 78, True),
 }
 
-ESP_COLORMAP_OPTIONS = (("bwr", tr("红白蓝", _lang="zh_CN")), ("turbo", tr("彩虹渐变", _lang="zh_CN")), ("rdbu", tr("经典红蓝", _lang="zh_CN")))
+ESP_COLORMAP_OPTIONS = tuple((key, label) for key, (label, _) in ESP_COLORMAPS.items())
 
-_CMAP_GRADIENTS: dict[str, str] = {
-    "bwr": (
-        "background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
-        " stop:0 #DC2626, stop:0.5 #FFFFFF, stop:1 #2563EB);"
-        " border-radius: 2px; border: none;"
-    ),
-    "turbo": (
-        "background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
-        " stop:0 #7A0403, stop:0.18 #E4460A, stop:0.36 #FABA39,"
-        " stop:0.52 #78FE5A, stop:0.70 #1AE4B6, stop:0.86 #466BE3, stop:1 #30123B);"
-        " border-radius: 2px; border: none;"
-    ),
-    "rdbu": (
-        "background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
-        " stop:0 #B2182B, stop:0.25 #EF8A62, stop:0.5 #F7F7F7,"
-        " stop:0.75 #67A9CF, stop:1 #2166AC);"
-        " border-radius: 2px; border: none;"
-    ),
-}
+
+def _gradient(lut):
+    from PySide6.QtGui import QColor, QLinearGradient
+    gradient = QLinearGradient(0, 0, 1, 0)
+    gradient.setCoordinateMode(QLinearGradient.ObjectBoundingMode)
+    for i in range(33):
+        color = lut[round(i * (len(lut)-1) / 32)]
+        gradient.setColorAt(i/32, QColor.fromRgbF(*map(float, color)))
+    return gradient
+
+
+def _swatch(lut, size):
+    from PySide6.QtGui import QPainter, QPixmap
+    image = QPixmap(size*2)
+    image.setDevicePixelRatio(2)
+    image.fill(Qt.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(_gradient(lut))
+    painter.drawRoundedRect(0, 0, size.width(), size.height(), 3, 3)
+    painter.end()
+    return image
+
+
+class _PaletteBar(QPushButton):
+    """The preview uses the same linear potential samples as the canvas legend."""
+
+    def set_colors(self, lut):
+        self._gradient = _gradient(lut)
+        self.update()
+
+    def paintEvent(self, event):
+        from PySide6.QtGui import QPainter, QPen, QColor
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(T.ACCENT_RING)) if self.hasFocus() else Qt.NoPen)
+        p.setBrush(self._gradient)
+        p.drawRoundedRect(self.rect().adjusted(1, 4, -1, -4), 4, 4)
+        p.end()
 
 
 @dataclass
@@ -233,9 +254,12 @@ class SurfaceControlWidget(QWidget):
                 self.combo_skeleton.setItemData(self.combo_skeleton.count() - 1, tr(sk_spec["tip"]), Qt.ItemDataRole.ToolTipRole)
         self.combo_skeleton.currentIndexChanged.connect(self._emit)
         skel_row.addWidget(self.combo_skeleton, 1)
+        self._skeleton_label = skel_row.itemAt(0).widget()
+        self._skeleton_label.setStyleSheet(f"color:{T.TEXT_2};")
+        self._skeleton_label.setMinimumWidth(66)
+        self.combo_skeleton.setMinimumContentsLength(7)
+        self.combo_skeleton.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         advanced.addLayout(skel_row)
-        advanced.addWidget(self.fields.range_method)
-        advanced.addWidget(self.fields.lock)
         advanced.addWidget(self.fields.gpu)
 
         # ESP 色带与 ±vmax 范围
@@ -246,7 +270,20 @@ class SurfaceControlWidget(QWidget):
             self.combo_cmap.addItem(tr(clbl), ckey)
         self.combo_cmap.setCurrentIndex(max(0, self.combo_cmap.findData(self.cfg.colormap)))
         self.combo_cmap.currentIndexChanged.connect(self._on_cmap_changed)
+        self.combo_cmap.setIconSize(QSize(54, 12))
+        self.combo_cmap.setMinimumContentsLength(7)
+        self.combo_cmap.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         cmap_row.addWidget(self.combo_cmap, 1)
+        from display.ui_kit import IconButton
+        self.flip_cmap = IconButton(draw_line_icon("reverse", 18), tr("翻转色带"), self, size=28)
+        self.flip_cmap.setIconSize(QSize(18, 18))
+        self.flip_cmap.setCheckable(True)
+        self.flip_cmap.setFixedSize(30, 28)
+        self.flip_cmap.setToolTip(tr("翻转色带"))
+        self.flip_cmap.setAccessibleName(tr("翻转色带"))
+        self.flip_cmap.setCursor(Qt.PointingHandCursor)
+        self.flip_cmap.toggled.connect(self._on_cmap_changed)
+        cmap_row.addWidget(self.flip_cmap)
         layout.addLayout(cmap_row)
         layout.addWidget(self.fields.display)
         layout.addWidget(self.fields.bounds)
@@ -302,9 +339,15 @@ class SurfaceControlWidget(QWidget):
         for label in (minus, plus):
             label.setFont(make_font(T.FONT_CAPTION))
             label.setStyleSheet(f"color: {T.TEXT_3};")
-        self._esp_bar = QFrame(self)
-        self._esp_bar.setFixedHeight(6)
-        self._esp_bar.setStyleSheet(_CMAP_GRADIENTS[self.cfg.colormap])
+        self._esp_bar = _PaletteBar(self)
+        self._esp_bar.setFixedHeight(18)
+        self._esp_bar.setMinimumWidth(54)
+        self._esp_bar.setStyleSheet("padding:0;min-height:0;border:none;")
+        self._esp_bar.setCursor(Qt.PointingHandCursor)
+        self._esp_bar.setToolTip(tr("选择色带"))
+        self._esp_bar.setAccessibleName(tr("选择色带"))
+        self._esp_bar.clicked.connect(self.combo_cmap.showPopup)
+        self._on_cmap_changed()
         legend.addWidget(minus)
         legend.addWidget(self._esp_bar, 1)
         legend.addWidget(plus)
@@ -337,6 +380,7 @@ class SurfaceControlWidget(QWidget):
         self.lbl_status.setStyleSheet(f"color: {T.TEXT_MUTED};")
         self.lbl_status.hide()
         layout.addWidget(self.lbl_status)
+        layout.addStretch(1)
         attach_retranslator(self)
 
     def sizeHint(self):
@@ -354,6 +398,9 @@ class SurfaceControlWidget(QWidget):
 
     def on_language_changed(self) -> None:
         self.lighting.translate()
+        self._esp_bar.setAccessibleName(tr("选择色带"))
+        self.flip_cmap.setAccessibleName(tr("翻转色带"))
+        self.fields.gpu.setText(tr("GPU 加速（实验性）"))
         self.fields.advanced.setText(tr("其他设置"))
         self.fields.set_notice(self.fields._file_state)
         self.fields.show_result(self.fields.result)
@@ -418,10 +465,11 @@ class SurfaceControlWidget(QWidget):
             ist = self.combo_style.findData(style)
             if ist >= 0:
                 self.combo_style.setCurrentIndex(ist)
-            icm = self.combo_cmap.findData(colormap)
+            self.flip_cmap.setChecked(colormap.endswith("_r"))
+            icm = self.combo_cmap.findData(colormap.removesuffix("_r"))
             if icm >= 0:
                 self.combo_cmap.setCurrentIndex(icm)
-            self._esp_bar.setStyleSheet(_CMAP_GRADIENTS.get(colormap, _CMAP_GRADIENTS["bwr"]))
+            self._on_cmap_changed()
             isk = self.combo_skeleton.findData(skeleton_preset)
             if isk >= 0:
                 self.combo_skeleton.setCurrentIndex(isk)
@@ -502,9 +550,19 @@ class SurfaceControlWidget(QWidget):
         self.lighting.changed.emit({})
         self._emit()
 
-    def _on_cmap_changed(self, _idx: int) -> None:
-        cm = str(self.combo_cmap.currentData() or "bwr")
-        self._esp_bar.setStyleSheet(_CMAP_GRADIENTS.get(cm, _CMAP_GRADIENTS["bwr"]))
+    def _palette_key(self):
+        return str(self.combo_cmap.currentData() or "bwr") + ("_r" if self.flip_cmap.isChecked() else "")
+
+    def _paint_palette(self, lut):
+        self._esp_bar.set_colors(lut)
+
+    def _on_cmap_changed(self, *_):
+        from PySide6.QtGui import QIcon
+        from vendor.orcaview.colormap import get_esp_lut
+        suffix = "_r" if self.flip_cmap.isChecked() else ""
+        for i, (key, _) in enumerate(ESP_COLORMAP_OPTIONS):
+            self.combo_cmap.setItemIcon(i, QIcon(_swatch(get_esp_lut(key+suffix), self.combo_cmap.iconSize())))
+        self._paint_palette(get_esp_lut(self._palette_key()))
         if not self._syncing:
             self._emit()
 
@@ -558,7 +616,8 @@ class SurfaceControlWidget(QWidget):
             probe_radius=float(self.spin_probe.value()),
             show_surface=self.chk_surface.isChecked(),
             style=str(self.combo_style.currentData() or esp.STYLE),
-            colormap=str(self.combo_cmap.currentData() or "bwr"),
+            colormap=self._palette_key(),
+            isovalue=self.fields._level_au,
             show_extrema=self.chk_extrema.isChecked(),
             skeleton_preset=str(self.combo_skeleton.currentData() or ""),
         )

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from core.i18n import tr
 from core.table_colors import get_charge_anchors_255
 
 # 传统 RdBu 锚点（深红 → 浅红 → 白 → 浅蓝 → 深蓝，供 ESP 静电势等使用）
@@ -40,9 +41,9 @@ _JET_ANCHORS = np.array([
 # ESP 静电势鲜明红-白-蓝色带（负电势鲜红 → 0 近白 → 正电势鲜蓝，通透玻璃表面高对比度）
 _ESP_RWB_ANCHORS = np.array([
     (0.920, 0.120, 0.150),   # 鲜红（强负电势 / 富电子）
-    (0.985, 0.520, 0.520),   # 柔珊瑚红
-    (0.975, 0.975, 0.985),   # 纯净近白（中性 0）
-    (0.520, 0.630, 0.990),   # 柔矢车菊蓝
+    (0.985, 0.606, 0.606),   # 柔珊瑚红
+    (1.000, 1.000, 1.000),   # 纯净近白（中性 0）
+    (0.615, 0.709, 0.990),   # 柔矢车菊蓝
     (0.120, 0.250, 0.940),   # 鲜钴蓝（强正电势 / 缺电子）
 ], dtype=np.float64)
 
@@ -80,14 +81,19 @@ TURBO = _build_turbo_lut(256)
 TURBO_ESP = TURBO[::-1].copy()
 
 ESP_COLORMAPS: dict[str, tuple[str, np.ndarray]] = {
-    "bwr": ("红白蓝", ESP_RWB),
-    "turbo": ("高对比彩虹", TURBO_ESP),
-    "rdbu": ("学术红蓝", RDBU_LEGACY),
+    "bwr": (tr("红白蓝", _lang="zh_CN"), ESP_RWB),
+    "turbo": (tr("彩虹渐变", _lang="zh_CN"), TURBO_ESP),
+    "rdbu": (tr("经典红蓝", _lang="zh_CN"), RDBU_LEGACY),
+    "rgyb": (tr("红灰蓝", _lang="zh_CN"), _interp(np.array([[.87,.1,.12],[.74,.75,.77],[.1,.27,.93]]), 257)),
+    "rwg": (tr("红白绿", _lang="zh_CN"), _interp(np.array([[.83,.08,.15],[1.,1.,1.],[0.,.59,.36]]), 257)),
+    "pwo": (tr("紫白橙", _lang="zh_CN"), _interp(np.array([[.37,.18,.70],[1.,1.,1.],[.93,.42,.03]]), 257)),
 }
 
 
 def get_esp_lut(key: str) -> np.ndarray:
-    return ESP_COLORMAPS.get(str(key or "bwr").lower(), ESP_COLORMAPS["bwr"])[1]
+    name = str(key or "bwr").lower()
+    lut = ESP_COLORMAPS.get(name.removesuffix("_r"), ESP_COLORMAPS["bwr"])[1]
+    return lut[::-1] if name.endswith("_r") else lut
 
 
 def get_charge_lut(
@@ -110,13 +116,16 @@ def map_esp_range(values, vmin: float, vmax: float, lut: np.ndarray = ESP_RWB) -
     if hi <= lo:
         t = np.full_like(vals,.5)
     elif lo >= 0:
-        t = .5 + .5*(vals-lo)/(hi-lo)
+        t = .5 + .5*np.clip((vals-lo)/(hi-lo), 0., 1.)
     elif hi <= 0:
-        t = .5*(vals-lo)/(hi-lo)
+        t = .5*np.clip((vals-lo)/(hi-lo), 0., 1.)
     else:
         t = .5 + .5 * vals / np.where(vals<0, -lo, hi)
-    colors = lookup(lut,t)
-    if lut is ESP_RWB:
+    # Interpolation makes reversal exact and avoids colour steps on narrow ranges.
+    x = np.clip(t, 0., 1.) * (len(lut)-1)
+    i = x.astype(np.intp)
+    colors = lut[i] + (lut[np.minimum(i+1, len(lut)-1)] - lut[i]) * (x-i)[:, None]
+    if np.shares_memory(lut, ESP_RWB):
         colors[np.abs(vals)<1.e-15] = 1.
     return colors
 

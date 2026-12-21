@@ -23,7 +23,7 @@ from .wheel_tools import (ELEMENT_MEMORY, choose_element, element_choices, eleme
                           entry_icon, recent_elements, select_shortcut_fragment, shortcut_fragments, usable_custom)
 
 
-MAX_ELEMENTS = 10
+MAX_ELEMENTS = 20
 DEFAULT_SYMBOLS = ("C", "H", "O", "N", "S", "Cl")
 
 
@@ -229,7 +229,7 @@ class ElementPreferences(QDialog):
         self.slots.clear()
         for sym, pinned in self.items:
             shape = pinned or element_default(sym)
-            title = shape_name(shape) if pinned else tr("跟随上次构型")
+            title = shape_name(shape) if pinned else tr("默认最近一次使用勾选")
             item = QListWidgetItem(fragment_icon(sym, shape), f"{sym}   {title}")
             item.setToolTip(item.text())
             self.slots.addItem(item)
@@ -248,7 +248,7 @@ class ElementPreferences(QDialog):
         self.symbol.setCurrentIndex(self.symbol.findData(sym))
         self.shape.clear()
         current = element_default(sym)
-        self.shape.addItem(fragment_icon(sym, current), tr("跟随上次构型"), None)
+        self.shape.addItem(fragment_icon(sym, current), tr("默认最近一次使用勾选"), None)
         for key in element_choices(sym):
             self.shape.addItem(fragment_icon(sym, key), shape_name(key), key)
         key = pinned or current
@@ -318,6 +318,8 @@ class ElementPreferences(QDialog):
         self._reload(row)
 
     def _add(self):
+        if len(self.items) >= MAX_ELEMENTS:
+            return
         used = {sym for sym, _ in self.items}
         sym = next(s for s in (*DEFAULT_SYMBOLS, "F", "P", "Br", "Si", "I", *ELEMENTS) if s not in used)
         self.items.append([sym, None])
@@ -544,6 +546,10 @@ class ElementBar(QWidget):
         self.recent = _Shortcut(owner, self, recent=True)
         for btn in [*self.buttons, self.recent]:
             btn.setProperty("elementKey", True)
+        self.add = IconButton(draw_line_icon("plus", 17, T.ACCENT), tr("添加常用元素"), self, size=32)
+        self.add.setStyleSheet(self.add.styleSheet() +
+            f"QToolButton#uiIconButton {{border:1px solid {T.LINE_STRONG};border-radius:6px;}}")
+        self.add.clicked.connect(lambda: owner._builder.add_element(self.add))
         self.edit = IconButton(draw_line_icon("sliders", 16), tr("编辑常用元素"), self, size=26)
         self.edit.clicked.connect(self.editRequested.emit)
         self._layout_key = None
@@ -556,12 +562,20 @@ class ElementBar(QWidget):
                 btn.refresh(*items[i])
             btn.setVisible(i < count)
         self.recent.refresh(*items[-1])
-        cols = max(1, min(count, (width - 98) // 48))
-        if self._layout_key != (cols, count):
-            self._layout_key = cols, count
-            for i, btn in enumerate(self.buttons[:count]):
-                self.grid.addWidget(btn, i // cols, i % cols)
-            last = (count-1) // cols
-            self.grid.addWidget(self.recent, last, cols)
-            self.grid.addWidget(self.edit, last, cols+1)
+        self.add.setVisible(count < MAX_ELEMENTS)
+        entries = self.buttons[:count] + ([self.add] if count < MAX_ELEMENTS else [])
+        capacity = max(1, min(10, (width - 98)//48))
+        cols = len(entries) if len(entries) <= capacity else (len(entries)+1)//2
+        size = max(23, min(44, (width - 98)//cols - 4))
+        key = cols, size, count
+        if self._layout_key != key:
+            self._layout_key = key
+            while self.grid.count():
+                self.grid.takeAt(0)
+            for i, btn in enumerate(entries):
+                btn.setFixedSize(min(32, size) if btn is self.add else size, 32 if btn is self.add else 36)
+                self.grid.addWidget(btn, i // cols, i % cols, Qt.AlignCenter)
+            rows = 2 if len(entries) > cols else 1
+            self.grid.addWidget(self.recent, 0, cols, rows, 1, Qt.AlignCenter)
+            self.grid.addWidget(self.edit, 0, cols+1, rows, 1, Qt.AlignCenter)
         self.grid.activate()

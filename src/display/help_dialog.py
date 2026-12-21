@@ -35,7 +35,8 @@ _GUIDE_TABS_ZH: tuple[tuple[str, str], ...] = (
   <li><b>Alt + Shift + 左键拖动（分子编辑模式）</b>：正对某个原子时单独平移该原子；未正对原子则无效果（支持 <code>Ctrl+Z</code> 撤销）。</li>
   <li><b>Ctrl + Alt + 左键拖动（分子编辑模式）</b>：光标落在某个孤立分子（片段）区域内时单独旋转该孤立分子；空白区域无效果（支持 <code>Ctrl+Z</code> 撤销）。</li>
   <li><b>右键拖动 / 单击</b>：右键拖动拉出蓝色选框批量选原子，右键单击打开快捷菜单；亦可在「原子群」切换「框选」「套索」模式。</li>
-  <li><b>Ctrl+A / Ctrl+C / Ctrl+V</b>：全选可见原子 / 跨标签页复制 / 粘贴分子片段。</li>
+  <li><b>Ctrl+W</b> 关闭当前标签页，<b>Ctrl+Tab</b> 循环切换至下一个标签页。</li>
+  <li>分子编辑时，<b>Ctrl+A</b> 全选可见原子，<b>Ctrl+X</b> 剪切所选原子，<b>Ctrl+C</b> 复制，<b>Ctrl+V</b> 粘贴。剪切和复制支持跨标签页粘贴。</li>
   <li><b>Ctrl+H / Ctrl+Shift+H</b>：隐藏选中原子（95% 透明穿透，便于观察内部结构）/ 显示全部原子。</li>
   <li><b>Ctrl+O / Ctrl+N / Ctrl+S</b>：打开文件 / 新建空白分子画布 / 保存当前结构。</li>
   <li><b>右侧结果标签页拖拽</b>：可拖动标签调整顺序、拖出为独立浮动窗口，或拖回标签栏任意位置停靠。</li>
@@ -47,10 +48,10 @@ _GUIDE_TABS_ZH: tuple[tuple[str, str], ...] = (
 <ul>
   <li>点击工具面板的空白区域不会在画布放置原子。删除重原子时会同时移除仅与它相连的末端氢。</li>
   <li>在「点群与对称性」中可查看目标点群的预计位移。若结构只近似满足目标，请先点「对称化」，再点「约束」。取代基与对称性冲突时会保留原结构。</li>
-  <li><b>双向自由构建</b>：支持「先选工具再点画布/原子」与「先选原子再修改元素或接环」两种工作流。</li>
-  <li><b>元素与环/片段双卡（E / F）</b>：点击卡片主体立即进入当前元素/片段放置模式；点击右下角 <code>▾</code> 或右键直接切换周期表/片段库。</li>
-  <li><b>补氢（H）、删氢与 Clean H</b>：有选区时仅作用于选区，严格遵循主族价态且不误补过渡金属；支持仅优化未冻结氢原子（Clean H）及从 2D 结构式（SMILES / Molfile / CDXML / CDX）一键导入 3D。</li>
-  <li><b>统一悬浮测量（Enter / B）</b>：选中 2/3/4 个原子按 <code>Enter</code> 或点击工具栏统一呼出悬浮测量卡片，支持键长/键级/键角/二面角实时滑块预览与逐原子固定/移原子/移基团控制。</li>
+  <li>点重原子可用所选构型替换该原子，点末端氢沿键延伸。点空白处放置新结构。拖动工具栏右下角调整大小，双击恢复。</li>
+  <li><b>元素（E）与片段（F）</b>可直接从快捷栏选择。点方框加号固定新元素，最多 20 个。拖动片段库标题可移动窗口。再次单击已选片段或双击卡片即可确认。</li>
+  <li>加氢图标在指定原子上增加一个氢和一条键。按 <code>H</code> 自动补齐选区或整分子的缺氢。图标角标菜单也可选择补氢、优化氢或删除氢。</li>
+  <li>选中 2、3 或 4 个原子后按 <code>Enter</code>，可预览键长、键角或二面角的变化。点「应用」保留，关闭面板或按 <code>Esc</code> 取消预览。</li>
   <li><b>融合 / 并环合并与快捷冻结</b>：支持空间重叠自动焊合、4 原子抗折叠并环与 2 原子螺环融合；右键可一键冻结原子，自动同步至力场优化与 ORCA 输入约束。</li>
   <li><b>力场优化（G）与三维万向节（W）</b>：支持后台 UFF 优化。短按 W 切换到万向节，再按返回原工具；拖动轴箭头平移，拖动圆环旋转。</li>
   <li><b>撤销 / 重做</b>：支持 <code>Ctrl+Z</code> / <code>Ctrl+Y</code> 完整历史栈。</li>
@@ -62,7 +63,7 @@ _GUIDE_TABS_ZH: tuple[tuple[str, str], ...] = (
   <li><b>原位分子轨道</b>：直接在主 3D 画布渲染经典光照等值面，支持下拉选择经典轨道风格并与分子骨架自由组合。</li>
   <li><b>前线按需预计算</b>：初次打开仅预计算 HOMO-3 至 LUMO+3 共 8 条前线轨道，点击其他轨道或输入轨道号直达时按需渲染并持久化缓存。</li>
   <li><b>图层互斥与叠加显示</b>：切换轨道、电荷、振动、NMR、电磁等分析页时默认自动清理上一图层；勾选「叠加显示」可保留图层对照显示。</li>
-  <li><b>分子表面</b>：点击左侧「表面」图标可切换静电势面（ESP）、范德华表面（VDW）、溶剂可及表面（SAS）与溶剂排除表面（SES）。</li>
+  <li>从左栏或右键「结果查看」打开<b>分子表面</b>。选好波函数、电荷或 Cube 后点「计算静电势」。单击下方色带可更换配色，双箭头可翻转。设定的色标范围只影响显示。</li>
   <li><b>统一高清导出</b>：点击「导出图像」可统一选择 PNG / TIFF / JPEG / BMP 格式、出版分辨率、2× 超采样与透明背景。</li>
 </ul>
 """),
@@ -71,7 +72,7 @@ _GUIDE_TABS_ZH: tuple[tuple[str, str], ...] = (
 <ul>
   <li><b>全谱种支持</b>：IR（吸光度 / 透过率 %T）、Raman、UV-Vis、ECD、VCD、1D/2D NMR、荧光、XPS、XAS。</li>
   <li><b>出版级绘图样式</b>：可定制坐标轴范围、轴反转、线宽、配色、刻度、网格线与峰标注，支持真矢量 PDF / SVG 及 PNG / TIFF / BMP / JPG / CSV / TXT 导出。</li>
-  <li><b>振动分析</b>：列出全部频率（含虚频标注），支持多模式矢量叠加、动画播放与瞬间结构导出。</li>
+  <li><b>振动分析</b>中拖动偏移条会停止播放。点「设定偏移」保留，设为零移除。独立振动以平衡结构为中心，叠加偏移以已设定结构为中心。保存与转到输入文件只使用已设定的偏移。</li>
   <li><b>电荷与对称性</b>：支持 NBO / Hirshfeld / Mulliken / Löwdin / MBIS 电荷原子与化学键同步着色、缩放自适应数值标注及点群对称化。</li>
 </ul>
 """),
@@ -105,6 +106,8 @@ _GUIDE_TABS_EN: tuple[tuple[str, str], ...] = (
   <li><b>Alt + Shift + Left Drag (Build Mode)</b>: When pointing directly at an atom, translates that single atom only; no effect on empty space (<code>Ctrl+Z</code> undo supported).</li>
   <li><b>Ctrl + Alt + Left Drag (Build Mode)</b>: When inside an isolated molecule's region, rotates that isolated molecule only; no effect on empty space.</li>
   <li><b>Right Drag / Click</b>: Box-select atoms / open context menu.</li>
+  <li><b>Ctrl+W</b> closes the current tab. <b>Ctrl+Tab</b> cycles through document tabs.</li>
+  <li>In the molecule editor, use <b>Ctrl+A</b> to select visible atoms, <b>Ctrl+X</b> to cut, <b>Ctrl+C</b> to copy and <b>Ctrl+V</b> to paste across tabs.</li>
   <li><b>Ctrl+H / Ctrl+Shift+H</b>: Hide selected atoms / show all atoms.</li>
   <li><b>Inspector Tabs</b>: Drag tabs to reorder, drag out to pop into a standalone window, or drag back to re-dock anywhere on the tab bar.</li>
 </ul>
@@ -112,8 +115,8 @@ _GUIDE_TABS_EN: tuple[tuple[str, str], ...] = (
     ("Molecular Editor", """
 <h3>Built-in Molecular Editor</h3>
 <ul>
-  <li><b>Element Placement (E)</b> & <b>Ring/Fragment Library (F)</b>: Build or modify structures directly in 3D without camera jump.</li>
-  <li><b>Add Hydrogens (H)</b>, <b>Bond Order (B)</b>, <b>Measurements</b>, <b>Force-Field Optimization (G)</b>, and <b>3D Gimbal (W)</b>.</li>
+  <li>Use <b>E</b> to choose an element and <b>F</b> for fragments. Click a heavy atom to replace it or a terminal hydrogen to extend the bond. Pin up to 20 elements with the plus icon. Drag the fragment library by its title. Click a selected card again to confirm.</li>
+  <li>The hydrogen tool adds one H to the chosen atom. Press <b>H</b> to complete missing hydrogens. For bond lengths, angles and dihedrals, select the atoms and press <b>Enter</b>. Choose Apply to keep the preview or Esc to cancel it.</li>
   <li><b>Undo / Redo</b>: Full history stack via <code>Ctrl+Z</code> / <code>Ctrl+Y</code>.</li>
 </ul>
 """),
@@ -121,6 +124,8 @@ _GUIDE_TABS_EN: tuple[tuple[str, str], ...] = (
 <h3>Molecular Orbitals, Surfaces & Export</h3>
 <ul>
   <li><b>Orbitals</b>: Precomputes frontier HOMO-3..LUMO+3 on open; jump directly to any MO number on demand; combine orbital styles and molecular skeletons freely.</li>
+  <li>Open <b>Surfaces</b> on the left or in the results menu. Choose a source and calculate the electrostatic potential. Click the colour strip to pick a palette or use the arrows to reverse it.</li>
+  <li>Drag a vibrational offset to pause and preview it. Only applied offsets are saved or transferred to the input editor. Use independent playback to oscillate about equilibrium, or include offsets to move the centre of the vibration.</li>
   <li><b>Layer Pinning</b>: Switching analysis tabs auto-clears the previous 3D overlay unless <i>Pin Overlay</i> is checked.</li>
   <li><b>Unified Image Export</b>: Click <b>Export Image</b> to select PNG / TIFF / JPEG / BMP, publication resolution, 2× SSAA, and transparent background in one dialog.</li>
 </ul>

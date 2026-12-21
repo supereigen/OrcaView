@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import ui_tokens as T
-from core.i18n import attach_retranslator, get_language, tr
+from core.i18n import attach_retranslator, tr
 from display.ui_kit import (
     IconButton, PrimaryButton, SecondaryButton, SegmentedControl, draw_line_icon, make_font,
 )
@@ -33,7 +33,7 @@ class MeasurePanel(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation, True)
         self.setObjectName("inlineMeasureCard")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setFixedWidth(256)
+        self.setFixedWidth(288)
         self.vc = vc
         self.mode: str | None = None
         self.picks: list[int] = []
@@ -90,7 +90,9 @@ class MeasurePanel(QFrame):
         self.target.valueChanged.connect(self._on_target)
         num_row.addWidget(self.target, 1)
         self.apply_btn = PrimaryButton(tr("应用"), self._num_host)
-        self.apply_btn.setFixedSize(52, 28)
+        self.apply_btn.setFixedHeight(30)
+        self.apply_btn.setMinimumWidth(82)
+        self.apply_btn.setToolTip(tr("应用当前几何调整。关闭面板将取消未应用的预览。"))
         self.apply_btn.clicked.connect(self._commit)
         num_row.addWidget(self.apply_btn)
         controls.addLayout(num_row)
@@ -202,6 +204,9 @@ class MeasurePanel(QFrame):
             self._num_host,
             compact=True,
         )
+        for key, tip in zip(("0", "0.5", "1", "15", "2", "3"),
+                            (tr("断键"), tr("半键 0.5"), tr("单键"), tr("芳香 1.5"), tr("双键"), tr("三键"))):
+            self._order_seg.set_item_tooltip(key, tip)
         self._order_seg.set_current("1", emit=False)
         self._order_seg.currentChanged.connect(
             lambda key: self._apply_bond_order(float(key) if "." in key else int(key))
@@ -240,9 +245,8 @@ class MeasurePanel(QFrame):
 
     @staticmethod
     def _order_labels():
-        names = {"1": "单", "2": "双", "3": "三"} if get_language() == "zh_CN" else {}
-        return [("0.5", "0.5"), ("1", names.get("1", "1")), ("15", "1.5"),
-                ("2", names.get("2", "2")), ("3", names.get("3", "3")), ("0", tr("断"))]
+        labels = tr("断 半 一 芳 二 三").split()
+        return list(zip(("0", "0.5", "1", "15", "2", "3"), labels))
 
     def on_language_changed(self):
         for key, label in self._order_labels():
@@ -443,7 +447,11 @@ class MeasurePanel(QFrame):
 
     def _release_slider(self):
         self._flush_slider()
-        self.vc._live_end()
+
+    def closeEvent(self, event):
+        if self.mode:
+            self.set_mode(None)
+        super().closeEvent(event)
 
     def _flush_slider(self):
         self._motion.stop()
@@ -561,7 +569,7 @@ class MeasurePanel(QFrame):
                 self.order.setCurrentIndex(idx_ord)
                 self.order.blockSignals(False)
                 seg_key = "15" if (order == 15 or abs(float(order) - 1.5) < 1e-4) else (
-                    "0.5" if abs(float(order) - 0.5) < 1e-4 else str(order)
+                    "0.5" if abs(float(order) - 0.5) < 1e-4 else f"{order:g}"
                 )
                 self._order_seg.set_current(seg_key, emit=False)
                 self.custom_order_spin.setValue(1.5 if order == 15 else float(order))
@@ -612,7 +620,7 @@ class MeasurePanel(QFrame):
     def _commit(self) -> None:
         self._flush_slider()
         vc = self.vc
-        vc._live_end()
+        vc._live_end(commit=True)
         self.clear()
         vc._draw_selection()
         vc.canvas.native.setFocus()

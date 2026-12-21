@@ -180,7 +180,7 @@ def issue(m, version, cfg=None):
     if not version_supports(version, METHOD_MIN_VERSION.get(m)):
         return tr("需要 ORCA {v} 或更高版本。", v=METHOD_MIN_VERSION[m])
     if m in DRAFT:
-        return tr("需手动配置专用输入块。请先保存草稿并核对方法参数。")
+        return tr("此方法需要专用输入块，暂不支持直接运行。")
     if cfg is None:
         return ""
     if cfg.get("libxc") and (m not in LIBXC or not version_supports(version, "6.1")):

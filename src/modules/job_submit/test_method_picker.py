@@ -31,6 +31,47 @@ class MethodTests(unittest.TestCase):
         self.assertNotIn("EOM-CCSD",methods.ranked())
         self.assertIn("EOM-CCSD",methods.ranked(excited=True))
 
+    def test_dropdown_filters_and_version_warnings_keep_method_details(self):
+        from PySide6.QtWidgets import QComboBox, QLineEdit
+        app = _get_app()
+        self.addCleanup(i18n.set_language, i18n.get_language(), persist=False)
+        self.enterContext(patch.object(settings, "set"))
+        i18n.set_language("zh_CN", persist=False)
+        d = build_dialog(None, dict(STRUCT, orca_version="6.1"))
+        self.addCleanup(d.close)
+        d.orca_version_combo.setCurrentIndex(d.orca_version_combo.findData("6.1"))
+        self.assertFalse(d._help_button.text())
+        self.assertFalse(d._help_button.icon().isNull())
+        self.assertTrue(d._method_adv_panel.isAncestorOf(d.method_engine))
+        self.assertIn("快速几何优化", d.method_template_combo.itemText(1))
+        self.assertNotIn("推荐", d.method_template_combo.itemText(1))
+        d.method_combo.showPopup()
+        panel = d.method_combo.panel
+        self.assertEqual(len(panel.findChildren(QLineEdit)), 1)
+        self.assertTrue(all(isinstance(x, QComboBox) and not x.isEditable() for x in panel.filters.values()))
+        panel.select_category("post")
+        def rows():
+            return [panel.results.topLevelItem(i) for i in range(panel.results.topLevelItemCount())]
+        self.assertFalse(any("草稿" in x.text(1)+x.text(2) for x in rows()))
+        before = d.summary_edit.toPlainText()
+        item = next(x for x in rows() if x.data(0, Qt.UserRole) == "RIJKMP2")
+        self.assertIn("微扰", item.text(1))
+        self.assertIn("7.0", item.text(2))
+        self.assertNotEqual(item.foreground(0), item.foreground(2))
+        self.assertFalse(item.flags() & Qt.ItemIsSelectable)
+        panel.commit(item)
+        self.assertEqual(d.summary_edit.toPlainText(), before)
+        combo = panel.filters["type"]
+        combo.setCurrentIndex(combo.findData("pert"))
+        combo.activated.emit(combo.currentIndex())
+        self.assertTrue(all(methods.TYPES[x.data(0, Qt.UserRole)] == "pert" for x in rows()))
+        i18n.set_language("en_US",persist=False)
+        app.processEvents()
+        self.assertEqual(panel.selection["type"], "pert")
+        self.assertNotRegex(d._method_ver_hint.text(), "[一-鿿]")
+        self.assertEqual(d.summary_edit.toPlainText(), before)
+        panel.hide()
+
     def test_input_keywords_and_round_trip(self):
         for method,params in [("B3LYP/G",dict(libxc=True)), ("RI-RPA",dict(reference_method="PBE0")),
             ("CASSCF",dict(active_electrons=4,active_orbitals=5)),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from core.cancellation import checkpoint
+from core.i18n import tr
 
 import os
 from pathlib import Path
@@ -270,7 +271,6 @@ def _gasteiger_charges(symbols: list[str], coords: np.ndarray) -> np.ndarray | N
 
 def _resolve_charges(symbols,coords,charges_map):
     from core import esp
-    from core.i18n import tr
     for key,label in esp.CHARGES.items():
         if key in (charges_map or {}) and len(charges_map[key]):
             return esp.charges(charges_map[key], symbols), tr("{method} 电荷",method=label)
@@ -303,13 +303,13 @@ def write_gaussian_cube(path: str | Path, symbols: list[str], coords: np.ndarray
                         grid: Grid, values: np.ndarray,
                         comment1: str = "ORCA View Electrostatic Potential (ESP) Cube",
                         comment2: str = "Units: Bohr, Hartree/e (a.u.)",
-                        step_vec_ang: np.ndarray | None = None) -> Path:
+                        step_vec_ang: np.ndarray | None = None, *, nuclear_charges=None) -> Path:
     """写出标准 Gaussian .cube 文件（Bohr 单位，6 列科学计数，VMD/Multiwfn/GV6/ORCA 通用）。"""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     from core.volume import iter_cube
     import file_output
-    text=iter_cube(symbols,coords,grid,values,comment1,comment2,step_vec_ang)
+    text=iter_cube(symbols,coords,grid,values,comment1,comment2,step_vec_ang, nuclear_charges=nuclear_charges)
     file_output.export_cube(out_path, text, overwrite=True).require_success()
     return out_path
 
@@ -351,7 +351,7 @@ def molecular_surface(symbols, coords, kind, *, quality: str = "medium",
                       source_path: str | None = None,
                       cube_path: str | Path | None = None,
                       export_cube: bool | None = None,
-                      probe_radius: float = PROBE_RADIUS, request=None, checked=None):
+                      probe_radius: float = PROBE_RADIUS, request=None, checked=None, refresh=False, progress=None):
     """Build a surface using the requested data source. Only an explicit export writes a Cube."""
     if kind not in SURFACE_LABELS:
         raise ValueError("未知分子表面")
@@ -363,7 +363,7 @@ def molecular_surface(symbols, coords, kind, *, quality: str = "medium",
 
     if kind == "esp":
         from .esp_field import Request, build, export
-        result = build(list(symbols),xyz,quality,charges,source_path,request or Request(),checked=checked)
+        result = build(list(symbols),xyz,quality,charges,source_path,request or Request(),checked=checked,refresh=refresh,progress=progress)
         if export_cube or (cube_path is not None and export_cube is not False):
             target = cube_path or default_esp_cube_path(source_path)
             result["cube_path"] = str(export(result,target))
@@ -376,6 +376,8 @@ def molecular_surface(symbols, coords, kind, *, quality: str = "medium",
         max_points=q_cfg["max_points"],
         target_axis=q_cfg["target_axis"],
     )
+    if progress:
+        progress(20, tr("正在生成分子表面…"))
     if kind == "ses" and grid.step > probe / 2.5:
         raise ValueError("当前结构跨度过大，请调高表面精细度以分辨溶剂探针")
     if kind == "ses":
@@ -387,4 +389,6 @@ def molecular_surface(symbols, coords, kind, *, quality: str = "medium",
         field = np.minimum(eroded, sp_raw, out=eroded)
     else:
         field = _smooth_field(_sphere_field(grid, xyz, radii + probe))
+    if progress:
+        progress(75, tr("正在绘制表面…"))
     return _extract_oriented_mesh(1.0 - field, grid, 1.0, sign=1)

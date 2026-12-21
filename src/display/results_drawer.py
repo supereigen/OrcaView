@@ -7,13 +7,14 @@ from PySide6.QtGui import QColor, QIcon, QPainter
 from PySide6.QtWidgets import QFrame, QGridLayout, QScrollArea, QSizePolicy, QToolButton, QWidget
 
 from core import ui_tokens as T
+from core.i18n import tr
 from .icons import make_tool_icon
 from .ui_kit import Popover, make_font
 
 
 RESULT_TOOLS = (
     ("opt", "优化路径"), ("vib", "振动频率"), ("spectra", "光谱"),
-    ("orbitals", "分子轨道"), ("charges", "原子电荷"), ("bond_orders", "键级"),
+    ("orbitals", "分子轨道"), ("surfaces", tr("分子表面", _lang="zh_CN")), ("charges", "电荷布局"), ("bond_orders", "键级"),
     ("thermo", "热化学"), ("md", "MD 轨迹"), ("em", "电磁性质"),
     ("compute", "计算详情"), ("input", "还原输入"),
 )

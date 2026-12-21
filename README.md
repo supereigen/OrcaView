@@ -7,7 +7,7 @@
 **所算即所见**<br>
 <sub>面向量子化学程序 ORCA 2.0 – 7.0 的可视化 · 建模 · 作业工作台</sub>
 
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
 &nbsp;
 <a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-linux64-setup.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Linux-334155?style=for-the-badge&logo=linux&logoColor=white"></a>
 &nbsp;
@@ -52,7 +52,7 @@
 </table>
 
 > [!NOTE]
-> OrcaView 目前是**公开测试版（v1.1.3）**，功能还在持续迭代。欢迎在 [Issues](https://github.com/supereigen/OrcaView/issues) 反馈问题或建议。
+> OrcaView 目前是**公开测试版（v1.1.4）**，功能还在持续迭代。欢迎在 [Issues](https://github.com/supereigen/OrcaView/issues) 反馈问题或建议。
 
 ## 功能
 
@@ -113,8 +113,8 @@
 
 | 平台 | 安装包 | 大小 | |
 | :-- | :-- | :-: | :-- |
-| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-win64-setup.exe) | 53 MB | 安装向导，**推荐** |
-| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-win64-portable.zip) | 49 MB | 免安装，解压即用 |
+| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-setup.exe) | 53 MB | 安装向导，**推荐** |
+| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-portable.zip) | 49 MB | 免安装，解压即用 |
 | Linux | [`linux64-setup.tar.gz`](https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-linux64-setup.tar.gz) | 69 MB | x86_64，含三套原生加速库 |
 | Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-android.apk) | 11.3 MB | Android 8.0+，离线查看、编辑与超算 SSH 监控（自 1.1.3 起提供，不含本地计算） |
 
@@ -124,7 +124,7 @@ tar -xzf ORCA-View-v1.1.3-linux64-setup.tar.gz
 cd ORCA-View-v1.1.3-linux64-setup && ./setup.sh
 ```
 
-> **Windows v1.1.3 · Linux v1.1.3 · Android v1.1.3**　其他版本见 [Releases](https://github.com/supereigen/OrcaView/releases)。
+> **Windows v1.1.4 · Linux v1.1.3 · Android v1.1.3**　其他版本见 [Releases](https://github.com/supereigen/OrcaView/releases)。
 
 <details>
 <summary>系统要求</summary>
@@ -227,6 +227,7 @@ src/
 ├── parsing/        ORCA 2.0–7.0 及结构 / 波函数格式解析
 ├── modules/        24 个互相独立的功能模块
 └── vendor/         渲染内核与 C++20 加速库（ov_ff / ov_iso / ov_ray）
+assets/toolbar/     顶栏与左侧工具栏的 SVG 图标
 tools/ · tests/ · docs/ · assets/ · installer/ · licenses/
 ```
 

@@ -15,11 +15,16 @@ from modules.structure_viewer.geometry import atom_radius, icosphere
 class SurfaceLayerMixin:
     def set_surface_context(self, source_path=None, charges=None, *, net=None, reference=None):
         from .esp_field import Request
+        if getattr(self, "_esp_busy", False) and getattr(self, "surface_progress", None):
+            self.surface_progress(None, None)
+        self._esp_busy = False
         self._surface_source_path = source_path
         self._surface_charges = charges
         self._esp_reference = np.array(reference,float) if reference is not None else None
         self._esp_pick=None
-        self._esp_request = Request(net=net,charge_origin="output" if net is not None else "")
+        self._esp_request = Request(mode="molden", net=net, auto_level=True,
+                                    charge_origin="output" if net is not None else "")
+        self._esp_scale_mode, self._esp_limits = "inset", None
         self._surface_result = None
         self._surface_generation += 1
 
@@ -46,7 +51,7 @@ class SurfaceLayerMixin:
         self._surface_timer.stop()
         self._esp_busy=False
         if self.surface_progress:
-            self.surface_progress(self._surface_generation,None)
+            self.surface_progress(None, None)
         if self._esp_notify:
             self._esp_notify(self._surface_result,tr("已取消"))
 
@@ -77,7 +82,12 @@ class SurfaceLayerMixin:
             self.update()
         return True
 
-    def set_surface(self, kind):
+    def surface_saved(self, request, quality):
+        from .field_cache import session, surface_key
+        return session.has(surface_key(request, quality, self.symbols, self.coords,
+                                       self._surface_charges, self._surface_source_path))
+
+    def set_surface(self, kind, *, refresh=False, restore_only=False):
         if kind == "none":
             kind = None
         if kind=="esp" and self._surface_kind!="esp":
@@ -94,6 +104,17 @@ class SurfaceLayerMixin:
                     self.orbitals_cleared_by_surface()
                 except Exception:  # noqa: BLE001
                     swallowed("structure_viewer.set_surface")
+        if kind == "esp" and (refresh or restore_only):
+            # A display refresh never starts an unrequested computation. For
+            # a repeat request keep the current, validated surface until swap.
+            self._surface_generation += 1
+            self._surface_timer.stop()
+            if self._surface_kind != "esp" or restore_only:
+                self._clear_surface_visuals()
+                self._surface_result = None
+            self._surface_kind = "esp"
+            self._build_surface(restore_only=restore_only, refresh=refresh)
+            return
         # 避免参数微调时重复销毁与重算同一 3D 表面网格
         if kind == self._surface_kind and (
             kind is None
@@ -452,7 +473,7 @@ class SurfaceLayerMixin:
 
     def set_esp_colormap(self, cmap_key: str) -> None:
         """零网格重算切换 ESP 静电势色带（bwr / turbo / rdbu）。"""
-        if cmap_key not in ESP_COLORMAPS:
+        if cmap_key.removesuffix("_r") not in ESP_COLORMAPS:
             return
         if cmap_key == self._esp_colormap:
             return
@@ -532,7 +553,7 @@ class SurfaceLayerMixin:
         self._surface_generation += 1
         self._esp_busy=False
         if getattr(self, "surface_progress", None):
-            self.surface_progress(self._surface_generation, None)
+            self.surface_progress(None, None)
         self._surface_timer.stop()
         if self._surface_kind is None:
             self._esp_extrema_info = None
@@ -653,7 +674,7 @@ class SurfaceLayerMixin:
                 self._surface_mesh, self.view.camera,
                 opacity=self._surface_opacity,
                 style=self._surface_style,
-                depth_prepass_mesh=self._surface_depth_mesh, order=5,
+                depth_prepass_mesh=self._surface_depth_mesh, nearest_only=kind == "esp", order=5,
             )
             shading._skip_auto_normals = True
             shading.set_normals_fast(res["normals"])
@@ -671,8 +692,8 @@ class SurfaceLayerMixin:
         if self._esp_notify:
             self._esp_notify(res,"")
 
-    def _build_surface(self):
-        from core.tasks import run_in_background
+    def _build_surface(self, *, restore_only=False, refresh=False):
+        from core.tasks import ProgressRelay, run_in_background
         from .surfaces import SURFACE_LABELS, SURFACE_QUALITIES, molecular_surface
 
         kind = self._surface_kind
@@ -690,13 +711,22 @@ class SurfaceLayerMixin:
 
         notify = getattr(self, "surface_progress", None)
         if notify:
-            notify(generation, tr("正在计算静电势…") if kind == "esp" else tr("正在生成分子表面…"))
+            stage = tr("正在恢复静电势表面…") if restore_only else (
+                tr("正在计算静电势…") if kind == "esp" else tr("正在生成分子表面…"))
+            notify(generation, stage, 2)
+
+        def send(pct, text):
+            if generation == self._surface_generation and self.surface_progress is notify:
+                notify(generation, text, pct)
+
+        progress = ProgressRelay(send) if notify else None
 
         # 过滤出可见原子对应的电荷子集
         from core.cancellation import cancellation_scope
+        previous = self._surface_result if refresh else None
         self._esp_busy=True
         if self._esp_notify:
-            self._esp_notify(None,"")
+            self._esp_notify(previous,"")
         charges_arg=self._surface_charges
         probe_r=self._surface_probe_radius
         syms=list(self.symbols)
@@ -714,26 +744,64 @@ class SurfaceLayerMixin:
                 if kind=="esp" and request and request.mode not in ("estimate","cube") and reference is not None:
                     if coords.shape!=reference.shape or not np.allclose(coords,reference,rtol=0,atol=.002):
                         raise ValueError(tr("当前帧与电荷来源不匹配，请回到对应结构。"))
-                return molecular_surface(syms,coords,kind,quality=quality,charges=charges_arg,
-                                         source_path=source,probe_radius=probe_r,request=request,checked=report)
+                if kind == "esp" and request:
+                    from .field_cache import session, surface_key
+                    key = surface_key(request, quality, syms, coords, charges_arg, source)
+                    if restore_only:
+                        return session.restore(key)
+                result = molecular_surface(syms, coords, kind, quality=quality, charges=charges_arg,
+                                           source_path=source, probe_radius=probe_r, request=request,
+                                           checked=report, refresh=refresh, progress=progress)
+                if kind == "esp" and request:
+                    try:
+                        session.store(key, result)
+                    except (OSError, MemoryError):
+                        # Failing to write a temporary copy must not cost the visible result.
+                        swallowed("structure_viewer.surface_session")
+                return result
         def finish(result, error):
+            if progress:
+                progress.stop()
             if generation!=self._surface_generation or kind!=self._surface_kind:
                 return
             self._esp_busy=False
+            success = False
             try:
+                if restore_only and not result and not error:
+                    raise ValueError(tr("表面数据已更改，请重新计算。"))
                 if error or not result or not len(result["faces"]):
                     raise ValueError(str(error) if error else tr("未生成有效表面。"))
                 result.update(_kind=kind,_quality=quality,_probe=probe_r)
+                # A previous fixed range may have become invalid on a new map.
+                if kind == "esp" and self._esp_scale_mode == "fixed" and "esp_values" in result:
+                    from core.esp import scale
+                    try:
+                        scale(result["esp_values"], result["weights"], "fixed", self._esp_limits)
+                    except ValueError:
+                        self._esp_scale_mode, self._esp_limits = "inset", None
                 self._surface_result=result
                 if kind=="esp" and self._esp_pick is not None:
                     self.show_atoms(self._esp_pick)
+                if notify:
+                    send(98, tr("正在绘制表面…"))
                 self._apply_surface_visual()
+                success = True
                 if self.surface_status_changed:
                     self.surface_status_changed(f"{kind.upper()} · {result.get('esp_source','')} · {len(result['faces']):,}")
             except (ValueError,RuntimeError) as exc:
-                self._surface_result=None
+                if previous is not None and self._surface_result is previous:
+                    if self._esp_notify:
+                        self._esp_notify(previous, str(exc))
+                    if self.surface_status_changed:
+                        self.surface_status_changed(str(exc))
+                    return
+                self._clear_surface_visuals()
+                self._surface_result = None
+                self._surface_kind = None
                 if self._esp_before_atoms is not None:
                     self.show_atoms(self._esp_before_atoms)
+                self._esp_before_atoms = None
+                self.update()
                 if self.surface_colorbar_changed:
                     self.surface_colorbar_changed(None)
                 if self.surface_status_changed:
@@ -741,8 +809,8 @@ class SurfaceLayerMixin:
                 if self._esp_notify:
                     self._esp_notify(None,str(exc))
             finally:
-                if generation==self._surface_generation and notify:
-                    notify(generation,None)
+                if generation==self._surface_generation and notify and self.surface_progress is notify:
+                    notify(generation, None, 100 if success else -1)
         run_in_background(_compute, (), on_done=finish)
 
     # ------------------------------------------------------------ 振动模式

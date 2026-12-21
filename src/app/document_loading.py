@@ -61,9 +61,8 @@ class DocumentLoadingMixin:
         doc["_last_active_seq"] = self._tab_touch_seq
         self._close_structure_panels()
         self._sidebar.close_results()
-        spectrum = getattr(self, "_spectrum_win", None)
-        if spectrum is not None and spectrum.isVisible():
-            spectrum.hide()
+        if getattr(self, "_spectrum_win", None) is not None:
+            self._close_spectrum()
         if self._v2_priority_dock is not None:
             if hasattr(self._v2_priority_panel, "grip"):
                 self._v2_priority_panel.grip.set_collapsed(False)
@@ -876,7 +875,6 @@ class DocumentLoadingMixin:
         self.setWindowTitle(f"{APP_NAME} — {os.path.basename(path)}")
         self._set_header(formula, n_atoms=len(symbols))
         self.lbl_status.setText(os.path.basename(path))
-        self.lbl_stats.setText("")
         # 该文档若被编辑过，用编辑结果覆盖刚重载的原始几何
         self._apply_edited_doc(path)
         if doc is not None:
@@ -905,6 +903,7 @@ class DocumentLoadingMixin:
         if offs and getattr(self, "vib_panel", None) is not None \
                 and getattr(self, "_vib_modes", None):
             self.vib_panel.offsets = dict(offs)
+            self.vib_panel.pause_preview()
             self.vib_panel.list.invalidate()
             self.vib_panel.list.set_offset_visible(True)
             self._on_vibration_changed()

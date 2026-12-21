@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QDoubleSpinBox,
     QPushButton,
+    QMenu,
     QLineEdit,
     QFileDialog,
     QCheckBox,
@@ -19,7 +20,7 @@ from PySide6.QtWidgets import (
 from core import esp, ui_tokens as T
 from pathlib import Path
 from core.i18n import tr
-from display.ui_kit import PrimaryButton, GhostButton
+from display.ui_kit import PrimaryButton, GhostButton, IconButton, draw_line_icon
 
 
 def _label():
@@ -32,6 +33,8 @@ def _label():
 
 class _ValueBox(QDoubleSpinBox):
     def textFromValue(self, value):
+        if getattr(self, "fixed_places", None) is not None:
+            return self.locale().toString(value, "f", self.fixed_places)
         return (
             self.locale()
             .toString(value, "f", self.decimals())
@@ -69,7 +72,10 @@ class FieldControls(QWidget):
         super().__init__(owner)
         self.owner = owner
         self.result = None
-        self.files = {"density": "", "field": "", "matrix": "", "tool": "", "molden": ""}
+        self.files = {"density": "", "field": "", "molden": ""}
+        self._manual_limits = None
+        self._auto_level = True
+        self._level_au = esp.ISO
         self.molden_origin = ""
         self._file_state = ""
         self._orbitals = ()
@@ -84,7 +90,6 @@ class FieldControls(QWidget):
         self.source = QComboBox()
         self.source.addItem(tr("Molden 波函数"), "molden")
         self.source.addItem(tr("原子电荷"), "charges")
-        self.source.addItem(tr("ORCA 电子密度"), "quantum")
         self.source.addItem(tr("Cube 文件"), "cube")
         self.source.currentIndexChanged.connect(self._source)
         v.addWidget(self.source)
@@ -101,8 +106,6 @@ class FieldControls(QWidget):
         for key, txt in (
             ("density", tr("电子密度")),
             ("field", tr("静电势")),
-            ("matrix", tr("SCF 密度")),
-            ("tool", tr("工具目录")),
         ):
             b = QPushButton(txt)
             b.clicked.connect(lambda _, k=key: self._pick(k))
@@ -112,12 +115,15 @@ class FieldControls(QWidget):
             clear.clicked.connect(lambda _, k=key: self._clear(k))
             self.file_rows[key] = (_row(b, clear), b, txt)
             v.addWidget(self.file_rows[key][0])
-        self.level = _spin(0.000001, 10, esp.ISO)
+        self.level = _spin(0.000001, 10, esp.ISO, 8)
+        self.level.setSingleStep(.0001)
+        self.level_menu = IconButton(draw_line_icon("chevron_down", 14), tr("选择密度等值面"), self, size=24)
+        self.level_menu.clicked.connect(self._choose_level)
         self.iso_unit = QComboBox()
         self.iso_unit.addItems(["e/bohr³", "e/Å³"])
-        self.level_row = _row(QLabel(tr("电子密度")), self.level, self.iso_unit)
+        self.level_row = _row(QLabel(tr("电子密度")), self.level, self.level_menu, self.iso_unit)
         self.level_row.layout().setStretch(1, 1)
-        self.level_row.layout().setStretch(2, 1)
+        self.level_row.layout().setStretch(3, 1)
         v.addWidget(self.level_row)
         self.net = QLineEdit()
         self.net.setPlaceholderText(tr("未知"))
@@ -129,24 +135,20 @@ class FieldControls(QWidget):
         self.net.setValidator(QIntValidator(-9999, 9999, self.net))
         self.net.editingFinished.connect(self._update)
         self.iso_unit.currentIndexChanged.connect(self._convert_iso)
-        self.level.valueChanged.connect(self._update)
-        self.range = QComboBox()
-        for key, label in (
-            ("smart", tr("绝对值第 98 百分位")),
-            ("symmetric", tr("零点对称")),
-            ("full", tr("完整范围")),
-            ("local", tr("增强局部差异")),
-            ("fixed", tr("自定义")),
-        ):
-            self.range.addItem(label, key)
-        self.range.setCurrentIndex(self.range.findData("fixed"))
+        self.level.valueChanged.connect(self._level_edited)
         self.unit = QComboBox()
         self.unit.addItems(list(esp.UNITS))
         self.display = _row(QLabel(tr("电势单位")), self.unit)
         self.display.layout().setStretch(1, 1)
-        self.low = _spin(-1.0e5, 1.0e5, -0.03)
-        self.high = _spin(-1.0e5, 1.0e5, 0.03)
-        self.bounds = _row(QLabel(tr("色标范围")), self.low, QLabel("–"), self.high)
+        self.low = _spin(-1.0e5, 1.0e5, -1.0e5, 9)
+        self.high = _spin(-1.0e5, 1.0e5, -1.0e5, 9)
+        for field in (self.low, self.high):
+            field.fixed_places = 4
+            field.setSpecialValueText("—")
+            field.setSingleStep(.001)
+        self.reset_limits = IconButton(draw_line_icon("undo", 15), tr("恢复表面电势范围"), self, size=24)
+        self.reset_limits.clicked.connect(self._reset_limits)
+        self.bounds = _row(QLabel(tr("色标范围")), self.low, QLabel("–"), self.high, self.reset_limits)
         for row in (self.bounds, self.display, self.level_row):
             row.layout().itemAt(0).widget().setMinimumWidth(64)
             row.layout().itemAt(0).widget().setStyleSheet(f"color:{T.TEXT_2};font-size:11px;")
@@ -154,22 +156,17 @@ class FieldControls(QWidget):
         self.bounds.layout().setStretch(3, 1)
         self.low.setToolTip(tr("色标下限"))
         self.high.setToolTip(tr("色标上限"))
-        self.range.currentIndexChanged.connect(self._update)
         self.unit.currentIndexChanged.connect(self._convert_unit)
         self.low.valueChanged.connect(self._set_limits)
         self.high.valueChanged.connect(self._set_limits)
         self.advanced = GhostButton(tr("其他设置"))
         self.advanced.setCheckable(True)
-        self.range_method = _row(QLabel(tr("色标取值")), self.range)
-        self.range_method.layout().setStretch(1, 1)
-        self.gpu = QCheckBox(tr("自动选择 GPU 或 CPU（实验性）"))
+        self.gpu = QCheckBox(tr("GPU 加速（实验性）"))
         self.gpu.setToolTip(tr("根据体系规模和双精度试算耗时选择设备，校验失败时使用 CPU。"))
         self.gpu.toggled.connect(self._update)
         self.backend_notice = _label()
         self.backend_notice.setStyleSheet(f"font-size:11px;color:{T.TEXT_2};")
         self.backend_notice.hide()
-        self.lock = QCheckBox(tr("跨文档锁定色标和采样"))
-        self.lock.toggled.connect(self._update)
         self.retry = PrimaryButton(tr("计算静电势"))
         self.stop = QPushButton(tr("取消"))
         self.stop.hide()
@@ -197,17 +194,63 @@ class FieldControls(QWidget):
             label = tr("计算静电势")
         self.retry.setText(label)
 
+    def _write_limits(self, bounds):
+        pair = [v*self._factor for v in bounds] if bounds else None
+        places = 4
+        if pair:
+            while places < 9 and (round(pair[0], places) == round(pair[1], places)
+                    or any(v != 0 and not round(v, places) for v in pair)):
+                places += 1
+        for i, spin in enumerate((self.low, self.high)):
+            with QSignalBlocker(spin):
+                spin.fixed_places = places
+                spin.setValue(pair[i] if pair else spin.minimum())
+                spin.setSingleStep(max(10**(-places), round(.001*self._factor, places)))
+        self.reset_limits.setEnabled(self._manual_limits is not None)
+
+    def _reset_limits(self):
+        self._manual_limits = None
+        self._write_limits(None)
+        self._update()
+
     def _set_limits(self):
+        if self._syncing or any(b.value() == b.minimum() for b in (self.low, self.high)):
+            return
+        self._manual_limits = tuple(b.value()/self._factor for b in (self.low, self.high))
+        self.reset_limits.setEnabled(True)
+        self._update()
+
+    def _level_edited(self):
         if self._syncing:
             return
-        with QSignalBlocker(self.range):
-            self.range.setCurrentIndex(self.range.findData("fixed"))
+        self._auto_level = False
+        self._level_au = round(self.level.value() / self._vol, 8)
+        self._update()
+
+    def _choose_level(self):
+        menu = QMenu(self)
+        for level in (None, .0005, .001, .002, .004):
+            label = tr("按网格范围调整") if level is None else f"{level*self._vol:.6g} {self.iso_unit.currentText()}"
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(self._auto_level if level is None else not self._auto_level and self._level_au == level)
+            act.triggered.connect(lambda checked=False, v=level: self._set_level(v))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.level_menu.mapToGlobal(self.level_menu.rect().bottomLeft()))
+
+    def _set_level(self, value):
+        self._auto_level = value is None
+        self._level_au = esp.ISO if value is None else value
+        with QSignalBlocker(self.level):
+            self.level.setValue(self._level_au * self._vol)
         self._update()
 
     def _source(self):
         if self._syncing:
             return
         self.result = None
+        self._manual_limits = None
+        self._write_limits(None)
         self.summary.clear()
         self._visibility()
         self._update()
@@ -244,15 +287,13 @@ class FieldControls(QWidget):
         self.molden_row.setVisible(src == "molden")
         self.charge_type.setVisible(src == "charges")
         for k, (row, b, text) in self.file_rows.items():
-            row.setVisible(src == ("cube" if k in ("density", "field") else "quantum"))
+            row.setVisible(src == "cube")
         self.net_row.setVisible(src == "charges")
         self.level_row.setVisible(
-            src in ("molden", "quantum") or src == "cube" and bool(self.files["density"])
+            src == "molden" or src == "cube" and bool(self.files["density"])
         )
         is_esp = self.owner.combo_kind.currentData() == "esp"
         self.bounds.setVisible(is_esp)
-        self.range_method.setVisible(is_esp)
-        self.lock.setVisible(is_esp)
         self.gpu.setVisible(is_esp and src=="molden")
         if not is_esp or src!="molden":
             self.backend_notice.hide()
@@ -281,11 +322,7 @@ class FieldControls(QWidget):
             self.set_notice()
             self._update()
             return
-        if key == "tool":
-            p = QFileDialog.getExistingDirectory(self, tr("工具目录"))
-        else:
-            filt = "ORCA (*.scfp *.densities)" if key == "matrix" else "Cube (*.cube *.cub)"
-            p, _ = QFileDialog.getOpenFileName(self, self.file_rows[key][2], "", filt)
+        p, _ = QFileDialog.getOpenFileName(self, self.file_rows[key][2], "", "Cube (*.cube *.cub)")
         if not p:
             return
         self.files[key] = p
@@ -301,19 +338,17 @@ class FieldControls(QWidget):
                 b.setText(b.fontMetrics().elidedText(Path(p).name, Qt.ElideMiddle, 160))
 
     def _convert_unit(self):
-        f = esp.UNITS[self.unit.currentText()]
-        for spin in (self.low, self.high):
-            with QSignalBlocker(spin):
-                spin.setValue(spin.value() * f / self._factor)
-        self._factor = f
+        self._factor = esp.UNITS[self.unit.currentText()]
+        scale = (self.result or {}).get("scale")
+        self._write_limits(self._manual_limits or ((scale.low, scale.high) if scale else None))
         self._update()
 
     def _convert_iso(self):
-        f = 1 / esp.BOHR**3 if self.iso_unit.currentIndex() else 1.0
+        self._vol = 1 / esp.BOHR**3 if self.iso_unit.currentIndex() else 1.0
         with QSignalBlocker(self.level):
-            self.level.setValue(self.level.value() * f / self._vol)
-        self._vol = f
-        self._update()
+            self.level.setRange(.000001*self._vol, 10*self._vol)
+            self.level.setSingleStep(.0001*self._vol)
+            self.level.setValue(self._level_au * self._vol)
 
     def _update(self, *_):
         if not self._syncing:
@@ -335,8 +370,8 @@ class FieldControls(QWidget):
         self.charge_type.addItem(tr("Gasteiger 经验电荷"), "estimate")
         if options:
             req, mode, bounds, unit = options
-            self.files.update(field=req.field, tool=req.tool if req.mode == "quantum" else "")
-            self.files["density" if req.mode == "cube" else "matrix"] = req.density
+            self.files.update(field=req.field if req.mode == "cube" else "",
+                              density=req.density if req.mode == "cube" else "")
             self._file_text()
             if req.mode in esp.CHARGES or req.mode == "estimate":
                 self.source.setCurrentIndex(self.source.findData("charges"))
@@ -344,13 +379,13 @@ class FieldControls(QWidget):
             else:
                 self.source.setCurrentIndex(max(0, self.source.findData(req.mode)))
             self.net.setText(str(req.net) if req.net is not None else "")
-            self.level.setValue(req.level)
+            self._auto_level = req.auto_level
+            self._level_au = req.level
+            self.level.setValue(req.level * self._vol)
             self.gpu.setChecked(req.gpu)
-            self.range.setCurrentIndex(max(0, self.range.findData(mode)))
-            if bounds:
-                self.low.setValue(bounds[0])
-                self.high.setValue(bounds[1])
             self.unit.setCurrentText(unit)
+            self._manual_limits = bounds if mode == "fixed" else None
+            self._write_limits(self._manual_limits)
         elif net is not None:
             self.net.setText(str(net))
         self._syncing = False
@@ -364,7 +399,7 @@ class FieldControls(QWidget):
         charge = self.net.text().strip()
         net = (
             self._net
-            if src in ("molden", "cube", "quantum")
+            if src in ("molden", "cube")
             else (int(charge) if charge and charge != "-" else None)
         )
         if net is not None and self._net is not None and net != self._net:
@@ -372,34 +407,31 @@ class FieldControls(QWidget):
         kw = dict(
             mode=src,
             gpu=src=="molden" and self.gpu.isChecked(),
-            level=round(self.level.value() / self._vol, 6),
+            level=esp.ISO if self._auto_level else self._level_au,
+            auto_level=self._auto_level,
             net=net,
             molden=self.files["molden"] if src == "molden" else "",
             orbitals=self._orbitals if src == "molden" else (),
-            density=self.files["density"]
-            if src == "cube"
-            else self.files["matrix"]
-            if src == "quantum"
-            else "",
+            density=self.files["density"] if src == "cube" else "",
             field=self.files["field"] if src == "cube" else "",
-            tool=self.files["tool"] if src == "quantum" else "",
         )
-        limits = (
-            (self.low.value() / self._factor, self.high.value() / self._factor)
-            if self.range.currentData() == "fixed"
-            else None
-        )
-        return kw, self.range.currentData(), limits, self.unit.currentText()
+        return kw, "fixed" if self._manual_limits else "inset", self._manual_limits, self.unit.currentText()
 
     def show_result(self, result):
         self.result = result
         self.action_state(getattr(self, "busy", False))
         self._visibility()
         if not result:
+            if not self._manual_limits:
+                self._write_limits(None)
             self.owner._minus.setText("−")
             self.owner._plus.setText("+")
             self.summary.clear()
             return
+        if self._auto_level and "density_level" in result:
+            self._level_au = result["density_level"]
+            with QSignalBlocker(self.level):
+                self.level.setValue(self._level_au * self._vol)
         method = result["esp_source"]
         if result["role"] in esp.CHARGES or result["role"] == "estimate":
             method = tr("近似 · {method}", method=method)
@@ -431,10 +463,7 @@ class FieldControls(QWidget):
             else:
                 text = tr("表面静电势")
         if s:
-            if self.range.currentData() != "fixed":
-                for field, value in ((self.low, s.low), (self.high, s.high)):
-                    with QSignalBlocker(field):
-                        field.setValue(value * self._factor)
+            self._write_limits(self._manual_limits or (s.low, s.high))
             unit = self.unit.currentText()
             f = esp.UNITS[unit]
             text += f"   {esp.tick(s.minimum * f)} … {esp.tick(s.maximum * f)} {unit}"
@@ -443,17 +472,22 @@ class FieldControls(QWidget):
                 text += "\n" + tr("变化低于可分辨精度")
             elif max(abs(s.minimum), abs(s.maximum)) < 0.01:
                 notes.append(tr("电势较弱，请核对来源。"))
+        if result.get("inner_cores"):
+            notes.append(tr("已排除 {n} 处有效核内的封闭等值面。", n=result["inner_cores"]))
+        centers = result.get("center_source")
+        if centers == "xtb_step":
+            text += "\n" + tr("xTB 未收敛，采用 OUT 最后一次求能的结构。")
+        elif centers == "xtb":
+            notes.append(tr("xTB 有效核电荷取自 OUT。"))
+        elif centers == "ecp":
+            notes.append(tr("赝势有效核电荷取自 OUT。"))
+        elif centers == "declared":
+            notes.append(tr("有效核电荷取自 Molden。"))
         self.summary.setText(text)
         if s:
-            from PySide6.QtGui import QColor
-
-            self.owner._minus.setText(esp.tick(s.low * f))
-            self.owner._plus.setText(esp.tick(s.high * f))
-            lut = result["legend_lut"]
-            stops = ", ".join(
-                f"stop:{j / 8:.3f} {QColor.fromRgbF(*map(float, lut[j * 32])).name()}" for j in range(9)
-            )
-            self.owner._esp_bar.setStyleSheet(
-                f"background:qlineargradient(x1:0,y1:0,x2:1,y2:0,{stops});border-radius:3px;"
-            )
+            self.owner._minus.setText(f"{s.low*f:.{self.low.fixed_places}f}")
+            self.owner._plus.setText(f"{s.high*f:.{self.high.fixed_places}f}")
+            self.owner._paint_palette(result["legend_lut"])
+        if self._auto_level and self._level_au != esp.ISO and result.get("real_density"):
+            self.summary.setText(text + "\n" + tr("已根据网格范围调整密度等值面。"))
         self.summary.setToolTip("\n".join(notes))

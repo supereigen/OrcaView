@@ -256,7 +256,7 @@ def serialize(*args, **kwargs):
     return "".join(iter_cube(*args,**kwargs))
 
 
-def iter_cube(symbols, coords, grid, values, comment1, comment2, step_vec_ang=None):
+def iter_cube(symbols, coords, grid, values, comment1, comment2, step_vec_ang=None, *, nuclear_charges=None):
     from .cancellation import checkpoint
     from .elements import lookup
     import io
@@ -286,9 +286,14 @@ def iter_cube(symbols, coords, grid, values, comment1, comment2, step_vec_ang=No
     buf.write(f"{len(symbols):5d}{origin_b[0]:12.6f}{origin_b[1]:12.6f}{origin_b[2]:12.6f}{extra}\n")
     for dim, row in zip(grid.shape, axes):
         buf.write(f"{dim:5d}" + "".join(f" {x:15.10f}" for x in row) + "\n")
-    for sym, xyz in zip(symbols, coords_b):
+    if nuclear_charges is not None and len(nuclear_charges) != len(symbols):
+        raise CubeError(tr("无法核对 Molden 电子数或净电荷。"))
+    for index, (sym, xyz) in enumerate(zip(symbols, coords_b)):
         z_num = int(lookup(sym)["z"])
-        buf.write(f"{z_num:5d}{float(z_num):12.6f}{xyz[0]:12.6f}{xyz[1]:12.6f}{xyz[2]:12.6f}\n")
+        q = z_num if nuclear_charges is None else float(nuclear_charges[index])
+        if not 0 < q <= z_num:
+            raise CubeError(tr("无法核对 Molden 电子数或净电荷。"))
+        buf.write(f"{z_num:5d}{q:12.6f}{xyz[0]:12.6f}{xyz[1]:12.6f}{xyz[2]:12.6f}\n")
 
     # 按标准 Gaussian cube 顺序（x 最慢, y 次之, z 最快，每条 z 柱每 6 个数换行）经 C-speed 格式串写出
     yield buf.getvalue()

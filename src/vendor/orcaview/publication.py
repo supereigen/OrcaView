@@ -23,13 +23,14 @@ class Scene:
     plane: np.ndarray
     background: tuple
     legend: tuple | None = None
+    materials: np.ndarray | None = None
 
 
 def _norm(x):
     return x / max(1.0e-12, np.linalg.norm(x))
 
 
-def capture(canvas, width, height, background=None):
+def capture(canvas, width, height, background=None, *, legend_position="", legend_size=1.):
     """Take references to CPU copies only. Do not access the GL context from a worker."""
     from PySide6.QtGui import QColor
     from .lighting import SURFACE_STYLE_PRESETS
@@ -41,9 +42,17 @@ def capture(canvas, width, height, background=None):
     q = transform.map([*center, 1.0])
     depth = q[2] / q[3]
     cw, ch = canvas.size
-    ratio = width / height
-    w, h = min(cw, ch * ratio), min(ch, cw / ratio)
-    x, y = (cw - w) * 0.5, (ch - h) * 0.5
+    # Contain the source viewport. A wider output must not crop the top or
+    # bottom, and the legend needs its own margin outside the viewport.
+    reserve = 0.
+    result = canvas._surface_result if canvas._surface_kind == "esp" else None
+    if legend_position and result and "scale" in result:
+        layout = _legend_layout(width, height, result["scale"], canvas._esp_unit, legend_size)
+        reserve = min(.42, (layout[1] + 2*layout[2]) / width)
+    ratio = width * (1.-reserve) / height
+    w, h = max(cw, ch * ratio) / (1.-reserve), max(ch, cw / ratio)
+    shift = -.5 if legend_position == "left" else .5
+    x, y = (cw - w) * .5 + reserve*w*shift, (ch-h)*.5
 
     def to_world(x, y):
         p = transform.imap([x, y, float(depth), 1.0])
@@ -61,19 +70,27 @@ def capture(canvas, width, height, background=None):
     if perspective and not distance:
         distance = np.linalg.norm(dy) * 0.5 / np.tan(np.deg2rad(view.camera.fov) * 0.5)
     origin = center + out * distance if perspective else out * max(60.0, float(radius) * 5.0)
-    light = _norm(out + up * 0.62 - right * 0.52)
+    kx, ky = getattr(canvas, "_studio_key_xy", (-.36,.42))
+    light = _norm(out + 1.55*(up*ky + right*kx))
     camera = np.asarray([*base, *dx, *dy, *origin, *light, int(perspective)], dtype=np.float32)
     plane = np.asarray(
         [*out, np.dot(out, bounds) + canvas._orbital_clip_pct * 0.0115 * radius], dtype=np.float32
     )
     parts = []
+    materials = np.tile(np.array([1., .36, .04, 0.], dtype=np.float32), (4,1))
+    ambient = float(getattr(canvas, "_studio_ambient_scale", 1.))
+    gain = float(getattr(canvas, "_studio_spec_gain", 1.))
 
-    def part(v, f, n, c, alpha=1.0, style="", clip=False, light=None):
+    def part(v, f, n, c, alpha=1.0, style="", clip=False, light=None, *, nearest_only=False, material=0):
         cfg = SURFACE_STYLE_PRESETS.get(style, {})
         light = light or {}
         if style == "wireframe":
             raise ValueError(tr("线框请使用高清视图导出。"))
-        spec = -1.0 if style == "raw" else min(0.33, cfg.get("spec_scale", 0.23) * light.get("specular", 1.))
+        materials[material] = [
+            ambient * light.get("ambient", 1.), light.get("ao", cfg.get("ao_strength", .36)),
+            light.get("outline", cfg.get("outline", .04)), light.get("transmode", cfg.get("transmode", 0.))]
+        spec = -1. if style == "raw" else min(.92, cfg.get("spec_scale", .46)*gain*
+                                               light.get("specular", 1.)*(.65 if style else 1.))
         parts.append(
             (
                 np.asarray(v).copy(),
@@ -83,7 +100,7 @@ def capture(canvas, width, height, background=None):
                 alpha,
                 spec,
                 float(light.get("shininess", cfg.get("shininess", 42))),
-                float(clip),
+                float(int(clip) | (2 if nearest_only else 0) | (material << 2)),
             )
         )
 
@@ -126,12 +143,16 @@ def capture(canvas, width, height, background=None):
             canvas._surface_style,
             canvas._orbital_clip_on,
             getattr(canvas, "_surface_light", {}),
+            nearest_only=canvas._surface_kind == "esp", material=2,
         )
         if "scale" in result:
             legend = result["scale"], canvas._esp_unit, result["legend_lut"]
         for m in canvas._surface_extrema_meshes:
             visual(m)
     if canvas.has_orbitals:
+        overrides = {k:v for k,v in getattr(canvas, "_orbital_mat_overrides", {}).items() if v is not None}
+        if getattr(canvas, "_orbital_ao_override", None) is not None:
+            overrides["ao"] = canvas._orbital_ao_override
         for s in canvas._last_orbital_surfaces:
             color = canvas._orbital_pos_col if s.sign > 0 else canvas._orbital_neg_col
             part(
@@ -141,12 +162,12 @@ def capture(canvas, width, height, background=None):
                 color,
                 canvas._orbital_opacity,
                 canvas._orbital_style,
-                canvas._orbital_clip_on,
+                canvas._orbital_clip_on, overrides, material=1,
             )
     if not parts:
         raise ValueError(tr("没有可见的三维几何。"))
     bg = QColor(background or canvas.appearance.get("bg", "white")).getRgbF()[:3]
-    return Scene(parts, camera, plane, bg, legend)
+    return Scene(parts, camera, plane, bg, legend, materials)
 
 
 @lru_cache(maxsize=1)
@@ -163,6 +184,10 @@ def library():
     lib.ov_tile.restype = ct.c_int64
     lib.ov_free.argtypes = [P]
     lib.ov_free.restype = None
+    if hasattr(lib, "ov_light_batch"):
+        lib.ov_light_setup.argtypes = [P, P]
+        lib.ov_light_batch.argtypes = [P, P, I, I, I]
+        lib.ov_light_finish.argtypes = [P, I]
     return lib
 
 
@@ -217,18 +242,57 @@ def pixels(buffer, bg, transparent):
         checkpoint()
         row = buffer[i : i + 64]
         a = row[..., 3:]
-        rgb = row[..., :3] / np.maximum(a, 1.0e-8) if transparent else row[..., :3] + (1.0 - a) * bg
-        result[i : i + 64, :, :3] = np.round(np.clip(encoded(rgb), 0.0, 1.0) * 255)
+        # Average light in linear space. Composite the exported straight-alpha
+        # sRGB pixels the same way as a PNG over the selected page color.
+        rgb = np.clip(encoded(row[..., :3] / np.maximum(a, 1.0e-8)), 0., 1.)
+        if not transparent:
+            rgb = rgb*a + encoded(bg)*(1.-a)
+        result[i : i + 64, :, :3] = np.round(np.clip(rgb, 0., 1.) * 255)
         result[i : i + 64, :, 3] = np.round(row[..., 3] * 255) if transparent else 255
     return result
 
 
-def render(scene, width, height, samples=16, transparent=False, progress=None, tile=48, workers=None):
+def _illuminate(lib, context, scene, camera, total, samples, pool, workers, progress):
+    """Integrate hemispherical occlusion and the area light once per vertex."""
+    params = scene.materials
+    if params is None:
+        params = np.tile([1., .32, 0., 0.], (4, 1))
+    params = np.ascontiguousarray(params, dtype="f4").reshape((4,4))
+    if not np.isfinite(params).all() or not lib.ov_light_setup(context, params.ctypes.data):
+        raise ValueError(tr("没有可见的三维几何。"))
+    pending = {}
+    start = done = 0
+    while start < total or pending:
+        checkpoint()
+        while len(pending) < workers and start < total:
+            end = min(start + (128 if samples == 64 else 256), total)
+            future = pool.submit(lib.ov_light_batch, context, camera.ctypes.data, start, end, samples)
+            pending[future] = end-start
+            start = end
+        ready, _ = wait(pending, timeout=.1, return_when=FIRST_COMPLETED)
+        for task in ready:
+            if not task.result():
+                raise RuntimeError(tr("没有可见的三维几何。"))
+            done += pending.pop(task)
+        if progress and ready:
+            progress(done/total)
+    checkpoint()
+    if not lib.ov_light_finish(context, samples):
+        raise MemoryError(tr("没有可见的三维几何。"))
+
+
+def render(scene, width, height, samples=16, transparent=False, progress=None, tile=48, workers=None, *, stage=None):
     if samples not in (4, 16, 64) or min(width, height, tile) < 1 or max(width, height) > 6000:
         raise ValueError(tr("请检查采样数和输出尺寸。"))
     started = time.monotonic()
     lib = library()
+    if progress:
+        progress(1)
+    checkpoint()
     vertices, faces = pack(scene)
+    if progress:
+        progress(4)
+    checkpoint()
     camera = np.ascontiguousarray(scene.camera, dtype=np.float32).reshape(16)
     plane = np.ascontiguousarray(scene.plane, dtype=np.float32).reshape(4)
     if not np.isfinite(camera).all() or not np.isfinite(plane).all():
@@ -249,6 +313,16 @@ def render(scene, width, height, samples=16, transparent=False, progress=None, t
         total = ((width + tile - 1) // tile) * ((height + tile - 1) // tile)
         count = rays = 0
         with ThreadPoolExecutor(max_workers=n, thread_name_prefix="ov-ray") as pool:
+            weight = 6.
+            if hasattr(lib, "ov_light_batch"):
+                if stage:
+                    stage("lighting")
+                effort = len(vertices) * (14. if samples == 64 else 8.)
+                weight = 6. + 88.*np.clip(effort/(effort+width*height), .08, .70)
+                report = (lambda x: progress(6+(weight-6)*x)) if progress else None
+                _illuminate(lib, context, scene, camera, len(vertices), samples, pool, n, report)
+            if stage:
+                stage("render")
             pending = set()
             while True:
                 checkpoint()
@@ -274,7 +348,7 @@ def render(scene, width, height, samples=16, transparent=False, progress=None, t
                 rays += sum(t.result() for t in ready)
                 count += len(ready)
                 if progress:
-                    progress(round(95 * count / total))
+                    progress(weight + (96.-weight)*count/total)
         image = pixels(output, linear(np.asarray(scene.background, dtype="f4")), transparent)
     finally:
         lib.ov_free(context)
@@ -283,10 +357,24 @@ def render(scene, width, height, samples=16, transparent=False, progress=None, t
     )
 
 
+def _legend_layout(width, height, scale, unit, size):
+    from PySide6.QtGui import QFont, QFontMetrics
+    labels = [esp.tick(v*esp.UNITS[unit]) for v, _ in esp.ticks(scale)]
+    font = QFont("Consolas")
+    px = max(9, round(min(width/64, height/42)*size))
+    while True:
+        font.setPixelSize(px)
+        metrics = QFontMetrics(font)
+        span = max(metrics.horizontalAdvance(t) for t in labels + [unit]) + px*2.7
+        if px <= 9 or (span + 2.4*px <= width*.37 and px*6 < height*.29):
+            return font, span, px*1.2, labels
+        px -= 1
+
+
 def legend_image(image, legend, position="right", size=1.0):
     if not legend or not position:
         return image
-    from PySide6.QtGui import QImage, QPainter, QColor, QFont, QLinearGradient
+    from PySide6.QtGui import QImage, QPainter, QColor, QLinearGradient
     from PySide6.QtCore import QRectF, Qt
     from core import ui_tokens as T
 
@@ -296,15 +384,10 @@ def legend_image(image, legend, position="right", size=1.0):
     p = QPainter(q)
     try:
         p.setRenderHint(QPainter.Antialiasing)
-        factor = esp.UNITS[unit]
-        f = QFont("Consolas")
-        font = max(9, round(min(width / 64, height / 42) * size))
-        f.setPixelSize(font)
+        f, span, margin, labels = _legend_layout(width, height, scale, unit, size)
+        font = f.pixelSize()
         p.setFont(f)
-        margin = font * 1.2
         ticks = esp.ticks(scale)
-        labels = [esp.tick(v * factor) for v, _ in ticks]
-        span = max(p.fontMetrics().horizontalAdvance(t) for t in labels + [unit]) + font * 2.7
         x = margin if position == "left" else width - span - margin
         y = height * 0.29
         h = height * 0.42

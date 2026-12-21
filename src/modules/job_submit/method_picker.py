@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt, QEvent, QSignalBlocker, QPoint
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QWidget, QFrame, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLineEdit, QComboBox, QPushButton, QLabel, QTreeWidget, QTreeWidgetItem,
-    QHeaderView, QSpinBox, QSizePolicy)
+    QHeaderView, QSpinBox, QSizePolicy, QStyledItemDelegate, QStyle)
 
 from core import settings, ui_tokens as T
 from core.i18n import tr
@@ -65,6 +65,34 @@ class MethodCombo(QComboBox):
         self.setFocus()
 
 
+class _MethodRow(QStyledItemDelegate):
+    """Paint the requirement independently of Qt's disabled-row palette."""
+
+    def paint(self, painter, option, index):
+        key = index.siblingAtColumn(0).data(Qt.UserRole)
+        enabled = bool(index.flags() & Qt.ItemIsSelectable)
+        selected = enabled and bool(option.state & (QStyle.State_Selected | QStyle.State_MouseOver))
+        column = index.column()
+        painter.save()
+        if not key:
+            painter.fillRect(option.rect, QColor(T.SURFACE_ALT))
+        elif not enabled:
+            painter.fillRect(option.rect, QColor(T.SURFACE))
+        elif selected:
+            painter.fillRect(option.rect, QColor(T.ACCENT_SOFT))
+        color = (T.DANGER_TEXT if column == 2 else
+                 T.TEXT_2 if not key else T.TEXT_3 if not enabled else
+                 T.ACCENT if selected else T.TEXT if column == 0 else T.TEXT_MUTED)
+        painter.setPen(QColor(color))
+        font = option.font
+        font.setBold(column == 0)
+        painter.setFont(font)
+        rect = option.rect.adjusted(6, 0, -6, 0)
+        text = painter.fontMetrics().elidedText(index.data() or "", Qt.ElideRight, rect.width())
+        painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, text)
+        painter.restore()
+
+
 class MethodPopup(QFrame):
     def __init__(self, combo):
         super().__init__(combo, Qt.Popup | Qt.FramelessWindowHint)
@@ -103,52 +131,50 @@ class MethodPopup(QFrame):
             grid.addWidget(b, i//4, 3 if i==6 else i%4, 1, 2 if i==5 else 1)
         body.addLayout(grid)
         filters = QHBoxLayout()
-        self.filters={}
-        for mode in ("type","family"):
-            button = QPushButton()
-            button.setCheckable(True)
-            button.clicked.connect(lambda _,m=mode:self.switch(m))
-            clear = QPushButton("×")
-            clear.setFixedWidth(26)
-            clear.clicked.connect(lambda _,m=mode:self.set_filter(m,""))
-            filters.addWidget(button,1)
-            filters.addWidget(clear)
-            self.filters[mode] = (button,clear)
+        self.filters = {}
+        for mode in ("type", "family"):
+            combo_filter = QComboBox(self)
+            combo_filter.setMaxVisibleItems(13)
+            combo_filter.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            combo_filter.setMinimumHeight(29)
+            combo_filter.setStyleSheet("QComboBox { combobox-popup: 0; }")
+            combo_filter.activated.connect(
+                lambda _, m=mode, c=combo_filter: self.set_filter(m, c.currentData()))
+            filters.addWidget(combo_filter, 1)
+            self.filters[mode] = combo_filter
         body.addLayout(filters)
-        self.menu_query = QLineEdit()
-        self.menu_query.setClearButtonEnabled(True)
-        self.menu_query.textChanged.connect(self.refresh)
-        self.menu_query.installEventFilter(self)
-        body.addWidget(self.menu_query)
         self.results = QTreeWidget()
+        self.results.setItemDelegate(_MethodRow(self.results))
         self.results.setHeaderHidden(True)
         self.results.setRootIsDecorated(False)
-        self.results.setColumnCount(2)
+        self.results.setColumnCount(3)
         self.results.setUniformRowHeights(True)
         self.results.setVerticalScrollMode(QTreeWidget.ScrollPerPixel)
         self.results.header().setSectionResizeMode(0, QHeaderView.Fixed)
-        self.results.setColumnWidth(0,235)
+        self.results.header().setStretchLastSection(False)
+        self.results.header().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.results.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.results.setColumnWidth(0, 175)
         self.results.setFocusPolicy(Qt.NoFocus)
         self.results.itemClicked.connect(self.commit)
         body.addWidget(self.results,1)
         self.more = QPushButton()
         self.more.clicked.connect(self.show_all)
         body.addWidget(self.more)
-        self.category = self.mode = ""
+        self.category = ""
         self.selection = {"type":"","family":""}
         self.all = False
 
     def begin(self):
-        self.category = self.mode = ""
+        self.category = ""
         self.all = False
         self.selection = {"type":"","family":""}
-        with QSignalBlocker(self.query), QSignalBlocker(self.menu_query):
+        with QSignalBlocker(self.query):
             self.query.clear()
-            self.menu_query.clear()
         self.refresh()
         r = self.combo.screen().availableGeometry().adjusted(6,6,-6,-6)
         pt = self.combo.mapToGlobal(QPoint(0,self.combo.height()+4))
-        width = min(r.width(), max(590,self.combo.width()))
+        width = min(r.width(), max(675,self.combo.width()))
         height = min(484,r.height())
         x = min(max(r.left(),pt.x()),r.right()-width+1)
         y = min(max(r.top(),pt.y()),r.bottom()-height+1)
@@ -157,53 +183,35 @@ class MethodPopup(QFrame):
         self.query.setFocus(Qt.PopupFocusReason)
 
     def clear_filters(self):
-        self.category = self.mode = ""
+        self.category = ""
         self.selection = {"type":"","family":""}
         self.refresh()
         self.query.setFocus()
 
     def show_all(self):
-        if self.mode:
-            self.switch(self.mode)
-            return
         self.all = True
         self.clear_filters()
 
     def select_category(self, cat):
         self.category = "" if self.category==cat else cat
-        self.mode = ""
         self.refresh()
         self.query.setFocus()
 
-    def switch(self, mode):
-        self.mode = "" if self.mode==mode else mode
-        with QSignalBlocker(self.menu_query):
-            self.menu_query.clear()
-        self.refresh()
-        (self.menu_query if self.mode else self.query).setFocus()
-
     def set_filter(self, key, value):
         self.selection[key] = value
-        self.mode = ""
         self.refresh()
         self.query.setFocus()
 
     def commit(self, item, *_):
         key = item.data(0,Qt.UserRole)
-        if key:
-            if self.mode:
-                self.set_filter(self.mode, key)
-            else:
-                self.combo.commit(key)
+        if key and item.flags() & Qt.ItemIsSelectable:
+            self.combo.commit(key)
 
     def eventFilter(self, obj, event):
         if event.type()==QEvent.KeyPress:
             key=event.key()
             if key==Qt.Key_Escape:
-                if self.mode:
-                    self.switch(self.mode)
-                else:
-                    self.hide()
+                self.hide()
                 return True
             if key in (Qt.Key_Return,Qt.Key_Enter):
                 if self.results.currentItem():
@@ -214,81 +222,95 @@ class MethodPopup(QFrame):
                 return True
         return super().eventFilter(obj,event)
 
-    def _row(self, title, detail="", key=None, warning=""):
-        item = QTreeWidgetItem([title,detail])
-        item.setData(0,Qt.UserRole,key)
+    def _row(self, title, detail="", key=None, warning="", reason="", unavailable=False):
+        item = QTreeWidgetItem([title, detail, warning])
+        item.setData(0, Qt.UserRole, key)
         font = item.font(0)
         font.setBold(True)
         item.setFont(0, font)
-        item.setForeground(1,QColor(T.DANGER if warning else T.TEXT_3))
         if key is None:
             item.setFlags(Qt.NoItemFlags)
-            for c in (0,1):
-                item.setBackground(c,QColor(T.SURFACE_ALT))
-                item.setForeground(c,QColor(T.TEXT_2))
+            for col in range(3):
+                item.setBackground(col, QColor(T.SURFACE_ALT))
+                item.setForeground(col, QColor(T.TEXT_2))
         else:
-            item.setToolTip(0,warning or title)
-            item.setToolTip(1,warning or detail)
+            if unavailable:
+                # Keep the version note legible. A disabled item would mute all
+                # columns, including the actionable message.
+                item.setFlags(Qt.ItemIsEnabled)
+                item.setForeground(0, QColor(T.TEXT_3))
+            item.setForeground(1, QColor(T.TEXT_3 if unavailable else T.TEXT_MUTED))
+            item.setForeground(2, QColor(T.DANGER))
+            for i, text in enumerate((title, detail, reason)):
+                item.setToolTip(i, text)
         self.results.addTopLevelItem(item)
-        if key and self.results.currentItem() is None:
+        if key and not unavailable and self.results.currentItem() is None:
             self.results.setCurrentItem(item)
 
-    def refresh(self,*_):
-        owner=self.combo.owner
-        version=owner.current_orca_version()
-        lang=catalog.labels()
+    def _update_filters(self, lang, query, excited):
+        for mode, label in (("type",tr("按理论类型筛选")), ("family",tr("按方法系列筛选"))):
+            combo = self.filters[mode]
+            current = self.selection[mode]
+            names = catalog.ranked(query, self.category,
+                self.selection["type"] if mode != "type" else "",
+                self.selection["family"] if mode != "family" else "", excited)
+            keys = Counter(k for m in names for k in
+                           ((catalog.TYPES[m],) if mode == "type" else catalog.MEMBERSHIP[m]))
+            if current and current not in keys:
+                keys[current] = 0
+            with QSignalBlocker(combo):
+                combo.clear()
+                combo.addItem(label, "")
+                for key, count in keys.items():
+                    combo.addItem(f"{lang.get(key, key)}  ({count})", key)
+                combo.setCurrentIndex(max(0, combo.findData(current)))
+            combo.setAccessibleName(label)
+            combo.setToolTip(combo.currentText())
+
+    def refresh(self, *_):
+        owner = self.combo.owner
+        version = owner.current_orca_version()
+        lang = catalog.labels()
         self.query.setPlaceholderText(tr("搜索方法或关键词，如 M06、CCSD"))
         self.clear.setText(tr("清除筛选"))
         self.clear.setEnabled(bool(self.category or any(self.selection.values())))
-        for k,b in self.cats.items():
-            b.setText(lang[k].replace("&","&&"))
-            b.setChecked(k==self.category)
-        for mode,label in (("type",tr("按理论类型筛选")),("family",tr("按方法系列筛选"))):
-            btn, clear=self.filters[mode]
-            val=self.selection[mode]
-            btn.setText((lang.get(val,val) or label)+"  ▾")
-            btn.setChecked(bool(val) or mode==self.mode)
-            clear.setVisible(bool(val))
-            clear.setToolTip(tr("移除筛选"))
-        self.menu_query.setVisible(bool(self.mode))
-        self.menu_query.setPlaceholderText(tr("搜索分类、系列或成员"))
-        query=self.query.text()
-        names=catalog.ranked(query, self.category,
-            "" if self.mode=="type" else self.selection["type"],
-            "" if self.mode=="family" else self.selection["family"],
-            owner.task_combo.currentData()=="tddft")
+        for key, button in self.cats.items():
+            button.setText(lang[key].replace("&", "&&"))
+            button.setChecked(key == self.category)
+        query = self.query.text()
+        excited = owner.task_combo.currentData() == "tddft"
+        self._update_filters(lang, query, excited)
+        names = catalog.ranked(query, self.category, self.selection["type"], self.selection["family"], excited)
         self.results.setUpdatesEnabled(False)
         self.results.clear()
         try:
-            if self.mode:
-                self._options(names,lang)
-                self.more.setText(tr("返回方法列表"))
-                self.more.show()
-                return
-            initial=not (self.all or query or self.category or any(self.selection.values()))
+            initial = not (self.all or query or self.category or any(self.selection.values()))
+
             def add(key):
-                kind=catalog.TYPES[key]
-                family=catalog.MEMBERSHIP[key]
-                detail=lang.get(kind,kind) + ("  ·  " + lang.get(family[0],family[0]) if family else "")
-                reason=catalog.issue(key,version)
-                if reason:
-                    minimum = catalog.METHOD_MIN_VERSION.get(key)
-                    if key=="PM6":
-                        detail=tr("需外部程序")
-                    elif minimum and not version_supports(version,minimum):
-                        detail=tr("需 ORCA {v}+",v=minimum)
-                    else:
-                        detail=tr("草稿 · 需配置输入块")
-                self._row(catalog.display(key),detail,key,reason)
+                kind = catalog.TYPES[key]
+                family = catalog.MEMBERSHIP[key]
+                detail = lang.get(kind, kind)
+                if family and family[0] != kind:
+                    detail += "  ·  " + lang.get(family[0], family[0])
+                minimum = catalog.METHOD_MIN_VERSION.get(key)
+                unsupported = bool(minimum and not version_supports(version, minimum))
+                warning = ""
+                if unsupported:
+                    warning = tr("需 ORCA {v}+", v=minimum)
+                elif key == "PM6":
+                    warning = tr("需外部程序")
+                self._row(catalog.display(key), detail, key, warning, catalog.issue(key,version), unsupported)
+
             if initial:
-                recent=[m for m in settings.get("method_recent",[]) if m in names][:3]
-                for label,items in [(tr("最近使用"),recent),(tr("常用方法"),[k for k in catalog.POPULAR if k not in recent])]:
+                recent = [m for m in settings.get("method_recent", []) if m in names][:3]
+                for label, items in [(tr("最近使用"), recent),
+                                     (tr("常用方法"), [k for k in catalog.POPULAR if k not in recent])]:
                     if items:
                         self._row(label)
                         for key in items:
                             add(key)
             else:
-                for key in sorted(names,key=lambda m:bool(catalog.issue(m,version))):
+                for key in sorted(names, key=lambda m: bool(catalog.issue(m,version))):
                     add(key)
                 if not names:
                     self._row(tr("没有匹配的方法"))
@@ -297,31 +319,6 @@ class MethodPopup(QFrame):
         finally:
             self.results.scrollToTop()
             self.results.setUpdatesEnabled(True)
-
-    def _options(self, names, lang):
-        members=catalog.MEMBERSHIP if self.mode=="family" else {m:(catalog.TYPES[m],) for m in catalog.NAMES}
-        counts=Counter(k for m in names for k in members[m])
-        query=catalog.norm(self.menu_query.text())
-        shown=set()
-        for group in catalog.CATEGORIES:
-            keys=[]
-            for m in catalog.NAMES:
-                if catalog.GROUPS[m]!=group or m not in names:
-                    continue
-                for key in members[m]:
-                    if key in shown or not counts[key]:
-                        continue
-                    matches=any(query in value for value in catalog.search_terms(key))
-                    if matches or any(query in v for n in catalog.NAMES if key in members[n] for v in catalog.FORMS[n]):
-                        keys.append(key)
-                        shown.add(key)
-            if keys and self.mode=="family":
-                self._row(lang[group])
-            for k in keys:
-                self._row(lang.get(k,k),str(counts[k]),k)
-        if not shown:
-            self._row(tr("没有匹配的方法"))
-
 
 
 class MethodOptions(QWidget):
@@ -387,7 +384,7 @@ class MethodOptions(QWidget):
         form = self.owner
         method = form.method_combo.currentData()
         version = form.current_orca_version()
-        form.method_engine.setVisible(method in catalog.LIBXC and
+        form._engine_form.setVisible(method in catalog.LIBXC and
              (version_supports(version,"6.1") or form.method_engine.currentIndex()==1))
         self.cas.setVisible(method in catalog.ACTIVE)
         self.rpa.setVisible(method=="RI-RPA")

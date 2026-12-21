@@ -6,12 +6,16 @@ from threading import RLock
 from core.cancellation import checkpoint
 
 
-def digest(path):
+def digest(path, progress=None):
+    import os
     hasher = sha256()
     with open(path, "rb") as stream:
+        size = max(1, os.fstat(stream.fileno()).st_size) if progress else 1
         while block := stream.read(1 << 20):
             checkpoint()
             hasher.update(block)
+            if progress:
+                progress(min(1., stream.tell()/size))
     return hasher.digest()
 
 
@@ -50,3 +54,112 @@ class FieldCache:
 
 
 cache = FieldCache()
+
+def surface_key(request, quality, symbols, coords, mapping, source):
+    """A display change is not a new calculation. Geometry and charge edits are."""
+    import numpy as np
+    from core import esp
+    key = sha256(np.ascontiguousarray(coords, dtype="<f8").tobytes())
+    # Keep the heavy orbital list out of the UI thread's text formatting.
+    key.update(repr((tuple(symbols), quality, request.mode, request.frame, request.net,
+                     request.molden, request.molden_stamp, request.density, request.field,
+                     request.level, request.auto_level, request.formal, request.gpu)).encode())
+    if request.mode == "molden":
+        key.update(str(source or request.output).encode())
+    if request.orbitals:
+        key.update(np.asarray([(spin == "b", i, e, occ) for spin, i, e, occ in request.orbitals],
+                              dtype="<f8").tobytes())
+    if request.mode in esp.CHARGES:
+        key.update(str(source).encode())
+        entries = (mapping or {}).get(request.mode)
+        if isinstance(entries, np.ndarray) and entries.dtype.kind in "ifu":
+            key.update(np.ascontiguousarray(entries, dtype="<f8").tobytes())
+        else:
+            key.update(repr(entries).encode())
+    return key.digest()
+
+
+class SurfaceSession:
+    """Keep completed maps until process exit, independent of the bounded field LRU.
+
+    The map is the sampled surface and potential used in the viewport. Do not
+    evaluate a huge 3D potential just to display it again. Native wavefunction
+    handles and GL objects never enter a snapshot. TemporaryFile closes on exit.
+    """
+    def __init__(self):
+        self._saved = {}
+        self._lock = RLock()
+
+    def has(self, key):
+        with self._lock:
+            return key in self._saved
+
+    def store(self, key, result):
+        import tempfile
+        import numpy as np
+        from dataclasses import replace
+        if result.get("quantum") is not None:
+            return
+        arrays = {k: result[k] for k in ("vertices", "faces", "vertex_normals",
+                  "esp_values", "weights", "point_charges", "coords")
+                  if result.get(k) is not None}
+        metadata = {k: result.get(k) for k in ("grid", "net", "request", "source", "step",
+                    "revisions", "symbols", "role", "esp_source", "tool_version",
+                    "real_density", "backend", "density_level", "center_source", "nuclei", "inner_cores")}
+        field = result.get("field")
+        if field is not None:
+            metadata["field"] = replace(field, datasets=[])
+            arrays["volume"] = field.datasets[0]
+        metadata["fingerprints"] = tuple(digest(path) for path, *_ in result["revisions"])
+        calc = result.get("molden_calc")
+        if calc and metadata["fingerprints"] != calc.fingerprints:
+            return
+        checkpoint()
+        storage = tempfile.TemporaryFile(prefix="OrcaView-ESP-")
+        try:
+            np.savez(storage, **arrays)
+            storage.flush()
+            checkpoint()
+        except BaseException:
+            storage.close()
+            raise
+        with self._lock:
+            self._saved[key] = (metadata, storage, RLock())
+
+    def restore(self, key):
+        import numpy as np
+        from dataclasses import replace
+        from .esp_field import stamp
+        with self._lock:
+            entry = self._saved.get(key)
+        if not entry:
+            return None
+        metadata, storage, lock = entry
+        try:
+            for rev, fingerprint in zip(metadata["revisions"], metadata["fingerprints"]):
+                if stamp(rev[0]) != rev or digest(rev[0]) != fingerprint or stamp(rev[0]) != rev:
+                    return None
+            checkpoint()
+            with lock:
+                storage.seek(0)
+                with np.load(storage, allow_pickle=False) as archive:
+                    arrays = {k: archive[k] for k in archive.files}
+            checkpoint()
+        except (OSError, ValueError, EOFError):
+            return None
+        info = dict(metadata)
+        field = info.get("field")
+        if field is not None:
+            field = replace(field, datasets=[arrays.pop("volume")])
+        info.update(field=field, cube_path=None, quantum=None, point_charges=None, scale_cache={})
+        info.update(arrays)
+        info["vert_normals"] = info["vertex_normals"]
+        info["normals"] = info["vertex_normals"][info["faces"]].reshape(-1, 3)
+        return info
+
+    def clear(self):
+        with self._lock:
+            self._saved.clear()
+
+
+session = SurfaceSession()

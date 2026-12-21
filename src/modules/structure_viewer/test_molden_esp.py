@@ -213,3 +213,165 @@ class MoldenFieldTests(unittest.TestCase):
             v,status=field_gpu.checked_esp(model.field,p)
             self.assertEqual(status,"fallback")
             np.testing.assert_array_equal(a,v)
+
+    def _core_wave(self, element="Li", z=3, x=0., tail=""):
+        # One electron on an effective nucleus. Normalized by the generic reader.
+        self.source.write_text(
+            f"[Molden Format]\n[Atoms] AU\n{element} 1 {z} {x} 0 0\n"
+            "[GTO]\n1 0\ns 1 1.0\n0.65 1.0\n[MO]\n"
+            "Sym= 1\nEne= -0.5\nSpin= Alpha\nOccup= 1\n1 1\n" + tail)
+        return self.source.with_suffix("").with_suffix(".out")
+
+    @staticmethod
+    def _out_za(element="Li", q="1.0000*", geometry="0 0 0"):
+        return ("Program Version 5.0.3\n"
+                " Total Charge     Charge   ....   0\n"
+                " Number of Electrons NEL   ....   1\n"
+                " CARTESIAN COORDINATES (A.U.)\n---------------------------\n"
+                " NO LB ZA FRAG MASS X Y Z\n"
+                f" 0 {element} {q} 0 6.0 {geometry}\n\n"
+                " Number of basis functions   ... 1\n")
+
+    def test_ecp_recovered_from_out_cube_and_restore_recheck_source(self):
+        from .field_cache import SurfaceSession
+        output = self._core_wave()
+        xyz = np.zeros((1, 3))
+        output.write_text(self._out_za())
+        r = build(["Li"], xyz, "coarse", {}, str(output), self.req)
+        self.assertEqual((r["net"], r["center_source"], r["nuclei"]), (0, "ecp", (1,)))
+        calc = r["molden_calc"]
+        self.assertAlmostEqual(calc.field.esp([[100., 0., 0.]])[0], 0., places=10)
+        session = SurfaceSession()
+        self.addCleanup(session.clear)
+        session.store(b"key", r)
+        result = session.restore(b"key")
+        self.assertEqual(result["center_source"], "ecp")
+        cube = self.folder / "map.cube"
+        export(result, cube)
+        self.assertEqual([float(s) for s in cube.read_text().splitlines()[6].split()[:2]], [3., 1.])
+        # A replacement of the same size AND mtime must invalidate both the model and snapshot.
+        import os
+        orig = output.stat()
+        output.write_text(self._out_za(q="2.0000*"))
+        os.utime(output, ns=(orig.st_atime_ns, orig.st_mtime_ns))
+        self.assertIsNone(session.restore(b"key"))
+        with self.assertRaises(ValueError):
+            calc.verify()
+        with self.assertRaises(ValueError):
+            export(result, cube)
+        with self.assertRaises(ValueError):
+            evaluator.inspect_input(self.source, ["Li"], xyz, self.req)
+
+    def test_pseudo_and_nval_after_mo_and_explicit_charge_conflicts(self):
+        from .esp_centers import declared
+        xyz = np.zeros((1,3))
+        for suffix in ("[Pseudo]\nLi 1 1\n", "[Nval]\nLi 1\n"):
+            self._core_wave(tail=suffix)
+            for lazy in (True, False):
+                self.assertEqual(declared(parse_molden(self.source, field_mode=True, lazy=lazy))[0], (1,))
+            calc = evaluator.inspect_input(self.source, ["Li"], xyz, self.req)
+            self.assertEqual(calc.net, 0)
+        out = self._core_wave(z=1)
+        self.assertEqual(evaluator.inspect_input(self.source, ["Li"], xyz, self.req).net, 0)
+        out.write_text(self._out_za(q="2.0000*"))
+        with self.assertRaises(ValueError):
+            evaluator.inspect_input(self.source, ["Li"], xyz, self.req)
+        self._core_wave(z=2, tail="[Nval]\nLi 1\n")
+        with self.assertRaises(ValueError):
+            evaluator.inspect_input(self.source, ["Li"], xyz, self.req)
+        for text in (self._out_za(geometry="0.2 0 0"), self._out_za(element="He"),
+                     self._out_za(q="0.5"), self._out_za(q="nan"), self._out_za()):
+            self._core_wave()
+            out.write_text(text)
+            with self.assertRaises(ValueError):
+                evaluator.inspect_input(self.source, ["Li"], xyz, replace(
+                    self.req, net=1 if text == self._out_za() else 0))
+
+    def test_only_identified_xtb_last_step_uses_evaluated_centers(self):
+        xyz = np.zeros((1,3))
+        out = self._core_wave(x=.008)
+        header = ("XTB-Hamiltonian Method .... GFN2-xTB\n"
+                  "ORBITAL ENERGIES\n  NO OCC E(Eh) E(eV)\n"
+                  " 0 1.0000 -0.4 -10.8\n\n GEOMETRY OPTIMIZATION CYCLE 2\n")
+        raw = (self._out_za(q="1.0000").replace(" CARTESIAN", header + " CARTESIAN")
+               + " RMS step   0.00461880\n MAX step   0.008\n"
+                 "The optimization did not converge but reached the maximum number of\n")
+        out.write_text(raw)
+        request = replace(self.req, orbitals=(("a", 0, -.4, 1.),))
+        for view in (xyz, np.array([[.008*BOHR, 0., 0.]])):
+            c = evaluator.inspect_input(self.source, ["Li"], view, request)
+            self.assertEqual(c.center_source, "xtb_step")
+            np.testing.assert_array_equal(c.field.centers, xyz)
+        with self.assertRaises(ValueError):
+            evaluator.inspect_input(self.source, ["Li"], xyz, replace(
+                request, orbitals=(("a", 0, -.3, 1.),)))
+        for wrong in ("0.00461880", "0.008", "did not converge", "XTB-Hamiltonian", "ORBITAL ENERGIES"):
+            out.write_text(raw.replace(wrong, "changed"))
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                evaluator.inspect_input(self.source, ["Li"], xyz, request)
+
+    def test_only_closed_inner_core_pockets_are_excluded(self):
+        from types import SimpleNamespace
+        from vendor.orcaview.grid import Grid
+        g = Grid(origin=np.full(3, -1.), step=.1, shape=(21,)*3)
+        data = np.ones(g.shape)
+        data[10,10,10] = 0
+        data[16,10,10] = 0
+        f = SimpleNamespace(charges=(1,), centers=np.zeros((1,3)))
+        mesh, count = evaluator._outer_density(data,g,.001,f,["Li"])
+        self.assertEqual(count, 1)
+        self.assertGreater(mesh[10,10,10],.001)
+        self.assertEqual(data[10,10,10],0)
+        self.assertEqual(mesh[16,10,10],0)
+        self.assertIs(evaluator._outer_density(data,g,.001,f,["H"])[0],data)
+        data[10:,10,10] = 0
+        self.assertIs(evaluator._outer_density(data,g,.001,f,["Li"])[0],data)
+
+    def test_measured_stages_and_native_callback_do_not_change_the_field(self):
+        from .field_cache import cache
+        from concurrent.futures import CancelledError
+        cache.clear()
+        self.addCleanup(cache.clear)
+        reports = []
+        m = self.wave
+        result = evaluator.build(m.symbols, m.coords, "coarse", self.req,
+                                 progress=lambda p, s: reports.append((p, s)))
+        self.assertGreaterEqual(len({s for _,s in reports}), 6)
+        percents = [p for p,_ in reports]
+        self.assertEqual(percents, sorted(percents))
+        self.assertGreaterEqual(percents[-1], 95.)
+        self.assertLess(max(percents), 100.)
+        field = result["molden_calc"].field
+        pts = result["vertices"]/BOHR
+        np.testing.assert_allclose(field.esp(pts), result["esp_values"], atol=1e-12)
+        if hasattr(field.api, "ov_field_esp_progress"):
+            def stop(_fraction):
+                raise CancelledError()
+            with self.assertRaises(CancelledError):
+                field.grid(np.array([-5.]*3), .1, (128,128,128), progress=stop)
+
+    def test_cartesian_p_density_has_the_exact_nodal_plane(self):
+        # The maximum order of the previous Hermite expansion is one
+        # smaller. A stray coefficient there contaminates translated centres.
+        self.source.write_text(
+            "[Molden Format]\n[Atoms] AU\nH 1 1 2.5 -1.25 3.125\n"
+            "[GTO]\n1 0\np 1 1.0\n0.65 1.0\n[MO]\n"
+            "Sym= 1\nEne= -0.5\nSpin= Alpha\nOccup= 1\n1 1\n2 0\n3 0\n")
+        center = np.array([2.5, -1.25, 3.125])
+        field = evaluator.inspect_input(self.source, ["H"], center[None]*BOHR, self.req).field
+        grid = field.grid(center - 2, .25, (17,17,17))
+        x, y, z = np.meshgrid(*(np.arange(-8,9)*.25,)*3, indexing="ij")
+        expected = (1.3/np.pi)**1.5 * 2.6*x*x * np.exp(-1.3*(x*x+y*y+z*z))
+        np.testing.assert_allclose(grid, expected, rtol=1.e-6, atol=1.e-9)
+        np.testing.assert_allclose(grid[8], 0., atol=1.e-12)
+
+    def test_effective_charge_blocks_do_not_cross_job_or_search_boundaries(self):
+        from .esp_centers import _last
+        marker = b"CARTESIAN COORDINATES (A.U.)"
+        contents = b"before\n" + marker + bytes((1 << 20) - 8)
+        self.assertEqual(_last(contents, marker), 7)
+        self.assertEqual(_last(contents, marker, start=8), -1)
+        out = self._core_wave()
+        out.write_text(self._out_za() + "\nProgram Version 6.1.1\n")
+        with self.assertRaises(ValueError):
+            evaluator.inspect_input(self.source, ["Li"], np.zeros((1,3)), self.req)

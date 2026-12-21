@@ -699,6 +699,7 @@ class _FragmentGrid(QListWidget):
         self._drag_press_pos: QPoint | None = None
         self._drag_item_key: str | None = None
         self._drop_index: int = -1
+        self._armed = None
 
     def columns(self) -> int:
         return self._columns
@@ -744,15 +745,35 @@ class _FragmentGrid(QListWidget):
                 and event.buttons() & Qt.MouseButton.LeftButton):
             dist = (event.position().toPoint() - self._drag_press_pos).manhattanLength()
             if dist >= QApplication.startDragDistance():
-                self._drag_press_pos = None
+                self._drag_press_pos = self._armed = None
                 self.startDrag(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction)
                 return
         super().mouseMoveEvent(event)
 
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        self._drag_press_pos = None
-        self._drag_item_key = None
+    def mouseReleaseEvent(self, event):
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+        key = item.data(_ROLE_KEY) if item is not None else None
+        click = (event.button() == Qt.LeftButton and self._drag_press_pos is not None
+                 and key and key == self._drag_item_key
+                 and (self._drag_press_pos-pos).manhattanLength() < QApplication.startDragDistance())
+        self._drag_press_pos = self._drag_item_key = None
         super().mouseReleaseEvent(event)
+        if click and self._armed == key and self.currentItem() is item:
+            self._armed = None
+            self.itemActivated.emit(item)
+        else:
+            self._armed = key if click else None
+
+    def mouseDoubleClickEvent(self, event):
+        item = self.itemAt(event.position().toPoint())
+        if item is not None and event.button() == Qt.LeftButton:
+            self._drag_press_pos = self._drag_item_key = self._armed = None
+            self.setCurrentItem(item)
+            event.accept()
+            self.itemActivated.emit(item)
+            return
+        super().mouseDoubleClickEvent(event)
 
     def _compute_drop_index(self, pos: QPoint) -> int:
         """按鼠标落点计算插入位置（0..count，兼顾卡片左右半区与网格间隙）。"""
@@ -941,8 +962,15 @@ class FragmentPickerPopover(Popover):
         btn_close = IconButton(draw_line_icon("close", 15, T.TEXT_2), tr("关闭"), self._header, size=28)
         btn_close.clicked.connect(self.close)
         hdr.addWidget(btn_close)
+        self._header.setAttribute(Qt.WA_NoMousePropagation)
+        self._header.setCursor(Qt.OpenHandCursor)
+        title.setAttribute(Qt.WA_TransparentForMouseEvents)
         self._header.installEventFilter(self)
-        title.installEventFilter(self)
+        self._surface.installEventFilter(self)
+        self.setAttribute(Qt.WA_NoMousePropagation)
+        self._surface.setAttribute(Qt.WA_NoMousePropagation)
+        self._surface.setCursor(Qt.ArrowCursor)
+        self.search_edit.setCursor(Qt.IBeamCursor)
         self.body.addWidget(self._header)
 
         content = QHBoxLayout()
@@ -1167,14 +1195,31 @@ class FragmentPickerPopover(Popover):
     # ── 拖动窗口 ───────────────────────────────────────────────────────
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         et = event.type()
-        if et == event.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+        if obj not in (self._header, self._surface):
+            return super().eventFilter(obj, event)
+        if et == event.Type.MouseButtonPress and event.button() == Qt.LeftButton:
+            if obj is self._surface and event.position().y() > self._header.geometry().bottom() + 6:
+                return False
             self._drag_origin = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            return False
-        if et == event.Type.MouseMove and self._drag_origin is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_origin)
+            obj.grabMouse()
+            self._header.setCursor(Qt.ClosedHandCursor)
+            event.accept()
             return True
-        if et == event.Type.MouseButtonRelease:
+        if et == event.Type.MouseMove and self._drag_origin is not None:
+            point = event.globalPosition().toPoint()
+            area = (QApplication.screenAt(point) or self.screen()).availableGeometry()
+            target = point - self._drag_origin
+            target.setX(max(area.left()-self.width()+110, min(area.right()-110, target.x())))
+            target.setY(max(area.top()-12, min(area.bottom()-54, target.y())))
+            self.move(target)
+            event.accept()
+            return True
+        if et in (event.Type.MouseButtonRelease, event.Type.Hide, event.Type.UngrabMouse) and self._drag_origin is not None:
             self._drag_origin = None
+            if QWidget.mouseGrabber() is obj:
+                obj.releaseMouse()
+            self._header.setCursor(Qt.OpenHandCursor)
+            return et == event.Type.MouseButtonRelease
         return super().eventFilter(obj, event)
 
     # ── 库列表 ─────────────────────────────────────────────────────────
@@ -1327,6 +1372,7 @@ class FragmentPickerPopover(Popover):
         keep = self._current.key if self._current is not None else None
         self.grid.blockSignals(True)
         self.grid.clear()
+        self.grid._armed = None
         target = None
         for entry in entries:
             it = QListWidgetItem(self._icon_for(entry), fragment_name(entry))
@@ -1630,6 +1676,7 @@ class FragmentPickerPopover(Popover):
             return
         if not force and self._current is not None and entry.key == self._current.key and self._struct is not None:
             return
+        self.grid._armed = None
         self._current = entry
         self.name_lbl.setText(fragment_name(entry))
         self._sync_fav_button()

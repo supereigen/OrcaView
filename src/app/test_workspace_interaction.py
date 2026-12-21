@@ -745,7 +745,7 @@ class WorkspaceInteractionTest(unittest.TestCase):
             self.assertEqual(i18n.get_language(), code)
             self.assertIn(label, pal.parameters.pick.toolTip())
             self.assertIn(label, button.toolTip())
-            self.assertIn("Click to place" if code == "en_US" else "单击放置", w.lbl_status.text())
+            self.assertIn("Replace a heavy atom" if code == "en_US" else "单击重原子替换", w.lbl_status.text())
             self.assertTrue(button.isChecked())
             self.assertEqual(before, (vc.struct.to_xyz(), button.icon().cacheKey(), pal.pos()))
             self.assertIs(vc, w._editor_vc)
@@ -856,6 +856,14 @@ class WorkspaceInteractionTest(unittest.TestCase):
         self.assertEqual(editor.struct.to_xyz(), before)
         self.assertEqual(editor._place_mode, "element")
         with patch.object(editor, "_place_element_at") as place:
+            # On first use the chooser itself covers the centre of the canvas.
+            chooser = getattr(w, "_toolbar_chooser", None)
+            if chooser is not None:
+                covered = native.mapFromGlobal(chooser.frameGeometry().center())
+                QTest.mouseClick(native, Qt.LeftButton, Qt.NoModifier, covered)
+                place.assert_not_called()
+                chooser.reject()
+                self.app.processEvents()
             QTest.mouseClick(native, Qt.LeftButton, Qt.NoModifier, native.rect().center())
             place.assert_called_once()
 

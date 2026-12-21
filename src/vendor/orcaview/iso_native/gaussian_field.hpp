@@ -24,6 +24,26 @@
 
 namespace ovfield {
 using Check = int (*)();
+using Tracked = int (*)(double);
+
+// Only the caller of the synchronous API may enter Python. Pool workers
+// account for completed units in an atomic counter, never claimed work.
+struct Observer {
+    Check cancel = nullptr;
+    Tracked progress = nullptr;
+    double base = 0., scale = 1.;
+    Observer(Check fn) : cancel(fn) {}
+    Observer(Tracked fn) : progress(fn) {}
+    bool operator()(double fraction = 0.) const {
+        return progress ? progress(base + scale*fraction) != 0 : cancel() != 0;
+    }
+    Observer interval(double lo, double hi) const {
+        auto result = *this;
+        result.base += scale*lo;
+        result.scale *= hi-lo;
+        return result;
+    }
+};
 constexpr int L = 8;  // two g shells
 constexpr double pi = 3.14159265358979323846;
 constexpr int size(int l) { return (l+1)*(l+2)*(l+3)/6; }
@@ -164,8 +184,11 @@ struct Axis {
         for (int i=0;i<=a;++i) for (int j=0;j<=b;++j) {
             if (!i && !j) continue;
             auto& prev = i?e[i-1][j]:e[i][j-1];
+            // The preceding Hermite polynomial has degree i+j-1.
+            // Its next coefficient at k=i+j-1 is exactly zero, not stack data.
             for(int k=0;k<=i+j;++k)
-                e[i][j][k]=(k<i+j?(i?x:y)*prev[k]:0.)+(k?h*prev[k-1]:0.)+(k+1<i+j?(k+1)*prev[k+1]:0.);
+                e[i][j][k]=(k<i+j?(i?x:y)*prev[k]:0.)+(k?h*prev[k-1]:0.)
+                           +(k+1<i+j?(k+1)*prev[k+1]:0.);
         }
     }
 };
@@ -212,13 +235,14 @@ inline void classify(Model& m,const double *a,int atom) {
     bin.moment.p=66./bin.cutoff2;
 }
 inline bool prepare(Model& m, int ns,const Shell* sh, int nao,const double* d,
-                    const double* centers,const double* prim,const Powers* powers,Check check) {
+                    const double* centers,const double* prim,const Powers* powers,Observer check) {
     std::vector<int> start{0};
     for(int i=1;i<ns;++i) if(sh[i].atom!=sh[i-1].atom) start.push_back(i);
     start.push_back(ns);
     m.roots.resize(start.size()-1);
     for (int ai=0;ai+1<(int)start.size();++ai) for(int bi=0;bi<=ai;++bi) {
-        if(check()) return false;
+        if ((bi % 32 == 0) && check((double(ai)*(ai+1)+2.*bi) /
+                                    (double(start.size()-1)*start.size()))) return false;
         const double *a=centers+3*sh[start[ai]].atom, *b=centers+3*sh[start[bi]].atom;
         Vec ab={a[0]-b[0],a[1]-b[1],a[2]-b[2]};
         double r2=length2(ab);
@@ -302,20 +326,24 @@ struct Boys {
         }
     }
 };
-template<class F> bool parallel(int n,int batch,Check check,F func) {
-    std::atomic<int> index{0}, done{0};
+template<class F> bool parallel(int n,int batch,Observer check,F func) {
+    std::atomic<int> index{0}, done{0}, completed{0};
     std::atomic<bool> cancel{false},failed{false};
     auto run=[&](){
         try {
             while(!cancel) {
                 int i=index.fetch_add(batch,std::memory_order_relaxed);
                 if(i>=n) break;
-                func(i,std::min(n,i+batch),cancel);
+                const int end = std::min(n,i+batch);
+                func(i,end,cancel);
+                if (check.progress) completed.fetch_add(end-i,std::memory_order_relaxed);
             }
         } catch(...) {failed=true;cancel=true;}
         ++done;
     };
-    int threads=std::min({int(std::max(1u,std::thread::hardware_concurrency())),24,(n+batch-1)/batch});
+    // Keep a logical processor available for the GUI and progress dispatcher.
+    const int cores=int(std::thread::hardware_concurrency());
+    int threads=std::min({std::max(1,cores-1),24,(n+batch-1)/batch});
 #ifdef OV_USE_AVX2
     // Use the OS pool so independent windows can close without DLL-owned
     // worker thread destructors running under the loader lock.
@@ -325,7 +353,7 @@ template<class F> bool parallel(int n,int batch,Check check,F func) {
     if(work) {
         for (int i=0;i<threads;++i) SubmitThreadpoolWork(work);
         while(done<threads) {
-            if (check()) cancel=true;
+            if (check(double(completed.load(std::memory_order_relaxed))/n)) cancel=true;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         WaitForThreadpoolWorkCallbacks(work,FALSE);
@@ -338,7 +366,7 @@ template<class F> bool parallel(int n,int batch,Check check,F func) {
     try { for(int i=0;i<threads;++i) pool.emplace_back(run); }
     catch(...) {failed=true;cancel=true;}
     while(done<(int)pool.size()) {
-        if (check()) cancel=true;
+        if (check(double(completed.load(std::memory_order_relaxed))/n)) cancel=true;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     for(auto& w:pool) w.join();
@@ -346,7 +374,7 @@ template<class F> bool parallel(int n,int batch,Check check,F func) {
     return !cancel;
 }
 
-inline bool electrostatic(const Model& m,int n,const double* pts,double* out,Check check) {
+inline bool electrostatic(const Model& m,int n,const double* pts,double* out,Observer check) {
     static const Boys boys;
     return parallel(n,128,check,[&](int begin,int end,const std::atomic<bool>& cancel){
 #ifdef OV_USE_AVX2
@@ -412,7 +440,7 @@ inline void axis_exp(double *values,int i,int end,double offset,double step,doub
 // A halo covers the six-point interpolation stencil and central differences.
 struct Strip {int lo,hi;};
 inline std::vector<Strip> support(const Model& m,const int* shape,const double* origin,
-                                  double step,double level,Check check) {
+                                  double step,double level,Observer check) {
     constexpr int tile=8;
     int n[3];for(int k=0;k<3;++k) n[k]=(shape[k]+tile-1)/tile;
     const double unit=step*tile;
@@ -422,7 +450,7 @@ inline std::vector<Strip> support(const Model& m,const int* shape,const double* 
     std::vector<double> v[3];
     for(int k=0;k<3;++k) v[k].resize(n[k]);
     for(size_t i=0;i<m.products.size();++i) {
-        if(!(i%1024) && check()) return {};
+        if(!(i%1024) && check(double(i)/m.products.size())) return {};
         auto& b=m.products[i];
         double amp=m.amplitude[i];
         if(amp<tail) continue;
@@ -458,11 +486,12 @@ inline std::vector<Strip> support(const Model& m,const int* shape,const double* 
 }
 
 inline bool grid(const Model& m,const int* shape,const double* origin,double step,
-                 double* out,Check check,double level=0.) {
-    const auto strips=support(m,shape,origin,step,level,check);
-    if(check()) return false;
+                 double* out,Observer check,double level=0.) {
+    const double band=level>0. ? .17 : 0.;
+    const auto strips=support(m,shape,origin,step,level,check.interval(0.,band));
+    if(check(band)) return false;
     const int nx=shape[0],ny=shape[1],nz=shape[2];
-    return parallel(nx,4,check,[&](int begin,int end,const std::atomic<bool>& cancel){
+    return parallel(nx,4,check.interval(band,1.),[&](int begin,int end,const std::atomic<bool>& cancel){
         std::vector<double> ez(nz), dz(nz), ey(ny);
         for(size_t j=0;j<m.products.size();++j) {
             if(!(j%64) && cancel) return;
@@ -538,9 +567,9 @@ inline bool grid(const Model& m,const int* shape,const double* origin,double ste
 }
 } // namespace ovfield
 
-OV_ISO_EXPORT void* ov_field_new(int ns,const ovfield::Shell* sh,int nao,const double* d,
+static void* create_field(int ns,const ovfield::Shell* sh,int nao,const double* d,
         const double* centers,const double* prim,const ovfield::Powers* powers,
-        double* count,ovfield::Check check) noexcept {
+        double* count,ovfield::Observer check) noexcept {
     try {
         auto m=std::make_unique<ovfield::Model>();
         if(!ovfield::prepare(*m,ns,sh,nao,d,centers,prim,powers,check)) return nullptr;
@@ -548,6 +577,16 @@ OV_ISO_EXPORT void* ov_field_new(int ns,const ovfield::Shell* sh,int nao,const d
         *count=m->electrons;
         return m.release();
     } catch(...) {return nullptr;}
+}
+OV_ISO_EXPORT void* ov_field_new(int ns,const ovfield::Shell* sh,int nao,const double* d,
+        const double* centers,const double* prim,const ovfield::Powers* powers,
+        double* count,ovfield::Check check) noexcept {
+    return create_field(ns,sh,nao,d,centers,prim,powers,count,check);
+}
+OV_ISO_EXPORT void* ov_field_new_progress(int ns,const ovfield::Shell* sh,int nao,const double* d,
+        const double* centers,const double* prim,const ovfield::Powers* powers,
+        double* count,ovfield::Tracked check) noexcept {
+    return create_field(ns,sh,nao,d,centers,prim,powers,count,check);
 }
 OV_ISO_EXPORT void ov_field_free(ovfield::Model* m) noexcept { delete m; }
 OV_ISO_EXPORT int ov_field_grid(const ovfield::Model* m,const int* shape,const double* origin,
@@ -560,6 +599,15 @@ OV_ISO_EXPORT int ov_field_band(const ovfield::Model* m,const int* shape,const d
 }
 OV_ISO_EXPORT int ov_field_esp(const ovfield::Model* m,int n,const double* pts,
         double* out,ovfield::Check check) noexcept {
+    try {return ovfield::electrostatic(*m,n,pts,out,check);} catch(...){return 0;}
+}
+
+OV_ISO_EXPORT int ov_field_grid_progress(const ovfield::Model* m,const int* shape,const double* origin,
+        double step,double* out,ovfield::Tracked check,double level) noexcept {
+    try {return ovfield::grid(*m,shape,origin,step,out,check,level);} catch(...){return 0;}
+}
+OV_ISO_EXPORT int ov_field_esp_progress(const ovfield::Model* m,int n,const double* pts,
+        double* out,ovfield::Tracked check) noexcept {
     try {return ovfield::electrostatic(*m,n,pts,out,check);} catch(...){return 0;}
 }
 

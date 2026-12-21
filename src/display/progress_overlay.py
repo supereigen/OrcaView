@@ -50,6 +50,7 @@ class LoadingProgressOverlay(QWidget):
         super().__init__(parent)
         self._started = None
         self._task = None
+        self._finishing = False
         self._target = self._shown = 0
         self._updated = 0.
         self._area = QRect()
@@ -126,7 +127,7 @@ class LoadingProgressOverlay(QWidget):
     def show_progress(self, percent: int | None, stage: str = "", *, title: str | None = None,
                       opaque: bool | None = None, rect=None, task=None, immediate=False):
         now = time.monotonic()
-        new = self._started is None or task != self._task
+        new = self._started is None or task != self._task or self._finishing
         if new:
             self.hide()
             self._started = self._updated = now
@@ -137,17 +138,19 @@ class LoadingProgressOverlay(QWidget):
             self.lbl_elapsed.clear()
             self.cancel.setText(tr("取消加载并关闭标签页"))
             self._task = task
-            self._timer.start()
+            self._finishing = False
+            self._timer.start(24 if self.compact else 40)
         if opaque is not None:
             self.set_opaque(opaque)
         self.lbl_title.setText(title or tr("正在载入文件…"))
-        if stage or new:
+        if new or (stage and stage != self._last_stage):
+            self._last_stage = stage
             self.lbl_stage.setText(stage_text(stage))
         self.lbl_stage.setVisible(bool(self.lbl_stage.text()) and self.lbl_title.text() != self.lbl_stage.text())
         # Negative values mean that the source has no quantitative estimate. They
         # must never switch Qt to its repeating busy animation or reset the bar.
         if percent is not None and percent >= 0:
-            target = min(94., float(percent))
+            target = min(98. if self.compact else 94., float(percent))
             if target > self._target:
                 self._target = target
                 if target > self._shown:
@@ -173,17 +176,47 @@ class LoadingProgressOverlay(QWidget):
         if self.isHidden() and elapsed < self.DELAY:
             return
         self.lbl_elapsed.setText(tr("已用 {time}", time=f"{int(elapsed)//60:02d}:{int(elapsed)%60:02d}"))
+        if self._finishing:
+            if self._shown >= 100.:
+                self.hide_progress()
+                return
+            # Only an explicit, successful result unlocks the last two percent.
+            # Keep the view interactive while the small hint catches up.
+            gap = 100. - self._shown
+            self._shown += min(gap, self._finish_step, max(.8, gap*.4))
+            self.bar.setValue(round(self._shown * 100))
+            return
         wait = now - self._updated - (self.STALL if self._target else 0.)
         goal = max(self._target, estimated_fill(self._estimate_from, wait))
+        if self.compact:
+            # For a long opaque phase allow a little movement, but reserve
+            # the following measured phases. Never let elapsed time outrun them.
+            if self._target > 0:
+                goal = min(goal, self._target + 4.)
+            else:
+                goal = 2. + 91. * elapsed / (elapsed + 5.)
         remaining = max(0., goal - self._shown)
-        self._shown += min(remaining, 1.4, .08 + remaining * .10)
+        if self.compact:
+            self._shown += min(remaining, 3.5, .12 + remaining * .19)
+        else:
+            self._shown += min(remaining, 1.4, .08 + remaining * .10)
         self.bar.setValue(round(self._shown * 100))
         if self.isHidden():
             self.place(self._area)
             self.show()
             self.raise_()
 
+    def finish_progress(self):
+        if self._started is None or self.isHidden():
+            self.hide_progress()
+            return
+        if not self._finishing:
+            self._finishing = True
+            self._finish_step = min(6., max(.8, (100. - self._shown)/9))
+            self._timer.start(16)
+
     def hide_progress(self):
+        self._finishing = False
         self._started = self._task = None
         self._timer.stop()
         self.hide()

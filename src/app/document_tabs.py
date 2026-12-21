@@ -74,7 +74,7 @@ class DocumentTabsMixin:
         btn = QPushButton("×")
         btn.setFixedSize(16, 16)
         btn.setCursor(Qt.PointingHandCursor)
-        btn.setToolTip("关闭此标签页")
+        btn.setToolTip(tr("关闭此标签页 (Ctrl+W)"))
         btn.setStyleSheet(
             f"QPushButton {{ background: transparent; color: {TXT_DIM}; border: none;"
             " border-radius: 8px; font-size: 12px; font-weight: 600; padding: 0px 0px 1px 0px; }"
@@ -323,6 +323,21 @@ class DocumentTabsMixin:
         # 断开文档字典全部强引用（含 meta / frames / vib_modes / load_result）
         doc.clear()
 
+    def _close_current_tab(self):
+        if not 0 <= self._active < len(self._docs) or getattr(self, "_picking_atoms_active", False):
+            return
+        doc = self._docs[self._active]
+
+        def close_requested():
+            # Do not tear down the GL event receiver inside its own shortcut.
+            if self._doc_by_path(None) is doc and not getattr(self, "_picking_atoms_active", False):
+                self._close_doc(self._active)
+        QTimer.singleShot(0, self, close_requested)
+
+    def _next_document_tab(self):
+        if len(self._docs) > 1 and not getattr(self, "_picking_atoms_active", False):
+            self._tabbar.setCurrentIndex((self._active + 1) % len(self._docs))
+
     def _on_tab_changed(self, idx: int):
         if idx < 0 or idx >= len(self._docs) or idx == self._active:
             return
@@ -367,6 +382,8 @@ class DocumentTabsMixin:
         active = self._doc_by_path(None)
         closing_active = 0 <= idx < len(self._docs) and self._docs[idx] is active
         if closing_active:
+            if getattr(self, "_spectrum_win", None) is not None:
+                self._close_spectrum()
             if getattr(self, "_appearance_dlg", None) is not None:
                 self._appearance_dlg.close()
             self._cancel_morph()

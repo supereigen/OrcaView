@@ -875,6 +875,11 @@ void shade_glass_surface() {
     if ($u_clip_enabled > 0.5 && $v_view_z > $u_clip_z) {
         discard;
     }
+    if ($u_pass_mode > 1.5) {
+        // Depth-only pass. Keep the same clipping plane as the colour pass.
+        gl_FragColor = vec4(0.0);
+        return;
+    }
     if ($u_pass_mode < -0.5) {
         if (gl_FrontFacing) {
             discard;
@@ -1025,6 +1030,7 @@ class GlassSurfaceFilter(Filter):
         self._clip_enabled = 0.0
         self._clip_z = 0.0
         self._pass_mode = float(_pass_mode)
+        self._nearest_only = False
         self._base_order = 5
 
         self._mesh_ref = None
@@ -1104,7 +1110,7 @@ class GlassSurfaceFilter(Filter):
         bf._background = self._background
         bf._clip_enabled = self._clip_enabled
         bf._clip_z = self._clip_z
-        bf._pass_mode = -1.0
+        bf._pass_mode = 2.0 if self._nearest_only else -1.0
         bf.vshader['u_scene_center'] = bf._scene_center
         bf._write_uniforms(bf.fshader)
 
@@ -1262,8 +1268,9 @@ class GlassSurfaceFilter(Filter):
             self._back_filter._normals_cache = arr
             self._back_filter._normals.set_data(arr, convert=False)
 
-    def attach_depth_prepass(self, depth_mesh, *, order: int = 5) -> None:
-        """绑定双遍半透明背面内壳网格（Pass 1: cull_face='front', depth_mask=False，零跨瓣抠洞）。"""
+    def attach_depth_prepass(self, depth_mesh, *, order: int = 5, nearest_only=False) -> None:
+        """A quantitative map blends one visible contour, an orbital uses both shells."""
+        self._nearest_only = nearest_only
         self._depth_mesh_ref = depth_mesh
         if depth_mesh is not None:
             if getattr(depth_mesh, "shading_filter", None) is not None:
@@ -1309,6 +1316,21 @@ class GlassSurfaceFilter(Filter):
                 color_mask=(True, True, True, True),
             )
             # 严禁回落到 order=0 与分子骨架 (order=1) 混排；固定 >=6 并利用硬件深度自然遮挡
+            mesh.order = base_order + 1
+        elif self._nearest_only and depth_mesh is not None:
+            # Record the first surface in front of the opaque skeleton, without
+            # blending. Only its colour may reach the framebuffer on pass two.
+            depth_mesh.set_gl_state(
+                'opaque', depth_test=True, depth_func='less', depth_mask=True,
+                cull_face='back', color_mask=(False, False, False, False),
+            )
+            depth_mesh.order = base_order
+            depth_mesh.visible = bool(mesh.visible)
+            mesh.set_gl_state(
+                'translucent', depth_test=True, depth_func='lequal',
+                depth_mask=False, cull_face='back', blend_func=premul_blend,
+                color_mask=(True, True, True, True),
+            )
             mesh.order = base_order + 1
         else:
             if depth_mesh is not None:
@@ -1433,7 +1455,7 @@ def apply_glass_surface(mesh, camera=None, opacity: float = 0.58,
                         fresnel_power: float | None = None,
                         style: str = "fresnel_glass",
                         explicit_normals: np.ndarray | None = None,
-                        depth_prepass_mesh=None,
+                        depth_prepass_mesh=None, nearest_only=False,
                         order: int = 5) -> GlassSurfaceFilter:
     """给分子表面/轨道等值面应用出版级参数化着色，并按不透明度自动切换双遍半透明/实体 GL 状态。"""
     base_order = max(5, int(order))
@@ -1452,7 +1474,7 @@ def apply_glass_surface(mesh, camera=None, opacity: float = 0.58,
     if explicit_normals is not None:
         f.set_normals_fast(explicit_normals)
     if depth_prepass_mesh is not None:
-        f.attach_depth_prepass(depth_prepass_mesh, order=base_order)
+        f.attach_depth_prepass(depth_prepass_mesh, order=base_order, nearest_only=nearest_only)
     else:
         f._apply_gl_state(order=base_order)
     return f

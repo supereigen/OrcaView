@@ -277,11 +277,14 @@ class OrbitalRenderQueue:
         if not self._closed and seq == self._eval_seq and self._render_busy:
             self._on_progress(pct, stage)
 
-    def _end_progress(self):
+    def _end_progress(self, *, success=False):
         if hasattr(self, "progressFinished"):
-            self.progressFinished.emit()
+            self.progressFinished.emit(success)
         elif getattr(self, "_progress_overlay", None) is not None:
-            self._progress_overlay.hide_progress()
+            if success and self._progress_overlay._task == self._eval_seq:
+                self._progress_overlay.finish_progress()
+            else:
+                self._progress_overlay.hide_progress()
 
     def _show_orbital(self, idx):
         if self._closed or idx != self._current:
@@ -434,7 +437,7 @@ class OrbitalRenderQueue:
                 self._displayed_idx = idx
                 self._present_surfaces(meshes, preview)
                 self.lbl_status.hide()
-            self._end_progress()
+            self._end_progress(success=bool(result) and not err and not preview)
 
         def render():
             with cancellation_scope(lambda: not current()):

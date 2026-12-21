@@ -39,6 +39,7 @@ def preferences(raw=None):
         "sides": {k: sides[k] if sides.get(k) in sides_for(k) else ("bottom" if k == "horizontal" else "left")
                   for k in LAYOUTS},
         "favorites": deepcopy(favorites) if isinstance(favorites, dict) else {},
+        "fragment_bar": deepcopy(raw.get("fragment_bar")) if isinstance(raw.get("fragment_bar"), list) else None,
         "quick_elements": deepcopy(raw.get("quick_elements")) if isinstance(raw.get("quick_elements"), list) else [],
         "quick_fragments": deepcopy(raw["quick_fragments"]) if isinstance(raw.get("quick_fragments"), dict) else {},
     }
@@ -105,6 +106,7 @@ class ToolbarOptions(QWidget):
     """Keep all pending changes inside the dialog until Apply."""
     edit_favorites = Signal()
     edit_elements = Signal()
+    edit_fragments = Signal()
 
     def __init__(self, parent=None, *, first=False):
         super().__init__(parent)
@@ -149,11 +151,14 @@ class ToolbarOptions(QWidget):
             self.customize.clicked.connect(self.edit_favorites.emit)
             self.elements = SecondaryButton(tr("编辑常用元素…"), self)
             self.elements.clicked.connect(self.edit_elements.emit)
-            bar.addWidget(self.reset)
+            self.fragments = SecondaryButton(tr("编辑常用片段…"), self)
+            self.fragments.clicked.connect(self.edit_fragments.emit)
             bar.addWidget(self.elements)
+            bar.addWidget(self.fragments)
             bar.addWidget(self.customize)
             bar.addStretch()
             box.addLayout(bar)
+            box.addWidget(self.reset, 0, Qt.AlignLeft)
         self.set_value(preferences())
 
     def set_value(self, raw):

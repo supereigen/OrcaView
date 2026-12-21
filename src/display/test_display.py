@@ -74,6 +74,41 @@ class DisplayTests(unittest.TestCase):
         ov.hide_progress()
         self.assertFalse(ov._timer.isActive())
 
+    def test_compact_progress_finishes_smoothly_and_ignores_stale_completions(self):
+        _ensure_app()
+        hint = display.LoadingProgressOverlay(compact=True)
+        self.addCleanup(hint.close)
+        hint.show_progress(2, "A", task=10)
+        hint.finish_progress()
+        self.assertTrue(hint.isHidden())
+        hint.show_progress(20, "B", task=11)
+        hint._started -= .4
+        hint._tick()
+        self.assertFalse(hint.isHidden())
+        values = [hint.bar.value()]
+        for pct in (23, 25, 45, 85, 43, 70, 100):
+            hint.show_progress(pct, "B", task=11)
+            hint._tick()
+            values.append(hint.bar.value())
+            self.assertLess(values[-1], hint.bar.maximum())
+        hint.finish_progress()
+        for _ in range(30):
+            hint._tick()
+            values.append(hint.bar.value())
+        self.assertTrue(hint.isHidden())
+        self.assertEqual(hint.bar.maximum(), values[-1])
+        self.assertEqual(values, sorted(values))
+        self.assertLessEqual(max(b-a for a,b in zip(values,values[1:])), 601)
+        hint.show_progress(2, "C", task=12)
+        hint._started -= .4
+        hint._tick()
+        hint.finish_progress()
+        hint.show_progress(2, "D", task=13)
+        self.assertFalse(hint._finishing)
+        self.assertEqual(hint._task, 13)
+        hint.hide_progress()
+        self.assertTrue(hint.isHidden())
+
     def test_linear_progress_unknown_duration_and_result_panel(self):
         from unittest.mock import patch
         _ensure_app()
@@ -152,7 +187,7 @@ class DisplayTests(unittest.TestCase):
         sb._result_buttons["bond_orders"].click()
         self.assertEqual(emitted, ["result_vib", "result_bond_orders"])
         self.assertFalse(sb._result_buttons["orbitals"].isEnabled())
-        self.assertEqual(len(sb._result_buttons), 11)
+        self.assertEqual(len(sb._result_buttons), 12)
 
         rp = display.PriorityResultPanel()
         rp.set_available_tabs([
@@ -243,8 +278,11 @@ class DisplayTests(unittest.TestCase):
         buttons = [w for w in row_widgets if w not in dividers]
         self.assertEqual(buttons, [sb.button_widget(key) for key in sb._buttons])
         self.assertIsNone(sb.button_widget("unknown"))
-        self.assertTrue(all(w.size() == QSize(36, 36) and w.iconSize() == QSize(20, 20)
-                            for w in buttons))
+        for button in buttons:
+            size = 22 if button.act_id in ("mol_info","editor","job_submit","surfaces") else 20
+            self.assertEqual(button.size(), QSize(36, 36))
+            self.assertEqual(button.iconSize(), QSize(size, size))
+            self.assertFalse(button.icon().isNull())
         self.assertEqual([w.toolTip() for w in buttons], [
             "基本信息", "保存结构 (Ctrl+S)", "分子编辑", "原子群", "点群与对称性",
             "计算结果", "创建输入文件", "作业监控", "分子表面",

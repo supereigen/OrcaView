@@ -13,7 +13,7 @@ from __future__ import annotations
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDoubleSpinBox, QFrame, QHBoxLayout, QHeaderView, QLabel,
+    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QSlider, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -96,13 +96,18 @@ class _SqueezeTable(ValueTable):
         self._redistribute()
 
     def refresh_natural_widths(self, min_w: int = 40, max_w: int = 170):
-        """按当前内容（含表头）重算最合适的自然列宽，带 padding 与上下限。"""
-        self.resizeColumnsToContents()
-        nat = []
-        for i in range(self.columnCount()):
-            w = self.columnWidth(i)
-            nat.append(max(min_w, min(max_w, w + 16)))
-        self._natural = nat
+        # Hidden sections report a width of zero; visible ones may still
+        # include spare width from the previous language. Measure independently.
+        head = self.horizontalHeader().fontMetrics()
+        body = self.fontMetrics()
+        digits = max(4, len(str(self.rowCount())))
+        samples = ("0"*digits, "-0000.0", "00000.0", "+0.00")
+        self._natural = []
+        for i, value in enumerate(samples):
+            label = self.horizontalHeaderItem(i).text().splitlines()
+            width = max(head.horizontalAdvance(t) for t in label) + 28
+            width = max(width, body.horizontalAdvance(value) + 25)
+            self._natural.append(max(min_w, min(max_w, width)))
         self._redistribute()
 
     def _redistribute(self):
@@ -128,6 +133,7 @@ class VibrationPanel(QWidget):
 
     stateChanged = Signal()
     saveRequested = Signal()
+    inputRequested = Signal()
     jumpLastFrameRequested = Signal()
     vectorsVisibilityChanged = Signal(bool)
     currentModeChanged = Signal()
@@ -141,6 +147,8 @@ class VibrationPanel(QWidget):
         self.offsets: dict[int, float] = {}       # 用户手调固定叠加的偏移 {mode: Å}
         self._preview_mode: int | None = None     # 当前点击播放预览的单模式（不污染 offsets）
         self._preview_amp: float = 0.35
+        self._draft: float | None = None
+        self._manual_pause = False
         self._freq_scale: float = 1.0
         self._max_ir: float = 0.0
         self._motion_available = True
@@ -172,7 +180,7 @@ class VibrationPanel(QWidget):
         hdr.setSectionResizeMode(QHeaderView.Interactive)
         hdr.setStretchLastSection(False)
         hdr.setMinimumSectionSize(24)
-        hdr.setSectionsClickable(False)
+        self.list.enable_header_sort()
         hdr.setFixedHeight(34)   # 表头两行（数值 + 单位）放得下
         for i, nw in enumerate(_NATURAL_WIDTHS):
             self.list.setColumnWidth(i, nw)
@@ -211,16 +219,24 @@ class VibrationPanel(QWidget):
         hint_row = QHBoxLayout()
         hint_row.setContentsMargins(0, 0, 0, 0)
         hint_row.setSpacing(6)
-        self.hint = QLabel(tr("可以叠加"))
+        self.play_mode = QComboBox()
+        self.play_mode.addItem(tr("独立振动"), False)
+        self.play_mode.addItem(tr("叠加偏移"), True)
+        self.play_mode.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.play_mode.setToolTip(tr("独立振动以平衡结构为中心。叠加偏移以已设定的结构为中心。"))
+        self.play_mode.currentIndexChanged.connect(lambda _: self._emit())
+        hint_row.addWidget(self.play_mode)
+        self.hint = QLabel(tr("请切到末帧后播放或编辑振动位移"))
         self.hint.setFont(caption_font)
-        self.hint.setStyleSheet(f"color: {DIM}; background: transparent;")
         self.hint.setWordWrap(True)
+        self.hint.hide()
         hint_row.addWidget(self.hint, 1)
         self.lbl_info = QLabel("")
         self.lbl_info.setFont(caption_font)
         self.lbl_info.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.lbl_info.setStyleSheet(f"color: {DIM}; background: transparent;")
-        hint_row.addWidget(self.lbl_info)
+        self.lbl_info.setWordWrap(True)
+        hint_row.addWidget(self.lbl_info, 1)
         control_layout.addLayout(hint_row)
 
         row = QHBoxLayout()
@@ -233,7 +249,9 @@ class VibrationPanel(QWidget):
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setRange(-200, 200)     # -2.00 … +2.00 Å
         self.slider.setValue(0)
+        self.slider.sliderPressed.connect(self._begin_preview)
         self.slider.valueChanged.connect(self._on_slider)
+        self.slider.setToolTip(tr("拖动仅预览，单击“设定偏移”后保留。"))
         row.addWidget(self.slider, 1)
         self.spin = QDoubleSpinBox()
         self.spin.setFont(body_font)
@@ -244,6 +262,8 @@ class VibrationPanel(QWidget):
         self.spin.setSuffix(" Å")
         self.spin.setFixedWidth(86)
         self.spin.setFixedHeight(T.CONTROL_H)
+        self.spin.setKeyboardTracking(False)
+        self.spin.setToolTip(self.slider.toolTip())
         self.spin.valueChanged.connect(self._on_spin)
         row.addWidget(self.spin)
         control_layout.addLayout(row)
@@ -259,10 +279,22 @@ class VibrationPanel(QWidget):
         self.btn_reset.clicked.connect(lambda: self.reset_offsets())
         btns.addWidget(self.btn_reset, 1)
 
-        self.btn_save = PrimaryButton(tr("保存结构"))
-        self.btn_save.clicked.connect(self.saveRequested.emit)
-        btns.addWidget(self.btn_save, 1)
+        self.btn_commit = PrimaryButton(tr("设定偏移"))
+        self.btn_commit.setToolTip(tr("保留当前模式的偏移。设为零可移除此项。"))
+        self.btn_commit.clicked.connect(self.commit_offset)
+        btns.addWidget(self.btn_commit, 1)
         control_layout.addLayout(btns)
+
+        output_row = QHBoxLayout()
+        output_row.setSpacing(6)
+        self.btn_save = SecondaryButton(tr("保存结构"))
+        self.btn_input = SecondaryButton(tr("转到输入文件"))
+        for btn in (self.btn_save, self.btn_input):
+            btn.setToolTip(tr("使用已设定偏移的结构，忽略临时预览。"))
+            output_row.addWidget(btn, 1)
+        self.btn_save.clicked.connect(lambda: self._handoff(self.saveRequested))
+        self.btn_input.clicked.connect(lambda: self._handoff(self.inputRequested))
+        control_layout.addLayout(output_row)
 
         # 3. 底部参数与关联分析卡片（三维显示选项 + 频率校正与热力学/红外入口）
         self.params_card = QFrame(self)
@@ -275,29 +307,29 @@ class VibrationPanel(QWidget):
         pc.setContentsMargins(10, 9, 10, 9)
         pc.setSpacing(8)
 
-        disp_row = QHBoxLayout()
+        disp_row = self._vector_grid = QGridLayout()
         disp_row.setContentsMargins(0, 0, 0, 0)
         disp_row.setSpacing(10)
-        self.chk_vectors = QCheckBox(tr("矢量箭头"))
+        self.chk_vectors = QCheckBox(tr("位移矢量"))
         self.chk_vectors.setFont(body_font)
         self.chk_vectors.setChecked(True)
-        self.chk_vectors.setToolTip(tr("在原子上显示当前简正模式的三维位移矢量箭头，随振动动画同步移动"))
+        self.chk_vectors.setToolTip(tr("显示当前简正模式中各原子的位移矢量，随振动动画同步变化。"))
         self.chk_vectors.setStyleSheet(chk_style)
         self.chk_vectors.toggled.connect(self._on_vectors_toggled)
-        disp_row.addWidget(self.chk_vectors)
+        disp_row.addWidget(self.chk_vectors, 0, 0)
 
         self.chk_pin = QCheckBox(tr("叠加显示"))
         self.chk_pin.setFont(body_font)
         self.chk_pin.setChecked(False)
         self.chk_pin.setToolTip(tr("切换分析页时保留振动位移与箭头"))
         self.chk_pin.setStyleSheet(chk_style)
-        disp_row.addWidget(self.chk_pin)
+        disp_row.addWidget(self.chk_pin, 0, 1)
 
-        disp_row.addStretch(1)
+        disp_row.setColumnStretch(2, 1)
         self.lbl_arrow = QLabel(tr("长度"))
         self.lbl_arrow.setFont(body_font)
         self.lbl_arrow.setStyleSheet(lbl_style)
-        disp_row.addWidget(self.lbl_arrow)
+        disp_row.addWidget(self.lbl_arrow, 0, 3)
         self.spin_arrow = QDoubleSpinBox()
         self.spin_arrow.setFont(body_font)
         self.spin_arrow.setRange(0.3, 4.0)
@@ -309,7 +341,8 @@ class VibrationPanel(QWidget):
         self.spin_arrow.setFixedHeight(T.CONTROL_H)
         self.spin_arrow.setToolTip(tr("位移箭头的长度倍率"))
         self.spin_arrow.valueChanged.connect(lambda val: self.arrowScaleChanged.emit(float(val)))
-        disp_row.addWidget(self.spin_arrow)
+        disp_row.addWidget(self.spin_arrow, 0, 4)
+        self._vector_layout = None
         pc.addLayout(disp_row)
 
         sep = QFrame(self.params_card)
@@ -359,18 +392,36 @@ class VibrationPanel(QWidget):
 
         v.addWidget(self.params_card)
 
+    def _fit_vector_controls(self):
+        grid = self._vector_grid
+        controls = (self.chk_vectors, self.chk_pin, self.lbl_arrow, self.spin_arrow)
+        required = sum(w.sizeHint().width() if w is not self.spin_arrow else w.width() for w in controls)
+        narrow = self.width() < required + 4*grid.horizontalSpacing() + 50
+        if self._vector_layout is narrow:
+            return
+        self._vector_layout = narrow
+        grid.removeWidget(self.chk_pin)
+        if narrow:
+            grid.addWidget(self.chk_pin, 1, 0, 1, 5)
+        else:
+            grid.addWidget(self.chk_pin, 0, 1)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.controls.setVisible(True)
+        self._fit_vector_controls()
 
     def on_language_changed(self) -> None:
         """语言切换：刷新带状态 / 参数的动态文本（静态文本由 attach_retranslator 统一重译）。"""
         self.btn_play.setText(tr("暂停") if self.btn_play.isChecked() else tr("播放"))
-        self.hint.setText(tr("可以叠加") if self._motion_available else tr("请切到末帧后播放或编辑振动位移"))
+        self.play_mode.setItemText(0, tr("独立振动"))
+        self.play_mode.setItemText(1, tr("叠加偏移"))
         if hasattr(self, "_last_stats"):
             self.set_stats(*self._last_stats)
         self.list.setHorizontalHeaderLabels([tr(label) for label in _HEADERS])
         self.list.invalidate()
+        self.list.refresh_natural_widths()
+        self._fit_vector_controls()
 
     def has_thermo_context(self) -> bool:
         return bool(self._thermo_ctx)
@@ -386,12 +437,16 @@ class VibrationPanel(QWidget):
             default=0.0,
         )
         self.offsets.clear()
-        self._preview_mode = None
+        self._preview_mode = self._draft = None
+        self._manual_pause = False
+        self.btn_play.setChecked(False)
+        self.btn_play.setText(tr("播放"))
         self.list.setUpdatesEnabled(False)
         prev_block = self.list.blockSignals(True)
         try:
             self._color_enabled = is_enabled()
-            self.list.replace_rows(len(modes), self._mode_items)
+            self.list.replace_rows(len(modes), self._mode_items, self._sort_value)
+            self.list.reset_sort()
             self.list.set_offset_visible(False)
         finally:
             self.list.blockSignals(prev_block)
@@ -412,7 +467,7 @@ class VibrationPanel(QWidget):
 
     def _scroll_to_row(self, row: int):
         if 0 <= row < self.list.rowCount():
-            self.list.scrollTo(self.list.model().index(row, 0), QAbstractItemView.PositionAtCenter)
+            self.list.scrollTo(self.list.model().index(self.list.view_row(row), 0), QAbstractItemView.PositionAtCenter)
 
     def _mode_cell(self, m: Mode) -> str:
         return str(m.index)
@@ -500,6 +555,16 @@ class VibrationPanel(QWidget):
         off = self.offsets.get(m.index, 0.0)
         return f"{off:+.2f}" if abs(off) > 1e-9 else ""
 
+    def _sort_value(self, source, column):
+        mode = self.modes[source]
+        if column == 0:
+            return mode.index
+        if column == 1:
+            return 0. if mode.is_transrot else mode.freq * self._freq_scale
+        if column == 2:
+            return None if mode.is_transrot or mode.imaginary else mode.intensity
+        return self.offsets.get(mode.index)
+
     def _mode_items(self, row: int):
         m = self.modes[row]
         off = self.offsets.get(m.index, 0.0)
@@ -561,8 +626,8 @@ class VibrationPanel(QWidget):
         return bool(self.chk_pin.isChecked())
 
     def current_index(self) -> int | None:
-        row = self.list.currentRow()
-        return row if 0 <= row < len(self.modes) else None
+        source = self.list.source_row(self.list.currentRow())
+        return source if 0 <= source < len(self.modes) else None
 
     def current_mode(self) -> Mode | None:
         row = self.current_index()
@@ -572,19 +637,61 @@ class VibrationPanel(QWidget):
         """按 ORCA mode 号选中（Raman 表联动用）。"""
         for row, m in enumerate(self.modes):
             if m.index == mode_number:
-                self.list.setCurrentCell(row, 0)
-                self._preview_row(row)
+                view = self.list.view_row(row)
+                self.list.setCurrentCell(view, 0)
+                self._preview_row(view)
                 return True
         return False
 
     def state(self) -> dict:
-        eff = dict(self.offsets)
-        # 点击某模式播放预览时：若用户未手调该模式偏移，则仅在播放态临时预览它（不污染其他模式）
-        if (self.btn_play.isChecked() and self._preview_mode is not None
-                and self._preview_mode not in eff):
-            eff[self._preview_mode] = self._preview_amp
-        return {"offsets": eff,
-                "playing": bool(self.btn_play.isChecked())}
+        playing = self.btn_play.isChecked()
+        static = dict(self.offsets) if not playing or self.play_mode.currentData() else {}
+        current = self.current_mode()
+        if not playing and self._draft is not None and current and current.can_animate:
+            # Preview replaces the selected offset, never adds it a second time.
+            static[current.index] = self._draft
+        return {"offsets": static, "playing": playing,
+                "mode": self._preview_mode if playing else None,
+                "amplitude": self._preview_amp}
+
+    def _begin_preview(self):
+        if self._suspend:
+            return
+        self._manual_pause = True
+        self._preview_mode = None
+        if self.btn_play.isChecked():
+            self.set_playing(False)
+            self._emit()
+
+    def commit_offset(self):
+        mode = self.current_mode()
+        if mode is None or not mode.can_animate or not self._ensure_motion_ready():
+            return
+        self._begin_preview()
+        value = self.spin.value()
+        if abs(value) < 1.e-9:
+            self.offsets.pop(mode.index, None)
+        else:
+            self.offsets[mode.index] = value
+        self._draft = None
+        if not self.offsets and self.list.horizontalHeader().sortIndicatorSection() == _OFFSET_COL:
+            self.list.reset_sort()
+        self.list.set_offset_visible(bool(self.offsets))
+        self._refresh_row(self.list.currentRow())
+        self.list.resort(_OFFSET_COL)
+        self.btn_commit.setEnabled(False)
+        self._emit()
+
+    def pause_preview(self):
+        self._preview_mode = self._draft = None
+        self.set_playing(False)
+        self._load_offset_for_row(self.list.currentRow())
+
+    def _handoff(self, signal):
+        if self._ensure_motion_ready():
+            self.pause_preview()
+            self._emit()
+            signal.emit()
 
     def set_stats(self, max_disp: float, rms_disp: float):
         self._last_stats = max_disp, rms_disp
@@ -602,13 +709,17 @@ class VibrationPanel(QWidget):
         self._suspend = True
         changed = bool(self.offsets) or self._preview_mode is not None
         self.offsets.clear()
-        self._preview_mode = None
+        self._preview_mode = self._draft = None
+        self._manual_pause = False
+        self.btn_commit.setEnabled(False)
         if changed:
             self.list.invalidate()
         self.slider.setValue(0)
         self.spin.setValue(0.0)
         self.btn_play.setChecked(False)
         self.btn_play.setText(tr("播放"))
+        if self.list.horizontalHeader().sortIndicatorSection() == _OFFSET_COL:
+            self.list.reset_sort()
         self.list.set_offset_visible(False)   # 偏移全清零后隐藏偏移列
         self._suspend = False
         if emit:
@@ -618,7 +729,9 @@ class VibrationPanel(QWidget):
 
     def set_motion_available(self, available):
         self._motion_available = available
-        self.hint.setText(tr("可以叠加") if available else tr("请切到末帧后播放或编辑振动位移"))
+        self.hint.setVisible(not available)
+        self.play_mode.setVisible(available)
+        self.lbl_info.setVisible(available)
         self._load_offset_for_row(self.list.currentRow())
 
     def _ensure_motion_ready(self) -> bool:
@@ -632,10 +745,13 @@ class VibrationPanel(QWidget):
         if not (0 <= row < len(self.modes)):
             val = 0.0
         else:
-            m = self.modes[row]
+            m = self.modes[self.list.source_row(row)]
             val = self.offsets.get(m.index, 0.0)
             can_move = m.can_animate
         self._suspend = True
+        if self._draft is not None and can_move:
+            val = self._draft
+        self.btn_commit.setEnabled(can_move and self._draft is not None)
         self.spin.setValue(val)
         self.slider.setValue(max(-200, min(200, int(round(val * 100)))))
         self.spin.setEnabled(can_move)
@@ -646,12 +762,11 @@ class VibrationPanel(QWidget):
     def _on_current_cell(self, row: int, _col: int, previous: int, _prev_col: int):
         if self._suspend or row == previous:
             return
+        self._preview_mode = self._draft = None
+        self.set_playing(False)
         self._load_offset_for_row(row)
         self.currentModeChanged.emit()
-        if not (0 <= row < len(self.modes)) or not self.modes[row].can_animate:
-            self._preview_mode = None
-            self.set_playing(False)
-            self._emit()
+        self._emit()
 
     def _on_cell_clicked(self, row: int, _col: int):
         self._preview_row(row, toggle=True)
@@ -659,10 +774,12 @@ class VibrationPanel(QWidget):
     def _preview_row(self, row, *, toggle=False):
         if self._suspend or not (0 <= row < len(self.modes)):
             return
-        mode = self.modes[row]
+        mode = self.modes[self.list.source_row(row)]
         if not mode.can_animate:
             return
         if not self._ensure_motion_ready():
+            return
+        if (self._manual_pause or self.offsets) and not self.btn_play.isChecked():
             return
         playing = (toggle and self.btn_play.isChecked() and self._preview_mode == mode.index)
         self._preview_mode = None if playing else mode.index
@@ -679,17 +796,15 @@ class VibrationPanel(QWidget):
         if not self._ensure_motion_ready():
             return
         value = max(-2.0, min(2.0, round(float(value), 2)))
-        if abs(value) < 1e-9:
-            self.offsets.pop(mode.index, None)
-        else:
-            self.offsets[mode.index] = value
-        # 手调偏移时停掉纯预览播放，实时冻结展示精确位移（按播放可叠加振荡）
+        self._manual_pause = True
+        self._preview_mode = None
+        self.set_playing(False)
+        self._draft = value
+        self.btn_commit.setEnabled(value != self.offsets.get(mode.index, 0.0))
         self._suspend = True
         self.spin.setValue(value)
         self.slider.setValue(int(round(value * 100)))
         self._suspend = False
-        self._refresh_row(row)
-        self.list.set_offset_visible(bool(self.offsets))   # 调整偏移时才弹出偏移列
         self._emit()
 
     def _on_slider(self, value: int):
@@ -701,6 +816,8 @@ class VibrationPanel(QWidget):
             self._set_offset(value)
 
     def _on_play(self, on: bool):
+        if self._suspend:
+            return
         row = self.current_index()
         if on and (row is None or not self.modes[row].can_animate):
             self._suspend = True
@@ -715,12 +832,10 @@ class VibrationPanel(QWidget):
             self._suspend = False
             return
         self.btn_play.setText(tr("暂停") if on else tr("播放"))
-        if on and self._preview_mode is None and row is not None:
-            self._preview_mode = self.modes[row].index
-        elif not on and not self.offsets:
-            self._preview_mode = None
-        if not self._suspend:
-            self._emit()
+        self._draft = None
+        self._preview_mode = self.modes[row].index if on else None
+        self._load_offset_for_row(self.list.currentRow())
+        self._emit()
 
     def _emit(self):
         if not self._suspend:

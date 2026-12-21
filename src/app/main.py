@@ -190,6 +190,14 @@ class MainWindow(
         self._shortcut_save.activated.connect(self._save_current_structure)
         self._shortcut_new = QShortcut(QKeySequence.New, self)
         self._shortcut_new.activated.connect(self._new_document)
+        self._shortcut_close_tab = QShortcut(QKeySequence("Ctrl+W"), self)
+        self._shortcut_close_tab.setAutoRepeat(False)
+        self._shortcut_close_tab.activated.connect(self._close_current_tab)
+        self._shortcut_next_tab = QShortcut(QKeySequence("Ctrl+Tab"), self)
+        self._shortcut_next_tab.activated.connect(self._next_document_tab)
+        self._shortcut_cut = QShortcut(QKeySequence("Ctrl+X"), self)
+        self._shortcut_cut.setAutoRepeat(False)
+        self._shortcut_cut.activated.connect(self._cut_to_clipboard)
         self._shortcut_paste = QShortcut(QKeySequence.Paste, self)
         self._shortcut_paste.activated.connect(self._paste_from_clipboard)
         self._shortcut_hide = QShortcut(QKeySequence("Ctrl+H"), self)
@@ -489,7 +497,8 @@ class MainWindow(
         """统一 44px 应用顶栏：品牌 + 嵌入式文档标签 + 新建 + 幽灵工具菜单 + 打开主按钮。"""
         from PySide6.QtWidgets import QFrame
         from core import ui_tokens as T
-        from display.ui_kit import GhostButton, IconButton, PrimaryButton, draw_line_icon
+        from display.ui_kit import IconButton, PrimaryButton, draw_line_icon
+        from display.icons import make_tool_icon
 
         bar = QWidget()
         bar.setObjectName("toolbar")
@@ -578,7 +587,11 @@ class MainWindow(
         row.addWidget(mid_host, 1)
 
         # 1) 工具菜单（仅保留真正的计算/批量实用工具，按职能分组）
-        self.btn_tools = GhostButton(tr("工具 ▾"))
+        self.btn_tools = IconButton(make_tool_icon("tools", 20), tr("工具"), bar, size=30)
+        self.btn_tools.setFixedWidth(42)
+        self.btn_tools.setIconSize(QtCore.QSize(32, 20))
+        self.btn_tools.setAccessibleName(tr("工具"))
+        self.btn_tools.setPopupMode(self.btn_tools.ToolButtonPopupMode.InstantPopup)
         self.tools_menu = QMenu(self)
         self._tools_actions: list[tuple[object, str]] = []
 
@@ -607,10 +620,9 @@ class MainWindow(
         row.addWidget(self.btn_tools, 0, Qt.AlignVCenter)
 
         # 2) 系统设置中心入口
-        self.btn_settings = GhostButton(tr("设置"))
-        self.btn_settings.setIcon(draw_line_icon("settings", 15, T.TEXT_2))
-        self.btn_settings.setIconSize(QtCore.QSize(15, 15))
-        self.btn_settings.setToolTip(tr("设置"))
+        self.btn_settings = IconButton(make_tool_icon("settings", 20), tr("设置"), bar, size=30)
+        self.btn_settings.setIconSize(QtCore.QSize(20, 20))
+        self.btn_settings.setAccessibleName(tr("设置"))
         self.btn_settings.clicked.connect(lambda: self._open_settings("general"))
         row.addWidget(self.btn_settings, 0, Qt.AlignVCenter)
 
@@ -655,10 +667,12 @@ class MainWindow(
             except RuntimeError:
                 self._settings_dlg = None
         from modules.structure_editor.element_bar import ElementPreferences
+        from modules.structure_editor.fragment_bar import FragmentBarPreferences
         from modules.structure_editor.wheel_tools import WheelPreferences
         dlg = SettingsDialog(self, initial_tab=initial_tab)
         dlg.wheel_dialog = WheelPreferences
         dlg.elements_dialog = ElementPreferences
+        dlg.fragments_dialog = FragmentBarPreferences
         dlg.settings_applied.connect(self._apply_settings_payload)
         self._settings_dlg = dlg
         self._track_child_window(dlg, delete_on_close=True)
@@ -914,12 +928,18 @@ class MainWindow(
 
     def _retranslate_ui(self) -> None:
         """切换语言后原地刷新主窗口顶栏、菜单、空态、侧栏与检查器标签。"""
-        self.btn_tools.setText(tr("工具 ▾"))
-        self.btn_settings.setText(tr("设置"))
+        self.btn_tools.setToolTip(tr("工具"))
+        self.btn_tools.setAccessibleName(tr("工具"))
+        self.btn_settings.setAccessibleName(tr("设置"))
         self.btn_settings.setToolTip(tr("设置"))
         self.btn_help.setToolTip(tr("帮助"))
         self.btn_open.setText(tr("打开文件"))
         self._btn_new_tab.setToolTip(tr("新建空白分子 (Ctrl+N)"))
+        from PySide6.QtWidgets import QTabBar
+        for i in range(self._tabbar.count()):
+            close_button = self._tabbar.tabButton(i, QTabBar.RightSide)
+            if close_button is not None:
+                close_button.setToolTip(tr("关闭此标签页 (Ctrl+W)"))
         for act, zh in getattr(self, "_tools_actions", ()):
             act.setText(tr(zh))
         for act, zh in getattr(self, "_help_actions", ()):
@@ -1740,7 +1760,7 @@ class MainWindow(
     def _generate_input(self, symbols, coords, *, initial_tab: str | None = None,
                         queue_mode: str | None = None,
                         preset_calc: str | None = None,
-                        restored_input: str | None = None):
+                        restored_input: str | None = None, vibration_geometry=False):
         from pathlib import Path
         from modules.job_submit import build_dialog
 
@@ -1770,7 +1790,8 @@ class MainWindow(
             "atom_groups": atom_groups,
             "selected_atoms": selected_atoms,
             "source_path": str(source) if source else "",
-            "saved_job_state": (doc or {}).get("job_submit_state"),
+            "saved_job_state": None if vibration_geometry else (doc or {}).get("job_submit_state"),
+            "vibration_geometry": vibration_geometry,
             "restored_input": restored_input,
             "source_input": (self._meta.get("input_echo") or
                              ("! " + self._meta["route"] if self._meta.get("route") else ""))
@@ -2396,7 +2417,8 @@ class MainWindow(
 
     @staticmethod
     def _header_text(formula, charge, multiplicity, extra, n_atoms, n_faces):
-        parts = [formula] if formula else []
+        from core.elements import display_formula
+        parts = [display_formula(formula)] if formula else []
         if charge is not None:
             parts.append(tr("电荷 {q}", q=charge))
         if multiplicity is not None:
@@ -2457,6 +2479,23 @@ class MainWindow(
         self._tabbar.setCurrentIndex(idx)
         if self._tabbar.currentIndex() == idx and getattr(self, "_active", -1) != idx:
             self._on_tab_changed(idx)
+
+    def _cut_to_clipboard(self):
+        """Leave text, tables and dialogs in charge of their own selection."""
+        from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QComboBox,
+                                       QLineEdit, QPlainTextEdit, QTextEdit)
+        if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
+            return
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QPlainTextEdit, QTextEdit)):
+            if not focus.isReadOnly():
+                focus.cut()
+            return
+        if isinstance(focus, (QAbstractItemView, QAbstractSpinBox, QComboBox)):
+            return
+        vc = getattr(self, "_editor_vc", None)
+        if self._editing and vc is not None and not getattr(self, "_picking_atoms_active", False):
+            vc._cut_selection()
 
     def _paste_from_clipboard(self):
         """全局 Ctrl+V：文本输入控件保留原生文本粘贴；分子编辑画布或主窗粘贴 ChemDraw / 2D / SMILES / 3D 结构。"""
@@ -2587,7 +2626,6 @@ class MainWindow(
             self._set_header(formula, charge, self._meta["multiplicity"], n_atoms=len(syms))
             doc["_paste_status"] = f"{doc['title']} · {tr('已从剪贴板导入')}"
             self.lbl_status.setText(doc["_paste_status"])
-            self.lbl_stats.setText("")
             doc.pop("_opening", None)
             doc["loaded"] = True
             self._save_active_state()
@@ -3030,8 +3068,7 @@ class MainWindow(
         counts: dict = {}
         for s in syms:
             counts[s] = counts.get(s, 0) + 1
-        self._set_header(hill_formula(counts))
-        self.lbl_stats.setText("")
+        self._set_header(hill_formula(counts), n_atoms=len(syms))
 
     def _job_submit_for(self, vc) -> None:
         if not vc.struct.n_atoms:
@@ -3158,7 +3195,8 @@ class MainWindow(
                 self._show_task_hint(panel, panel._eval_seq, stage, pct)
 
         panel.progressChanged.connect(orbital_progress)
-        panel.progressFinished.connect(lambda: self._show_task_hint(panel, None, None))
+        panel.progressFinished.connect(lambda ok: self._show_task_hint(
+            panel, panel._eval_seq if ok else None, None, 100 if ok else -1))
 
         if canvas is not None:
             canvas.orbitals_cleared_by_surface = lambda p=panel: p.set_orbitals_shown(False, emit=False)

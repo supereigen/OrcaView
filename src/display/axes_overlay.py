@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
@@ -25,41 +24,19 @@ class AxesOverlay(QWidget):
         ]
 
     def sync_from_view(self, view) -> None:
-        """从 VisPy ViewBox 的实时场景变换投影世界单位轴 (1,0,0)/(0,1,0)/(0,0,1)。"""
+        """Use the same camera basis as the 3D scene, including perspective views."""
+        from vendor.orcaview.camera import screen_axes_world
         try:
-            cam = view.camera
-            tr = view.scene.transform
-            c = np.asarray(cam.center, dtype=np.float64)
-            pts = np.vstack([
-                c,
-                c + [1.0, 0.0, 0.0],
-                c + [0.0, 1.0, 0.0],
-                c + [0.0, 0.0, 1.0],
-            ])
-            proj = tr.map(pts)
-            w = np.where(proj[:, 3:4] == 0.0, 1.0, proj[:, 3:4])
-            scr = proj[:, :3] / w
-            d = scr[1:] - scr[0:1]
-            norms2d = np.hypot(d[:, 0], d[:, 1])
-            scale_px = float(np.sqrt(np.sum(d[:, :2] ** 2) / 2.0))
-            if scale_px < 1e-6:
-                scale_px = float(norms2d.max()) or 1.0
-            ux = d[:, 0] / scale_px
-            uy = d[:, 1] / scale_px
-            dz = d[:, 2]
-            z_span = float(np.abs(dz).max()) or 1.0
-            uz = dz / z_span
-            colors = (QColor("#E11D48"), QColor("#16A34A"), QColor("#2563EB"))
-            labels = ("X", "Y", "Z")
-            self._vecs = [
-                (labels[i], (float(np.clip(ux[i], -1.05, 1.05)),
-                             float(np.clip(uy[i], -1.05, 1.05)),
-                             float(uz[i])), colors[i])
-                for i in range(3)
-            ]
+            right, up, toward = screen_axes_world(view)
+        except (RuntimeError, ValueError, AttributeError):
+            return
+        # Qt coalesces update() requests, so the next frame always draws the
+        # latest rotation. A separate timer would make the axes lag the canvas.
+        new = [(label, (float(right[i]), -float(up[i]), -float(toward[i])), color)
+               for i, (label, _, color) in enumerate(self._vecs)]
+        if new != self._vecs:
+            self._vecs = new
             self.update()
-        except Exception:  # noqa: BLE001
-            pass
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)

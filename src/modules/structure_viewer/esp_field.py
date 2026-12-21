@@ -34,6 +34,8 @@ class Request:
     orbitals: tuple = ()
     molden_stamp: tuple = ()
     gpu: bool = False
+    auto_level: bool = False
+    output: str = ""
 
 
 def stamp(file):
@@ -250,7 +252,7 @@ def empirical(symbols, xyz, req):
     return esp.charges(values, symbols, req.net)
 
 
-def build(symbols, xyz, quality, mapping, source, req, *, checked=None):
+def build(symbols, xyz, quality, mapping, source, req, *, checked=None, refresh=False, progress=None):
     from .surfaces import SURFACE_QUALITIES
 
     quality_settings = SURFACE_QUALITIES[quality]
@@ -261,7 +263,10 @@ def build(symbols, xyz, quality, mapping, source, req, *, checked=None):
     role = req.mode
     if role == "molden":
         from .molden_esp import build as build_molden
-        return build_molden(symbols, np.asarray(xyz,dtype=float), quality, req, checked=checked)
+        if source:
+            from dataclasses import replace
+            req = replace(req, output=str(source))
+        return build_molden(symbols, np.asarray(xyz,dtype=float), quality, req, checked=checked, refresh=refresh, progress=progress)
     revisions = ()
     label = ""
     if role == "cube":
@@ -300,6 +305,8 @@ def build(symbols, xyz, quality, mapping, source, req, *, checked=None):
         label = "Gasteiger"
     elif role not in ("cube", "quantum"):
         raise ValueError(tr("电势为空或含无效值。"))
+    if progress:
+        progress(24, tr("正在生成分子表面…"))
     if quantum:
         with staged(quantum) as work:
             exe = select_density(quantum, work)
@@ -307,7 +314,10 @@ def build(symbols, xyz, quality, mapping, source, req, *, checked=None):
             density.check(symbols, xyz, "density")
             grid = cube_grid(density)
             version = version or wave.calc_version(quantum.gbw)
-            result = density_surface(density.datasets[0], grid, req.level)
+            level = esp.density_level(density.datasets[0], req.level, automatic=req.auto_level)
+            result = density_surface(density.datasets[0], grid, level)
+            if progress:
+                progress(60, tr("正在计算表面静电势…"))
             if exe.is_file():
                 values = vpot_points(quantum, work, result["vertices"])
                 label = "ORCA · SCF · orca_vpot"
@@ -320,16 +330,21 @@ def build(symbols, xyz, quality, mapping, source, req, *, checked=None):
     else:
         if density:
             grid = cube_grid(density)
-            result = density_surface(density.datasets[0], grid, req.level)
+            level = esp.density_level(density.datasets[0], req.level, automatic=req.auto_level)
+            result = density_surface(density.datasets[0], grid, level)
         else:
             from vendor.orcaview.esp_surface import approximate_shell
 
             result = approximate_shell(symbols, xyz, quality)
             grid = result["grid"]
+        if progress:
+            progress(74, tr("正在计算表面静电势…"))
         if field:
             potential(result, samples(field.datasets[0], cube_grid(field), result["vertices"]))
         elif charges is not None:
             potential(result, esp.point_potential(result["vertices"], xyz, charges))
+    if progress:
+        progress(96, tr("正在核对并着色…"))
     result.update(
         esp_source=label,
         role=role,
@@ -356,6 +371,11 @@ def export(result, dest, progress=None):
 
     if "esp_values" not in result:
         raise ValueError(tr("电势为空或含无效值。"))
+    if "fingerprints" in result:
+        from .field_cache import digest
+        if any(stamp(rev[0]) != rev or digest(rev[0]) != fingerprint
+               for rev, fingerprint in zip(result["revisions"], result["fingerprints"])):
+            raise ValueError(wave.message("changed"))
     field = result["field"]
     grid = cube_grid(field) if field else result["grid"]
     if field:
@@ -363,19 +383,31 @@ def export(result, dest, progress=None):
     else:
         values = np.empty(grid.size, dtype="f8")
 
-        def fill(function):
-            for i in range(0, grid.size, 80000):
+        def fill(function, *, tracked=False):
+            batch_size = 80000
+            for i in range(0, grid.size, batch_size):
                 checkpoint()
-                end = min(i + 80000, grid.size)
+                end = min(i + batch_size, grid.size)
                 points = grid.world(np.column_stack(np.unravel_index(np.arange(i, end), grid.shape)))
-                values[i:end] = function(points)
+                if tracked:
+                    def update(t):
+                        progress(i + t * (end-i), grid.size)
+                    values[i:end] = function(points, update if progress else None)
+                else:
+                    values[i:end] = function(points)
                 if progress:
                     progress(end, grid.size)
 
         q = result.get("quantum")
-        if result.get("molden_calc"):
-            from .molden_esp import fill_grid
-            fill_grid(result,fill)
+        if result["role"] == "molden":
+            from .molden_esp import fill_grid, inspect_input
+            if not result.get("molden_calc"):
+                req = result["request"]
+                calc = inspect_input(req.molden, result["symbols"], result["coords"], req)
+                if calc.fingerprints != result["fingerprints"]:
+                    raise ValueError(wave.message("changed"))
+                result = dict(result, molden_calc=calc)
+            fill_grid(result, fill)
         elif q:
             with staged(q) as work:
                 fill(lambda pts: vpot_points(q, work, pts))
@@ -390,6 +422,7 @@ def export(result, dest, progress=None):
         result["coords"],
         grid,
         values,
+        nuclear_charges=result.get("nuclei"),
         comment1=f"OrcaView Electrostatic Potential ({label})",
         comment2="Bohr, Hartree/e (a.u.) | "
         + ("total density" if result["real_density"] else "approximate surface"),

@@ -43,6 +43,109 @@ def _synthetic_data():
 
 
 class ModelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_drag_preview_commit_and_single_oscillator(self):
+        from .panel import VibrationPanel
+        panel = VibrationPanel()
+        self.addCleanup(panel.close)
+        panel.set_modes(build_modes(_synthetic_data()))
+        first, second = panel.modes
+        panel.select_mode(first.index)
+        self.assertTrue(panel.state()["playing"])
+        panel.slider.setSliderDown(True)
+        self.assertFalse(panel.state()["playing"])
+        panel.slider.setValue(51)
+        panel.slider.setSliderDown(False)
+        self.assertFalse(panel.offsets)
+        self.assertFalse(panel.state()["playing"])
+        self.assertEqual(panel.state()["offsets"], {first.index: .51})
+        panel.btn_commit.click()
+        panel.select_mode(second.index)
+        self.assertFalse(panel.state()["playing"])
+        panel.spin.setValue(-.27)
+        panel.btn_commit.click()
+        saved = {first.index: .51, second.index: -.27}
+        self.assertEqual(panel.offsets, saved)
+        panel.btn_play.click()
+        self.assertEqual(panel.state()["offsets"], {})
+        self.assertEqual(panel.state()["mode"], second.index)
+        self.assertEqual(panel.state()["amplitude"], .35)
+        panel.play_mode.setCurrentIndex(1)
+        self.assertEqual(panel.state()["offsets"], saved)
+        panel.spin.setValue(.15)
+        events = []
+        panel.inputRequested.connect(lambda: events.append(panel.state()))
+        panel.btn_input.click()
+        self.assertEqual(events[0]["offsets"], saved)
+        self.assertFalse(events[0]["playing"])
+        panel.spin.setValue(0)
+        panel.btn_commit.click()
+        self.assertEqual(panel.offsets, {first.index: .51})
+        panel.reset_offsets()
+        self.assertEqual(panel.state()["offsets"], {})
+
+    def test_numeric_header_sort_preserves_mode_offset_animation_and_missing_values(self):
+        from PySide6.QtWidgets import QApplication
+        from PySide6.QtCore import Qt,QPoint
+        from PySide6.QtTest import QTest
+        from modules.vibration_viewer.panel import VibrationPanel
+        app = QApplication.instance() or QApplication([])
+        panel = VibrationPanel()
+        self.addCleanup(panel.close)
+        panel.resize(460,680)
+        panel.show()
+        data = _synthetic_data()
+        data["frequencies"] += [
+            dict(mode=10, freq=360., intensity=105.), dict(mode=12,freq=70., intensity=0.)]
+        data["normal_modes"] += [
+            dict(mode=10,vectors=data["normal_modes"][0]["vectors"]),
+            dict(mode=12,vectors=data["normal_modes"][1]["vectors"])]
+        modes=build_modes(data)
+        panel.set_modes(modes)
+        app.processEvents()
+        table=panel.list
+        hdr=table.horizontalHeader()
+        def click(col):
+            self.assertFalse(table.isColumnHidden(col))
+            p=QPoint(hdr.sectionViewportPosition(col)+hdr.sectionSize(col)//2,7)
+            QTest.mouseClick(hdr.viewport(),Qt.LeftButton,pos=p)
+            app.processEvents()
+            return [table.item(i,0).data(Qt.UserRole) for i in range(4)]
+        self.assertEqual(hdr.sortIndicatorSection(),-1)
+        self.assertEqual(click(2),[10,7,12,6])
+        self.assertEqual(click(2),[12,7,10,6])
+        self.assertEqual(panel.current_mode().index,6)
+        self.assertEqual(click(1),[7,10,12,6])
+        self.assertEqual(click(1),[6,12,10,7])
+        self.assertEqual(click(0),[12,10,7,6])
+        table.setCurrentCell(1,0)
+        panel.spin.setValue(.25)
+        panel.commit_offset()
+        panel.select_mode(7)
+        panel.spin.setValue(-.45)
+        panel.commit_offset()
+        self.assertEqual(panel.offsets,{10:.25,7:-.45})
+        self.assertEqual(click(3),[10,7,6,12])
+        self.assertEqual(click(3),[7,10,6,12])
+        self.assertEqual(panel.current_mode().index,7)
+        self.assertEqual(panel.spin.value(),-.45)
+        panel.spin.setValue(.60)
+        panel.commit_offset()
+        self.assertEqual(panel.current_mode().index,7)
+        self.assertEqual(table.currentRow(),1)
+        panel.btn_play.click()
+        self.assertEqual(panel._preview_mode,7)
+        self.assertEqual(panel.spin.value(),.60)
+        panel.reset_offsets()
+        self.assertTrue(table.isColumnHidden(3))
+        self.assertEqual(panel.current_mode().index,7)
+        panel.set_modes(modes)
+        self.assertEqual(table.values.rows,list(range(4)))
+
     def test_large_table_only_formats_visible_modes(self):
         from dataclasses import replace
         from core import settings

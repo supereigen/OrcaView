@@ -96,8 +96,12 @@ class V2BridgeMixin:
         if not isValid(hint):
             return
         if stage is None:
-            if hint._task and hint._task[0] == id(owner):
-                hint.hide_progress()
+            if (hint._task and hint._task[0] == id(owner)
+                    and (request is None or request == hint._task[1])):
+                if pct == 100:
+                    hint.finish_progress()
+                else:
+                    hint.hide_progress()
             return
         if self._doc_is_busy(self._doc_by_path(None)):
             return
@@ -517,7 +521,7 @@ class V2BridgeMixin:
         elif prev_tab == "vib":
             vp = getattr(self, "vib_panel", None)
             if vp is not None and not (hasattr(vp, "is_pinned") and vp.is_pinned()):
-                self._stop_vibration()
+                self._stop_vibration(keep_offsets=True)
         elif prev_tab == "nmr":
             npnl = getattr(self, "nmr_panel", None)
             st = getattr(npnl, "_nmr_state", None) if npnl is not None else None
@@ -549,6 +553,9 @@ class V2BridgeMixin:
         if prev_tab and prev_tab != tab_id:
             self._cleanup_left_result_tab(doc, prev_tab)
         self._sync_orbital_sub_sidebar()
+        if tab_id == "vib" and getattr(self, "vib_panel", None) is not None:
+            if self.vib_panel.offsets and self.vib_panel._motion_available:
+                self._on_vibration_changed()
         if tab_id == "orbitals" and doc is not None and doc.get("orbital_page") is not None:
             doc["orbital_page"].resolve()
         if tab_id == "orbitals" and doc is not None and doc.get("orbital_panel") is not None:
@@ -642,7 +649,9 @@ class V2BridgeMixin:
     def _ensure_right_dock_width(self, target_width: int | None = None) -> None:
         dock = getattr(self, "_v2_priority_dock", None)
         ws = getattr(self, "_workspace", None)
-        if dock is None or ws is None or dock.isHidden() or dock.isFloating():
+        from shiboken6 import isValid
+        if (dock is None or ws is None or not isValid(dock) or not isValid(ws)
+                or dock.isHidden() or dock.isFloating()):
             return
         if dock.property("widthInitialized") or dock.property("widthPending"):
             return
@@ -774,7 +783,7 @@ class V2BridgeMixin:
                 if doc is self._doc_by_path(None):
                     self._active_charge_widget = widget
                 return widget
-            tabs.append(("charges", "电荷", DeferredPage(make_charges)))
+            tabs.append(("charges", "电荷布局", DeferredPage(make_charges)))
 
         # 7. NMR / Raman / UV-Vis 数据表
         nmr_w = getattr(self, "nmr_panel", None) or getattr(self, "nmr_table", None)
@@ -874,6 +883,8 @@ class V2BridgeMixin:
         available = set(panel.available_tab_ids()) if panel and doc and doc.get("loaded") else set()
         available.discard("overview")
         available.discard("surface")
+        if doc and doc.get("loaded") and len(getattr(self.canvas, "symbols", ())):
+            available.add("surfaces")
         if doc and doc.get("loaded") and build_specs(self._meta):
             available.add("spectra")
         data = self._meta or {}
@@ -1050,7 +1061,18 @@ class V2BridgeMixin:
                 return
             if self._editing:
                 self._exit_edit_mode()
-            if key == "bond_orders":
+            if key == "surfaces":
+                card = self._structure_panels.get("surfaces")
+                if card and card.isVisible():
+                    card.raise_()
+                    card.activateWindow()
+                    surface = card.widget()
+                    if (self.canvas._surface_kind is None and surface.cfg.kind == "esp"
+                            and surface.chk_surface.isChecked()):
+                        surface._emit()  # An orbital may have temporarily hidden it.
+                else:
+                    self._v2_open_surfaces()
+            elif key == "bond_orders":
                 self._open_bond_analysis()
             elif key == "spectra":
                 self._open_spectrum()
@@ -1779,15 +1801,9 @@ class V2BridgeMixin:
             return
         doc = self._doc_by_path(None)
         cur_kind = initial_kind or canvas._surface_kind or "esp"
-        request = canvas._esp_request or Request()
+        request = canvas._esp_request or Request(mode="molden", auto_level=True)
         mode,limits,unit=canvas._esp_scale_mode,canvas._esp_limits,canvas._esp_unit
         quality,cmap=canvas._surface_quality,canvas._esp_colormap
-        locked=getattr(self,"_esp_lock",None)
-        if locked:
-            from dataclasses import replace
-            mode,limits,unit,quality,cmap,level=locked
-            request=replace(request,level=level)
-            w.fields.lock.setChecked(True)
         original=(doc or {}).get("path") or getattr(self,"_current_path","") or ""
         molden, origin = self._surface_molden_source(doc,original,request)
         rows=((doc or {}).get("meta") or self._meta or {}).get("orbital_energies") or ()
@@ -1810,9 +1826,11 @@ class V2BridgeMixin:
         def show_result(res, error):
             if not isValid(w):
                 return
+            if res and res.get("_kind") == "esp" and canvas._esp_scale_mode == "inset":
+                w.fields._manual_limits = None
             w.fields.action_state(canvas._esp_busy)
             if w.fields.source.currentData()=="molden":
-                if error and w.fields._file_state!="ready":
+                if error and not res:
                     w.fields.set_notice("cancelled" if error==tr("已取消") else "error")
                 elif canvas._esp_busy and not res:
                     w.fields.set_notice("checking")
@@ -1828,10 +1846,6 @@ class V2BridgeMixin:
                     notice.setText(msg)
                     notice.show()
                     QTimer.singleShot(3600, notice, notice.hide)
-            if res and w.fields.lock.isChecked() and res.get("scale"):
-                scale=res["scale"]
-                self._esp_lock=("fixed",(scale.low,scale.high),canvas._esp_unit,canvas._surface_quality,
-                                canvas._esp_colormap,canvas._esp_request.level)
         def checked(generation):
             if isValid(w) and generation==canvas._surface_generation:
                 w.fields.set_notice("ready")
@@ -1854,6 +1868,7 @@ class V2BridgeMixin:
             if cfg.kind == "density":
                 _open_cube()
                 return
+            restore_only = False
             if cfg.kind=="esp":
                 try:
                     kw,scale_mode,bounds,field_unit=w.fields.values()
@@ -1875,27 +1890,33 @@ class V2BridgeMixin:
                             return
                     kw["charge_origin"]="output" if request.charge_origin=="output" else "manual"
                     kw["frame"]=getattr(self,"_frame_idx",-1)
-                    if not w.fields.lock.isChecked():
-                        self._esp_lock=None
                     candidate = Request(**kw)
                     same = candidate == canvas._esp_request and cfg.quality == canvas._surface_quality
-                    cached = (same and canvas._surface_result is not None
-                              and canvas._surface_result.get("_kind") == "esp")
-                    pending = (same and canvas._surface_kind == "esp" and
-                               (canvas._esp_busy or canvas._surface_timer.isActive()))
-                    if force or not (cached or pending):
-                        if canvas._surface_kind is not None:
-                            canvas.set_surface(None)
-                        if force or not same:
-                            canvas._surface_result = None
-                        w.fields.show_result(None)
-                        w.set_status("")
-                    canvas.configure_esp(candidate,scale_mode,bounds,field_unit)
-                    # An uncalculated request is a draft. Display edits may only
-                    # re-use a result or update a job the user already started.
-                    if not force and not cached and not pending:
-                        w.fields.action_state(False)
-                        return
+                    active_map = (same and canvas._surface_kind == "esp" and
+                                  (canvas._surface_result is not None or canvas._esp_busy or
+                                   canvas._surface_timer.isActive()))
+                    if not active_map and canvas._surface_kind is not None:
+                        canvas.set_surface(None)
+                    if not same:
+                        canvas._surface_result = None
+                    if force and scale_mode == "fixed":
+                        # An invalid manual edit should never hide a good surface.
+                        try:
+                            if not bounds or bounds[0] >= bounds[1]:
+                                raise ValueError
+                            if active_map and "esp_values" in (canvas._surface_result or {}):
+                                esp.scale(canvas._surface_result["esp_values"], mode="fixed", limits=bounds)
+                        except ValueError:
+                            w.fields._manual_limits = bounds = None
+                            scale_mode = "inset"
+                    canvas.configure_esp(candidate, scale_mode, bounds, field_unit)
+                    if not force and not active_map:
+                        restore_only = cfg.show_surface and canvas.surface_saved(candidate, cfg.quality)
+                        if not restore_only:
+                            w.fields.show_result(None)
+                            w.fields.action_state(False)
+                            w.set_status("")
+                            return
                 except ValueError as exc:
                     w.set_status(str(exc))
                     return
@@ -1919,7 +1940,10 @@ class V2BridgeMixin:
             if hasattr(self.canvas, "set_surface_probe_radius"):
                 self.canvas.set_surface_probe_radius(cfg.probe_radius)
             active = None if (not cfg.show_surface or cfg.kind == "none") else cfg.kind
-            self.canvas.set_surface(active)
+            if active == "esp":
+                canvas.set_surface(active, refresh=force, restore_only=restore_only)
+            else:
+                canvas.set_surface(active)
             if not active:
                 w.set_status(tr("已关闭分子表面"))
                 w.fields.show_result(None)
@@ -1953,19 +1977,29 @@ class V2BridgeMixin:
             w.fields.action_state(True)
             w.fields.actions.show()
             w.set_status(tr("正在后台计算并导出 ESP .cube 文件…"))
-            if canvas.surface_progress:
-                canvas.surface_progress(gen,tr("正在后台计算并导出 ESP .cube 文件…"))
+            import time
+            from core.tasks import ProgressRelay
+            stage = tr("正在后台计算并导出 ESP .cube 文件…")
+            task_id = (gen, id(res), time.monotonic_ns())
+            def send(pct, text):
+                if gen == canvas._surface_generation and canvas.surface_progress:
+                    canvas.surface_progress(task_id, text, pct)
+            send(2, stage)
+            relay = ProgressRelay(send)
+
             def work():
                 with cancellation_scope(lambda: gen!=canvas._surface_generation):
-                    return export(res,out_p)
+                    return export(res, out_p, progress=lambda i, n: relay(3+93*i/n, stage))
+
             def done(path,error):
+                relay.stop()
                 if isValid(w):
                     w._btn_cube.setEnabled(True)
                 if gen!=canvas._surface_generation:
                     return
                 canvas._esp_busy=False
                 if canvas.surface_progress:
-                    canvas.surface_progress(gen,None)
+                    canvas.surface_progress(task_id, None, 100 if path and not error else -1)
                 if not valid():
                     return
                 w.fields.action_state(False)
@@ -1974,9 +2008,15 @@ class V2BridgeMixin:
             run_in_background(work,on_done=done)
 
         def retry():
+            if not valid():
+                return
+            from dataclasses import replace
+            from PySide6.QtCore import QSignalBlocker
             if not w.chk_surface.isChecked():
-                w.chk_surface.setChecked(True)
-            _on_cfg(w.cfg,True)
+                with QSignalBlocker(w.chk_surface):
+                    w.chk_surface.setChecked(True)
+                w.cfg = replace(w.cfg, show_surface=True)
+            _on_cfg(w.cfg, True)
         w.config_changed.connect(_on_cfg)
         w.fields.retry.clicked.connect(retry)
         w.fields.stop.clicked.connect(canvas.cancel_surface)

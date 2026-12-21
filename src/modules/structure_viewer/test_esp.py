@@ -104,6 +104,28 @@ class ChargeTests(unittest.TestCase):
 
 
 class GridTests(unittest.TestCase):
+    def test_inset_bounds_signs_and_safe_contour(self):
+        from vendor.orcaview.colormap import ESP_COLORMAPS, get_esp_lut, map_esp_range
+        s = esp.scale([-.01235, .0, .09047], mode="inset")
+        self.assertEqual((s.low, s.high), (-.012, .0878))
+        for lo, hi in ((-.03, .04), (.05, .051), (-.05, -.025), (-.00001, .00002)):
+            a, b = esp.inset_limits(lo, hi)
+            self.assertTrue(lo < a < b < hi)
+            for key in ESP_COLORMAPS:
+                lut = get_esp_lut(key)
+                rev = get_esp_lut(key+"_r")
+                np.testing.assert_array_equal(lut, rev[::-1])
+                rgb = map_esp_range([lo, a, b, hi], a, b, rev)
+                np.testing.assert_allclose(rgb[[0,3]], rgb[[1,2]], atol=1.e-12)
+        data = np.full((7,7,7), .0011)
+        data[3,3,3] = 1.
+        self.assertGreater(esp.density_level(data, automatic=True), .0011)
+        self.assertEqual(esp.density_level(data, .001), .001)
+        with self.assertRaises(ValueError):
+            density_surface(data, Grid(np.zeros(3), .2, data.shape), .001)
+        with self.assertRaises(ValueError):
+            esp.density_level(np.ones((3,3,3)), automatic=True)
+
     def test_affine_gradient_and_coverage(self):
         axes = np.array([[0.12, 0.18, 0], [-0.17, 0.09, 0.04], [0.02, 0, -0.19]])
         shape = (35, 35, 35)
@@ -179,6 +201,17 @@ class GridTests(unittest.TestCase):
             np.testing.assert_allclose(result["esp_values"], result["vertices"][:, 0] * 0.01, atol=1.0e-6)
             with self.assertRaises(CubeError):
                 field.build(["H"], np.zeros((1, 3)), "coarse", {}, None, replace(q, density=str(p)))
+            from .field_cache import SurfaceSession
+            session = SurfaceSession()
+            session.store("water", result)
+            cached = session.restore("water")
+            np.testing.assert_array_equal(cached["field"].datasets[0], result["field"].datasets[0])
+            np.testing.assert_array_equal(cached["esp_values"], result["esp_values"])
+            digest = p.stat()
+            p.write_bytes(p.read_bytes().replace(b"Hydrogen", b"hydrogen")[:-1]+b" ")
+            os.utime(p, ns=(digest.st_atime_ns, digest.st_mtime_ns))
+            self.assertIsNone(session.restore("water"))
+            session.clear()
 
 
 class ToolTests(unittest.TestCase):
@@ -246,3 +279,43 @@ class RayTests(unittest.TestCase):
         with self.assertRaises(CancelledError):
             with cancellation_scope(lambda: bool(stop)):
                 publication.render(scene, 100, 100, 4, True, tile=8, workers=1, progress=stop.append)
+
+    def test_lighting_and_adaptive_coverage_are_tile_independent(self):
+        from .geometry import icosphere
+        v, faces = icosphere(2)
+        v = np.asarray(v, dtype=np.float32)
+        f = np.asarray(faces, dtype=np.int32)
+        parts = [(v*.62, f, v, np.array([.1, .3, .9]), 1., .35, 60., 8.),
+                 (v*.22+[.54, .22, .51], f, v, np.array([.9, .3, .1]), .70, .25, 38., 4.)]
+        scene = publication.Scene(parts, np.array([-1, 1, 0, 2, 0, 0, 0,-2,0, 0,0,60, -.4,.65,.8,0]),
+                                  [0,0,1,3], (1.,1.,1.))
+        updates = []
+        a, _ = publication.render(scene, 112, 112, 16, True, updates.append, tile=16, workers=3)
+        b, _ = publication.render(scene, 112, 112, 16, True, tile=37, workers=1)
+        np.testing.assert_array_equal(a, b)
+        self.assertEqual(updates, sorted(updates))
+        self.assertLess(max(updates), 100.)
+        self.assertGreaterEqual(max(updates), 95.)
+        self.assertTrue((a[37:75, 37:75, 3] == 255).all())
+        self.assertEqual(a[0, 0, 3], 0)
+        self.assertTrue(((a[:,:,3] > 0) & (a[:,:,3] < 255)).any())
+        self.assertGreater(np.std(a[32:80, 32:80, 2]), 3.)
+        c, _ = publication.render(scene, 112, 112, 16, False, tile=33, workers=1)
+        opacity = a[...,3:4].astype(float)/255.
+        merged = a[...,:3]*opacity+255.*(1.-opacity)
+        self.assertLessEqual(abs(merged-c[...,:3]).max(), 1.5)
+
+    def test_clipped_single_translucent_layer_preserves_unlit_color(self):
+        v = np.array([[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]], dtype="f4")
+        f = np.array([[0,1,2],[0,2,3]],dtype="i")
+        front = (v+[0,0,.5], f, None, np.array([.25,.5,.75]), .6, -1., 16., 11.)
+        behind = (v, f, None, np.array([.9,.01,.1]), 1., -1., 16., 11.)
+        scene = publication.Scene([front, behind], np.array(
+            [-1,1,0,2,0,0,0,-2,0,0,0,80,0,0,1,0]), [0,0,1,1], (1.,1.,1.))
+        a,_ = publication.render(scene,96,96,4,True)
+        self.assertTrue((a[:,:,3] == 153).all())
+        np.testing.assert_allclose(a[49,49,:3],[64,128,191],atol=1.)
+        scene.plane = [0,0,1,.25]
+        b,_ = publication.render(scene,96,96,4,True)
+        self.assertTrue((b[:,:,3] == 255).all())
+        self.assertGreater(b[49,49,0], b[49,49,2])

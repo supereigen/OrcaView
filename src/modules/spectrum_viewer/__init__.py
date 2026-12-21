@@ -57,6 +57,7 @@ def build_specs(data: dict) -> dict:
         specs["IR"] = {"peaks": [(f["freq"], f["intensity"]) for f in ir_rows],
                        "ids": [int(f.get("mode", i)) for i, f in enumerate(ir_rows)],
                        "id_kind": "mode", "vibrational": True,
+                       "assignment_input": (data.get("geometry"), data.get("normal_modes"), ir_rows),
                        "xlabel": tr("波数 (cm⁻¹)"), "fwhm": 20.0, "invert_x": True}
 
     raman = data.get("raman") or []

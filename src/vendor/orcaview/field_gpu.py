@@ -147,16 +147,16 @@ class _Runtime:
         stack.callback(getattr(self,"release"+release),handle)
         return handle
 
-    def run(self,field,pts,out):
+    def run(self,field,pts,out,progress=None):
         # Only one active queue. Competing documents immediately use the CPU.
         if not self.lock.acquire(blocking=False):
             raise BackendError()
         try:
-            return self._compute(field,pts,out)
+            return self._compute(field,pts,out,progress)
         finally:
             self.lock.release()
 
-    def _compute(self,field,pts,out):
+    def _compute(self,field,pts,out,progress=None):
         pointers,lengths=(P*3)(),(S*3)()
         view=field.api.ov_field_arrays
         view.argtypes=[P,P,P]
@@ -207,6 +207,8 @@ class _Runtime:
                 _ok(self.EnqueueNDRangeKernel(queue,kernel,2,None,(S*2)(len(out),groups),None,0,None,None))
                 if (start//block)%4==3:
                     _ok(self.Finish(queue))
+                    if progress:
+                        progress(min(start+block,count)/count)
             _ok(self.EnqueueReadBuffer(queue,buffers[-1],1,0,partial.nbytes,partial.ctypes.data,0,None,None))
             out += partial.sum(axis=0)
 
@@ -219,13 +221,24 @@ def _runtime():
         return None
 
 
-def checked_esp(field, points, *, adaptive=False):
+def checked_esp(field, points, *, adaptive=False, progress=None):
     """Fail closed to a full CPU calculation on unsupported drivers or bad results."""
+    reached = 0.
+
+    def segment(lo, hi):
+        if not progress:
+            return None
+        def report(fraction):
+            nonlocal reached
+            reached = max(reached, lo+(hi-lo)*fraction)
+            progress(reached)
+        return report
+
     pts=np.ascontiguousarray(points,dtype="d")
     # Avoid driver initialization for small jobs. Calibrate using the actual
     # device, order distribution and FP64 kernel; never rank by clock speed.
     if adaptive and len(pts)<2048:
-        return field.esp(pts),"cpu"
+        return field.esp(pts, progress=segment(reached,1.)),"cpu"
     runtime=_runtime()
     if runtime is not None and len(pts):
         checkpoint()
@@ -235,23 +248,23 @@ def checked_esp(field, points, *, adaptive=False):
                 if size_class not in runtime.device_rates:
                     probe=pts[::max(1,len(pts)//4096)][:4096].copy()
                     t=perf_counter()
-                    reference=field.esp(probe)
+                    reference=field.esp(probe, progress=segment(0.,.08))
                     cpu=perf_counter()-t
                     gpu_values=field.nuclear(probe)
                     t=perf_counter()
-                    runtime.run(field,probe,gpu_values)
+                    runtime.run(field,probe,gpu_values, **({"progress":segment(.08,.16)} if progress else {}))
                     gpu=perf_counter()-t
                     if not np.allclose(reference,gpu_values,rtol=0,atol=1.e-10):
                         raise BackendError()
                     runtime.device_rates[size_class]=gpu/max(cpu,1.e-9)
                 # The first dispatch includes fixed costs for a small batch.
                 if runtime.device_rates[size_class] > min(3.,len(pts)/4096):
-                    return field.esp(pts),"cpu"
+                    return field.esp(pts, progress=segment(reached,1.)),"cpu"
             out=field.nuclear(pts)
-            runtime.run(field,pts,out)
+            runtime.run(field,pts,out, **({"progress":segment(reached,.96)} if progress else {}))
             indices=np.linspace(0,len(out)-1,min(24,len(out)),dtype=int)
             if np.isfinite(out).all() and np.allclose(out[indices],field.esp(pts[indices]),rtol=0,atol=1.e-10):
                 return out,"gpu"
         except (BackendError,AttributeError,OSError,MemoryError):
             pass
-    return field.esp(pts),"fallback"
+    return field.esp(pts, progress=segment(reached,1.)),"fallback"

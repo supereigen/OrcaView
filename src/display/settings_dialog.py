@@ -654,6 +654,8 @@ class SettingsDialog(QDialog):
         self.toolbar_options = ToolbarOptions(self._sec_modeling)
         self.toolbar_options.edit_favorites.connect(self._configure_wheel)
         self.toolbar_options.edit_elements.connect(self._configure_elements)
+        self.toolbar_options.edit_fragments.connect(
+            lambda: self._configure_toolbar_items("fragment_bar", getattr(self, "fragments_dialog", None)))
         self._sec_modeling.addWidget(self.toolbar_options)
         mfg = FormGrid(self._sec_modeling, label_width=190)
         self.chk_vsepr_relax = ToggleSwitch(tr("新增原子时自动按 VSEPR 调整配位构型"), page)
@@ -699,25 +701,27 @@ class SettingsDialog(QDialog):
         grid.setColumnStretch(1, 1)
 
         shortcuts = (
-            ("左键拖动", "绕分子重心自由旋转"),
-            ("Shift + 左键 / 中键拖动", "平移视图"),
-            ("滚轮", "以鼠标位置为中心缩放"),
-            ("Ctrl + 左键单击 / 左右拖动", "单击多选原子；左右拖动在平面内滚转分子（禁用上下缩放）"),
-            ("双击原子 / 空白", "双击选中所属完整孤立分子（Ctrl+双击追加/取消）；双击空白清空选择"),
-            ("Alt + Shift + 左键拖动（分子编辑）", "正对原子时单独移动该原子；空白处无效果"),
-            ("Ctrl + Alt + 左键拖动（分子编辑）", "位于孤立分子片段区域时单独旋转该分子"),
-            ("Ctrl+A / Ctrl+C / Ctrl+V（分子编辑）", "全选 / 跨标签页复制 / 粘贴分子片段"),
-            ("Ctrl+O / Ctrl+N / Ctrl+S", "打开 / 新建 / 保存"),
-            ("Ctrl+H / Ctrl+Shift+H", "隐藏选中原子 / 显示全部"),
+            (tr("左键拖动"), tr("绕分子重心自由旋转")),
+            (tr("Shift + 左键 / 中键拖动"), tr("平移视图")),
+            (tr("滚轮"), tr("以鼠标位置为中心缩放")),
+            (tr("Ctrl + 左键单击 / 左右拖动"), tr("单击多选原子；左右拖动在平面内滚转分子（禁用上下缩放）")),
+            (tr("双击原子 / 空白"), tr("双击选中所属完整孤立分子（Ctrl+双击追加/取消）；双击空白清空选择")),
+            (tr("Alt + Shift + 左键拖动（分子编辑）"), tr("正对原子时单独移动该原子；空白处无效果")),
+            (tr("Ctrl + Alt + 左键拖动（分子编辑）"), tr("位于孤立分子片段区域时单独旋转该分子")),
+            ("Ctrl+A / Ctrl+X", tr("全选 / 剪切选中的原子（分子编辑）")),
+            ("Ctrl+C / Ctrl+V", tr("跨标签页复制 / 粘贴分子片段")),
+            ("Ctrl+W / Ctrl+Tab", tr("关闭当前标签页 / 切换至下一标签页")),
+            ("Ctrl+O / Ctrl+N / Ctrl+S", tr("打开 / 新建 / 保存")),
+            ("Ctrl+H / Ctrl+Shift+H", tr("隐藏选中原子 / 显示全部")),
         )
-        for r, (key_zh, desc_zh) in enumerate(shortcuts):
-            kl = QLabel(tr(key_zh), card)
+        for r, (key_text, description) in enumerate(shortcuts):
+            kl = QLabel(key_text, card)
             kl.setFont(make_font(T.FONT_CAPTION, 600))
             kl.setStyleSheet(
                 f"color: {T.TEXT}; background: {T.SURFACE}; border: 1px solid {T.LINE_STRONG};"
                 " border-radius: 4px; padding: 2px 7px;"
             )
-            dl = QLabel(tr(desc_zh), card)
+            dl = QLabel(description, card)
             dl.setWordWrap(True)
             dl.setFont(make_font(T.FONT_CAPTION))
             dl.setStyleSheet(f"color: {T.TEXT_2}; background: transparent; border: none;")

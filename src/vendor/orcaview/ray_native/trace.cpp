@@ -32,7 +32,13 @@ V cross(V a,V b){return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};}
 V unit(V a){return a/std::sqrt(std::max(1.e-20f,dot(a,a)));}
 float sat(float x){return std::clamp(x,0.f,1.f);}
 V read(const float *a){return {a[0],a[1],a[2]};}
-struct Vertex {V p,n,rgb;float opacity, spec, gloss, clip;};
+// Flags in the existing float slot: clipping (1), single visible ESP layer (2), material (bits 2-3).
+struct Vertex {
+    V p,n,rgb; float opacity, spec, gloss, flags;
+    bool clipped() const {return (int(flags)&1)!=0;}
+    int material() const {return (int(flags)>>2)&3;}
+    bool contour() const {return (int(flags)&2)!=0;}
+};
 static_assert(sizeof(Vertex)==13*sizeof(float));
 struct Face {uint32_t a,b,c;};
 struct Box {
@@ -49,10 +55,34 @@ struct Hit {int id=-1;float t=1.e12f,u=0,v=0;};
 struct Random {
     uint32_t x;
     float value(){ x^=x<<13; x^=x>>17;x^=x<<5;return (x>>8)*(1.f/16777216.f);}
-    V disk(V axis,float h) {
-        V a=unit(cross(axis,std::abs(axis.z)<.88f ? V{0,0,1}:V{1,0,0}));
-        float r=std::sqrt(value()), t=6.2831853f*value();
-        return a*(r*std::cos(t)*h)+cross(axis,a)*(r*std::sin(t)*h);
+};
+// The same projected edge is evaluated in opposite orders on neighbouring
+// triangles. This avoids isolated holes along thin isosurface triangles.
+// See Woop, Benthin & Wald, JCGT 2(1), 2013.
+struct RayPlane {
+    int x,y,z;
+    double sx,sy,iz;
+    explicit RayPlane(V d) {
+        z=std::abs(d.x)>std::abs(d.y)?0:1;
+        if(std::abs(d.z)>std::abs(d[z])) z=2;
+        x=(z+1)%3; y=(z+2)%3;
+        iz=1./double(d[z]);
+        sx=d[x]*iz; sy=d[y]*iz;
+    }
+    bool intersect(V o,V a,V b,V c,float& u,float& v,float& t) const {
+        struct Point {double x,y,z;};
+        auto screen=[&](V p) {
+            double h=double(p[z])-o[z];
+            return Point{(double(p[x])-o[x])-h*sx,(double(p[y])-o[y])-h*sy,h};
+        };
+        Point A=screen(a), B=screen(b), C=screen(c);
+        double wa=B.x*C.y-B.y*C.x, wb=C.x*A.y-C.y*A.x, wc=A.x*B.y-A.y*B.x;
+        if((wa<0 || wb<0 || wc<0) && (wa>0 || wb>0 || wc>0)) return false;
+        double den=wa+wb+wc;
+        if(den==0.) return false;
+        u=float(wb/den); v=float(wc/den);
+        t=float(iz*(wa*A.z+wb*B.z+wc*C.z)/den);
+        return true;
     }
 };
 struct Scene {
@@ -89,6 +119,7 @@ struct Scene {
     }
     Scene(const Vertex *vertices,int nv,const Face *faces,int nt,const float* plane):
         p(vertices),f(faces),order(nt),centers(nt),normal(read(plane)),clip(plane[3]){
+        lighting.resize(nv);
         std::iota(order.begin(),order.end(),0);
         for(int k=0;k<nt;k++){
             Face t=f[k];
@@ -99,7 +130,7 @@ struct Scene {
         build(0,nt);
         centers.clear(); centers.shrink_to_fit();
     }
-    Hit hit(V o,V d,float max_t=1.e10f,bool shadow=false) const {
+    Hit hit(V o,V d,float max_t=1.e10f,bool shadow=false,bool skipContour=false,const RayPlane* plane=nullptr) const {
         auto inv=[](float v){return std::abs(v)<1.e-18f?std::copysign(1.e18f,v):1.f/v;};
         V inverse={inv(d.x),inv(d.y),inv(d.z)};
         Hit h; h.t=max_t;
@@ -117,64 +148,194 @@ struct Scene {
             for(int k=n.start;k<n.start+n.count;k++) {
                 int i=order[k];Face tri=f[i];
                 const Vertex &a=p[tri.a];
-                V e1=p[tri.b].p-a.p,e2=p[tri.c].p-a.p;
-                V q=cross(d,e2);float det=dot(e1,q);
-                if(std::abs(det)<1.e-12f)continue;
-                float rdet=1.f/det;
-                V t=o-a.p;
-                float u=dot(t,q)*rdet;
-                if(u<0||u>1)continue;
-                V r=cross(t,e1);float v=dot(r,d)*rdet;
-                if(v<0||u+v>1)continue;
-                float dist=dot(r,e2)*rdet;
+                if(skipContour && a.contour())continue;
+                float u,v,dist;
+                if(plane) {
+                    if(!plane->intersect(o,a.p,p[tri.b].p,p[tri.c].p,u,v,dist)) continue;
+                } else {
+                    V e1=p[tri.b].p-a.p,e2=p[tri.c].p-a.p;
+                    V q=cross(d,e2);float det=dot(e1,q);
+                    if(std::abs(det)<1.e-12f)continue;
+                    float rdet=1.f/det;
+                    V t=o-a.p;
+                    u=dot(t,q)*rdet;
+                    if(u<0||u>1)continue;
+                    V r=cross(t,e1);v=dot(r,d)*rdet;
+                    if(v<0||u+v>1)continue;
+                    dist=dot(r,e2)*rdet;
+                }
                 if(dist<.00002f||dist>=h.t)continue;
-                if(a.clip && dot(normal,o+d*dist)>clip)continue;
+                if(a.clipped() && dot(normal,o+d*dist)>clip)continue;
                 h={i,dist,u,v};
                 if(shadow && a.opacity>=.999f)return h;
             }
         }
         return h;
     }
-    float transmission(V o,V d,float dist) const {
+    struct Lighting {
+        // Unshadowed fraction of the sky and projected area of the key light.
+        float sky=1.f, direct=1.f;
+    };
+    struct Material { float ambient=1, ao=.36f, outline=.06f, transmission=0; };
+    std::array<Material,4> materials{};
+    std::vector<Lighting> lighting;
+
+    // Samples lie on a cosine-weighted hemisphere (ambient) or a luminous
+    // disk (key). A different azimuth at each vertex breaks up banding.
+    static V spiral(V t,V b,int i,int count,float rotation) {
+        float phi=rotation+2.39996323f*i;
+        float r=std::sqrt((i+.5f)/count);
+        return t*(r*std::cos(phi))+b*(r*std::sin(phi));
+    }
+    float visibility(V o,V d,float range,bool ambient,bool skipMap) const {
         float weight=1.f;
-        for(int i=0; i<10 && weight>.002f && dist>0; ++i){
-            Hit h=hit(o,d,dist,true);
-            if(h.id<0)break;
-            weight*=1.f-p[f[h.id].a].opacity;
+        float travelled=0.f;
+        for(int layer=0; layer<6 && weight>.005f && travelled<range; ++layer) {
+            Hit h=hit(o,d,range-travelled,!ambient,skipMap);
+            if(h.id<0) break;
+            const auto& a=p[f[h.id].a];
+            skipMap |= a.contour();
+            travelled+=h.t+.00025f;
+            const float ratio=travelled/range;
+            const float fade=ambient ? sat(1.f-ratio*ratio) : 1.f;
+            weight*=1.f-a.opacity*fade;
+            if(a.opacity>=.999f) break;
             o=o+d*(h.t+.00025f);
-            dist-=h.t+.00025f;
         }
         return weight;
     }
-    V radiance(V o,V d,V light,Random &random,float &alpha) const {
+    void illuminate(V light,int begin,int end,int samples) {
+        const int skyCount=samples==64?96:(samples==16?40:16);
+        const int keyCount=samples==64?36:(samples==16?16:8);
+        V tx=unit(cross(light,std::abs(light.z)>.9f?V{1,0,0}:V{0,0,1}));
+        V ty=cross(light,tx);
+        for(int i=begin;i<end;++i) {
+            const auto& v=p[i];
+            if (v.spec<0 || v.opacity<=0) continue;
+            auto& dst=lighting[i];
+            const auto& material=materials[v.material()];
+            const V n=unit(v.n);
+            V t=unit(cross(n,std::abs(n.z)<.91f?V{0,0,1}:V{1,0,0}));
+            V b=cross(n,t);
+            const V offset=v.p+n*.0014f;
+            // The ESP map is an overlay. It must not cast a second, opaque
+            // shadow on the skeleton seen through the map.
+            const bool skipMap=v.material()==0;
+            Random rng{(uint32_t(i)+1)*0x9e3779b9u|1u};
+            const float angle=rng.value()*6.28318531f;
+            if(material.ao>0) {
+                float sum=0;
+                for(int j=0;j<skyCount;++j) {
+                    auto disk=spiral(t,b,j,skyCount,angle);
+                    auto d=disk+n*std::sqrt(sat(1.f-dot(disk,disk)));
+                    sum+=visibility(offset,d,3.6f,true,skipMap);
+                }
+                dst.sky=sum/skyCount;
+            }
+            float integral=0.f, total=0.f;
+            if(dot(light,n)>-.34f) {
+                for(int j=0;j<keyCount;++j) {
+                    V dir=unit(light+spiral(tx,ty,j,keyCount,angle)*.33f);
+                    float cosine=dot(n,dir);
+                    if(cosine<=0) continue;
+                    total+=cosine;
+                    integral+=cosine*visibility(offset,dir,1.e5f,false,skipMap);
+                }
+            }
+            dst.direct=total>.0001f ? integral/total : 1.f;
+        }
+    }
+    void filter_lighting(int nv,int samples) {
+        // Short-range, normal-aware smoothing of illumination ONLY. No
+        // displacement, RGB filtering, sign mixing or silhouette changes.
+        struct Gather { float weight=0, sky=0, direct=0; };
+        std::vector<Gather> g(nv);
+        for(int i=0;i<(int)order.size();++i) {
+            Face face=f[i];
+            auto edge=[&](int a,int b) {
+                float w=sat(dot(p[a].n,p[b].n));
+                if(w<.65f) return;
+                float r2=dot(p[a].p-p[b].p,p[a].p-p[b].p);
+                w=w*w*w*w/(1.f+28.f*r2);
+                auto add=[&](int j,int k){
+                    g[j].weight+=w;
+                    g[j].sky+=w*lighting[k].sky;
+                    g[j].direct+=w*lighting[k].direct;
+                };
+                add(a,b);
+                add(b,a);
+            };
+            edge(face.a,face.b);
+            edge(face.b,face.c);
+            edge(face.c,face.a);
+        }
+        for(int i=0;i<nv;++i) {
+            auto& v=lighting[i];
+            float w=g[i].weight;
+            if(w<=0) continue;
+            float s=samples>=64?.55f:.68f;
+            v.sky+=(g[i].sky/w-v.sky)*s;
+            v.direct+=(g[i].direct/w-v.direct)*s*.82f;
+        }
+    }
+    V radiance(V o,V d,V light,V up,V right,float &alpha) const {
         float remain=1.f;
+        bool mapped=false;
+        bool frontOrbital=false;
+        RayPlane plane(d);
         V rgb={};
-        for(int layer=0;layer<16&&remain>.001f;++layer){
-            Hit h=hit(o,d);
+        for(int layer=0;layer<24&&remain>.001f;++layer){
+            Hit h=hit(o,d,1.e10f,false,mapped,&plane);
             if(h.id<0)break;
             Face tri=f[h.id];
             const auto &a=p[tri.a],&b=p[tri.b],&c=p[tri.c];
+            mapped |= a.contour();
             float w=1.f-h.u-h.v;
             V n=unit(a.n*w+b.n*h.u+c.n*h.v);
-            if(dot(n,d)>0)n=n*(-1.f);
-            V color=a.rgb*w+b.rgb*h.u+c.rgb*h.v;
             V point=o+d*h.t;
-            if(a.spec>=0){
-                V offset=point+n*.00055f;
-                V disk=random.disk(n,1.f);
-                V ao_dir=disk+n*std::sqrt(sat(1-dot(disk,disk)));
-                float ao=transmission(offset,ao_dir,3.5f);
-                V key=unit(light+random.disk(light,.33f));
-                float diffuse=sat(dot(n,key));
-                float visibility=diffuse>0?transmission(offset,key,1.e6f):0;
-                float sky=.57f+.20f*sat(-dot(n,d));
-                float shade=sky*(.55f+.45f*ao)+.34f*visibility*diffuse;
-                float spec=a.spec*visibility*std::pow(sat(dot(n,unit(key-d))),a.gloss);
-                color=color*shade+V{1,1,1}*spec;
-            }
-            rgb=rgb+color*(a.opacity*remain);
-            remain*=1-a.opacity;
             o=point+d*.00025f;
+            bool back=dot(n,d)>0;
+            if(a.material()==1 && a.opacity<.999f) {
+                // A translucent lobe has an entry and an exit. Apply its
+                // requested opacity once. Keep exposed backs of clipped lobes.
+                if(back && frontOrbital) {frontOrbital=false;continue;}
+                frontOrbital=!back;
+            }
+            if(back)n=n*(-1.f);
+            V color=a.rgb*w+b.rgb*h.u+c.rgb*h.v;
+            float opacity=a.opacity*w+b.opacity*h.u+c.opacity*h.v;
+            if(a.spec>=0){
+                const auto& mat=materials[a.material()];
+                const auto &la=lighting[tri.a],&lb=lighting[tri.b],&lc=lighting[tri.c];
+                float sky=la.sky*w+lb.sky*h.u+lc.sky*h.v;
+                float key=la.direct*w+lb.direct*h.u+lc.direct*h.v;
+                const float nv=sat(-dot(n,d)), nl=dot(n,light);
+                const float facing=sat(.5f+.5f*dot(n,up));
+                const float fill=sat(.5f+.5f*dot(n,right));
+                const float rim=(1.f-nv)*(1.f-nv);
+                const float occ=1.f-sat(mat.ao*2.12f)*(1.f-sky);
+                // Analytic studio lobes. Visibility is integrated over a disk
+                // independently of subpixel sampling, so flat areas stay clean.
+                float diffuse=.5f*(nl+std::sqrt(nl*nl+.047f));
+                float bounce=mat.ambient*(.068f+.134f*nv+.144f*facing+.089f*fill);
+                float shade=bounce*occ+.70f*key*diffuse*(.63f+.37f*occ);
+                float outline=1.f-.9f*mat.outline*rim;
+                float hkey=sat(dot(n,unit(light-d)));
+                float gloss=std::max(4.f,a.gloss);
+                float glint=std::pow(hkey,gloss*.82f)+.19f*std::pow(hkey,gloss*.16f);
+                float edge=sat(dot(n,unit(up*.52f+right*.95f+d*.12f)));
+                float sheen=std::pow(edge,16.f)*(.18f+.37f*rim)+.12f*rim*facing;
+                V second=unit(d*(-1.6f)+up*.52f+right*.98f);
+                float fillHighlight=std::pow(sat(dot(n,second)),1.25f*gloss);
+                float spec=a.spec*(.94f*glint*key+.23f*fillHighlight+sheen)*(.32f+.68f*occ);
+                color=(color*shade+V{1,1,1}*spec)*outline;
+                if(opacity<.999f && mat.transmission>0) {
+                    opacity=sat(opacity*(1.f-.25f*mat.transmission*nv*nv)
+                                +opacity*(1.f-opacity)*mat.transmission*rim);
+                }
+            }
+            rgb=rgb+color*(opacity*remain);
+            remain*=1-opacity;
         }
         alpha=1-remain;
         return rgb;
@@ -187,29 +348,64 @@ OV void *ov_scene(const Vertex *verts,int nv,const Face *faces,int nt,const floa
     try{return new Scene(verts,nv,faces,nt,plane);}catch(...){return nullptr;}
 }
 OV void ov_free(void *scene){delete static_cast<Scene*>(scene);}
+OV int ov_light_setup(void* scene,const float* params){
+    if(!scene || !params) return 0;
+    auto& bvh=*static_cast<Scene*>(scene);
+    for(int i=0;i<4;++i) {
+        const float* t=params+4*i;
+        bvh.materials[i]={std::clamp(t[0],0.f,2.f),sat(t[1]),sat(t[2]),sat(t[3])};
+    }
+    return 1;
+}
+OV int ov_light_batch(void* scene,const float* camera,int begin,int end,int samples){
+    if(!scene || !camera || begin<0 || end<begin) return 0;
+    auto& bvh=*static_cast<Scene*>(scene);
+    if(size_t(end)>bvh.lighting.size()) return 0;
+    bvh.illuminate(unit(read(camera+12)),begin,end,samples);
+    return 1;
+}
+OV int ov_light_finish(void* scene,int samples){
+    if(!scene) return 0;
+    auto& bvh=*static_cast<Scene*>(scene);
+    try {
+        bvh.filter_lighting(int(bvh.lighting.size()),samples);
+        return 1;
+    } catch(...) {return 0;}
+}
 OV int64_t ov_tile(void *scene,const float *camera,int width,int height,int x0,int y0,int x1,int y1,
                    int samples,float *output) {
     auto &bvh=*static_cast<Scene*>(scene);
     V base=read(camera),dx=read(camera+3),dy=read(camera+6),origin=read(camera+9),light=unit(read(camera+12));
     bool perspective=camera[15]>0;
+    const V up=unit(dy)*(-1.f),right=unit(dx);
     int64_t used=0;
     for(int y=y0;y<y1;y++)for(int x=x0;x<x1;x++){
-        V sum={};float alpha=0,avg=0,m2=0;
+        V sum={}, avg={};
+        float alpha=0,avgAlpha=0,m2=0;
         int count=0;
-        // Seed by global pixel, not tile position or worker order.
+        // Each 4, 16 and 64 sample prefix covers one point per cell
+        // of the corresponding nested lattice, independent of tile order.
         Random r{(uint32_t(y*width+x)+1)*0x9e3779b9u|1u};
+        const int scramble=int(64*r.value());
         for(int k=0;k<samples;k++){
-            float u=(float(x)+((k%2)+r.value())*.5f)/float(width);
-            float v=(float(y)+(((k/2)%2)+r.value())*.5f)/float(height);
+            int s=k^scramble;
+            int ix=((s&1)<<2)|((s>>1)&2)|((s>>4)&1);
+            int iy=((s&2)<<1)|((s>>2)&2)|((s>>5)&1);
+            float u=(float(x)+(ix+r.value())*.125f)/float(width);
+            float v=(float(y)+(iy+r.value())*.125f)/float(height);
             V pixel=base+dx*u+dy*v;
             V o=perspective?origin:pixel+origin;
             float a;
-            V col=bvh.radiance(o,unit(pixel-o),light,r,a);
+            V col=bvh.radiance(o,unit(perspective ? pixel-o : origin*(-1.f)),light,up,right,a);
             sum=sum+col;alpha+=a;count++;
-            float l=dot(col,V{.2126f,.7152f,.0722f})+.35f*a;
-            float delta=l-avg; avg+=delta/count; m2+=delta*(l-avg);
-            if(count==4 && alpha==0)break;
-            if(count>=8 && count%4==0 && m2<.00012f*(count-1))break;
+            V delta=col-avg;
+            avg=avg+delta/float(count);
+            float da=a-avgAlpha;avgAlpha+=da/count;
+            m2+=dot(delta,col-avg)+da*(a-avgAlpha);
+            if(count==4 && alpha==0 && samples<64)break;
+            if((count==4 && samples<=16) || count==16){
+                if(m2<.000045f*(count-1))break;
+            }
         }
         float *dst=output+4*(y*width+x);
         dst[0]=sum.x/count;dst[1]=sum.y/count;dst[2]=sum.z/count;dst[3]=alpha/count;

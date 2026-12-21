@@ -942,35 +942,22 @@ class ViewerCanvas(
             self._hover_mark = self._draw_atom_halo([anchor], (1.0, 0.58, 0.08), (1.0, 0.88, 0.55), 1.34)
             self._hovered_atom = anchor
         caption = f"{self._symbols[anchor]}{anchor + 1}"
-        points = None
         if deleting and idx is None and guide is not None:
             caption = tr("删除 {atom} 的未连接空键", atom=f"{self._symbols[anchor]}{anchor + 1}")
         elif deleting and idx is not None:
             caption = tr("删除原子 {atom}", atom=f"{self._symbols[anchor]}{anchor + 1}")
-        elif placing:
-            if (
-                self._active_element == "H"
-                and idx is not None
-                and guide is None
-                and self.struct.symbol(idx) != "H"
-            ):
-                caption = tr("将 {sym}{num} 替换为 H", sym=self._symbols[idx], num=idx + 1)
-            else:
-                try:
-                    attach, direction, end, replaced, _, _, order = self._placement_target(pos, idx, guide)
-                    points = self.np.asarray([self.struct.atoms[attach].position, end], dtype="float32")
-                    caption = f"{self._symbols[attach]}{attach + 1} · {_chemistry().bond_order_name(order)} → {self._active_element}"
-                    if replaced is not None:
-                        caption += tr("（取代 H{n}）", n=replaced + 1)
-                except ValueError as error:
-                    caption = str(error)
+        elif self._atom_tool == "new_h":
+            caption += tr(" · 增加新的氢")
         elif self._place_mode == "element":
-            caption += tr(" → {el}（原位替换）", el=self._active_element)
-        if points is not None:
-            if self._preview_line is None:
-                self._preview_line = self.scene.visuals.Line(color=(1, 0.60, 0.1, 1), width=3, parent=self.view.scene)
-            self._preview_line.set_data(pos=points)
-        elif self._preview_line is not None:
+            if idx is not None and (self.struct.symbol(idx) != "H" or not placing):
+                caption += tr(" → {el}（原位替换）", el=self._active_element)
+            elif idx is not None:
+                caption += tr(" → {el}（沿键延伸）", el=self._active_element)
+            elif guide is not None:
+                caption += tr(" → {el}（沿空键连接）", el=self._active_element)
+        # Hover indicates an existing atom or site only. Never draw a new
+        # bond into empty space when no placement has been confirmed.
+        if self._preview_line is not None:
             self._preview_line.parent = None
             self._preview_line = None
         label = self._hover_label
@@ -1321,14 +1308,48 @@ class ViewerCanvas(
 
     # ── 事件：鼠标 ─────────────────────────────────────────────────────
     def _over_panel(self, pos):
-        """Qt 会忽略透明的绘制层。鼠标抓取期间也应避开可交互的子窗口。"""
-        from PySide6.QtWidgets import QWidget
-
+        """Check global hit geometry too. Tool windows are not canvas children."""
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtWidgets import QApplication, QWidget
+        from shiboken6 import isValid
         native = getattr(getattr(self, "canvas", None), "native", None)
-        return isinstance(native, QWidget) and native.childAt(int(pos[0]), int(pos[1])) is not None
+        if not isinstance(native, QWidget):
+            return False
+        if not isValid(native):
+            return True
+        pt = QPoint(round(pos[0]), round(pos[1]))
+        if (native.isVisible() and not native.rect().contains(pt)) or native.childAt(pt) is not None:
+            return True
+        screen = native.mapToGlobal(pt)
+        popup = QApplication.activePopupWidget()
+        if popup is not None:
+            return True  # Dismissing a popup cannot insert an atom.
+        if not native.isVisible():
+            return False
+        # A top-level tool can obscure the canvas even when native mouse
+        # capture or a platform compositor makes widgetAt return no child.
+        for panel in QApplication.topLevelWidgets():
+            if (panel is not native.window() and panel.isVisible()
+                    and panel.windowType() in (Qt.Tool, Qt.Popup, Qt.Dialog)
+                    and not panel.testAttribute(Qt.WA_TransparentForMouseEvents)
+                    and panel.frameGeometry().contains(screen)):
+                return True
+        for panel in (getattr(self, "_active_popover", None), getattr(self, "_measure_panel", None),
+                      getattr(self, "_group_dock", None), getattr(self, "_builder", None),
+                      getattr(getattr(self, "_builder", None), "parameters", None)):
+            if (isinstance(panel, QWidget) and isValid(panel) and panel.isVisible()
+                    and panel.rect().contains(panel.mapFromGlobal(screen))):
+                return True
+        # Covers sibling panels, their empty margins and floating tool cards.
+        target = QApplication.widgetAt(screen)
+        if target and target is not native and not target.isAncestorOf(native):
+            if not target.testAttribute(Qt.WA_TransparentForMouseEvents):
+                return True
+        return False
 
     def _on_mouse_press(self, event, *, is_double_click: bool = False):
         if self._over_panel(event.pos):
+            self._clear_hover()
             return
         if (
             getattr(self, "_drag_kind", None) is not None
@@ -1449,6 +1470,7 @@ class ViewerCanvas(
 
     def _on_mouse_double_click(self, event):
         if self._over_panel(event.pos):
+            self._clear_hover()
             return
         mods = getattr(event, "modifiers", ())
         ctrl = _is_ctrl(mods)
@@ -1687,7 +1709,7 @@ class ViewerCanvas(
             )
             if not moved_far and not self._over_panel(pos):
                 self._click_select(pos, getattr(event, "modifiers", ()))
-        elif kind == "right":
+        elif kind == "right" and not self._over_panel(pos):
             moved_far = (
                 press_pos is not None
                 and self.np.hypot(pos[0] - press_pos[0], pos[1] - press_pos[1]) > 7.0
@@ -2076,7 +2098,8 @@ class ViewerCanvas(
         if center is not None:
             world_pos = center
         else:
-            world_pos = self._cursor_world(pos) if pos is not None else self.np.zeros(3)
+            world_pos = (self._cursor_world(pos) if pos is not None and anchor_idx is None
+                         and ov_idx is None else self.np.zeros(3))
         if smi.startswith("custom:"):
             from .fragment_library import FragmentLibrary
             try:
@@ -2371,9 +2394,21 @@ class ViewerCanvas(
             return
         ov_idx = self._pick_open_valence(pos) if pmode and idx is None and not alt else None
         if pmode == "element":
-            self._place_element_at(pos, hit_idx=idx, ov_idx=ov_idx, replace=alt)
+            # A heavy atom is an explicit replacement target. A terminal H
+            # stands for its bond to the scaffold. Guides remain extension sites.
+            replace = alt or (idx is not None and self.struct.symbol(idx) != "H")
+            self._place_element_at(pos, hit_idx=idx, ov_idx=ov_idx, replace=replace)
             return
         if pmode == "ring":
+            # A one-centre library group (for example NH₂) and the same
+            # element template have the same substitution semantics.
+            if idx is not None and self.struct.symbol(idx) != "H":
+                from .builder import _fragment_template
+                template = _fragment_template(self._active_ring_smi)
+                heavy = [a.symbol for a in template.atoms if a.symbol != "H"] if template else []
+                if len(heavy) == 1 and self._active_ring_smi == heavy[0]:
+                    self._replace_elements([idx], heavy[0], frag_key=_chemistry().default_fragment(heavy[0]))
+                    return
             self._place_ring_at(pos, anchor_idx=idx, ov_idx=ov_idx)
             return
         if self._atom_tool:
@@ -2485,6 +2520,8 @@ class ViewerCanvas(
             self._undo()
         elif ctrl and (text == "y" or kname == "y"):
             self._redo()
+        elif ctrl and not shift and (text == "x" or kname == "x"):
+            self._cut_selection()
         elif ctrl and (text == "c" or kname == "c"):
             self._copy_selection()
         elif ctrl and (text == "v" or kname == "v"):
@@ -2576,7 +2613,7 @@ class ViewerCanvas(
         if delta is not None:
             self._mutate("移动原子", lambda d=delta: self.struct.move_atom(i, *d), keep_selection=True)
 
-    def _remove_atoms(self, indices, *, terminal_h=False):
+    def _removal_indices(self, indices, *, terminal_h=False):
         idx_list = list(indices)
         sess = getattr(self, "_symmetry_session", None)
         if sess is not None and sess.is_constraining() and self.struct.n_atoms and idx_list:
@@ -2595,6 +2632,12 @@ class ViewerCanvas(
                             hydrogen_neighbors.setdefault(i, []).append(j)
                 removed.update(i for i, neighbors in hydrogen_neighbors.items()
                                if len(neighbors) == 1 and neighbors[0] in heavy)
+        return removed
+
+    def _remove_atoms(self, indices, *, terminal_h=False):
+        return self._remove_resolved(self._removal_indices(indices, terminal_h=terminal_h))
+
+    def _remove_resolved(self, removed):
         for index in sorted(removed, reverse=True):
             if index < self.struct.n_atoms:
                 self.struct.remove_atom(index)
@@ -2618,6 +2661,27 @@ class ViewerCanvas(
                 keep = max(branches, key=len)
                 to_remove.update(set.union(*branches) - keep)
         self._delete_atoms(to_remove)
+
+    def _cut_selection(self):
+        """Commit clipboard contents only after a successful, undoable removal."""
+        global _INTERNAL_CLIP_ACTIVE
+        if getattr(self, "_ext_pick", None) is not None:
+            return
+        if not self._selected:
+            self._status(tr("请先选择要剪切的原子。"))
+            return
+        fragment = None
+
+        def cut():
+            nonlocal fragment
+            removed = self._removal_indices(self._selected, terminal_h=True)
+            fragment = self.struct.substructure(sorted(removed))
+            self._remove_resolved(removed)
+
+        if self._mutate(tr("剪切原子"), cut, recenter=False):
+            self._clipboard = fragment
+            _INTERNAL_CLIP_ACTIVE = True
+            self._status(tr("已剪切 {n} 个原子", n=fragment.n_atoms))
 
     def _copy_selection(self):
         """把选中原子复制到内部剪贴板。"""
@@ -2690,6 +2754,31 @@ class ViewerCanvas(
         out, added = add_hydrogens_scoped(self.struct, target_sel)
         self.struct = out
         return added
+
+    def _add_one_hydrogen(self, idx):
+        """Explicit single-bond addition, independent of valence completion."""
+        if not 0 <= idx < self.struct.n_atoms:
+            return
+        from .vsepr_math import relax_vsepr_around_center
+        from core import settings
+        site = next((i for i, (a, _, order) in enumerate(self.struct.bond_sites)
+                     if a == idx and order == 1), None)
+        direction = (self.np.asarray(self.struct.bond_sites[site][1]) if site is not None
+                     else self._free_valence_direction(idx))
+        length = self._ideal_bond_len(self.struct.symbol(idx), "H")
+        xyz = self.np.asarray(self.struct.atoms[idx].position) + length * direction
+
+        def add():
+            if site is not None:
+                self.struct.remove_open_valence(site)
+            new_h = self._add_placed_atom("H", xyz, idx, 1)
+            symmetry = getattr(self, "_symmetry_session", None)
+            if (settings.get("vsepr_auto_relax", True)
+                    and not (symmetry and symmetry.is_constraining())
+                    and not any(a == idx for a, _, _ in self.struct.bond_sites)):
+                relax_vsepr_around_center(self.struct, idx, new_neighbor_idx=new_h)
+
+        self._mutate(tr("增加新的氢"), add, recenter=False)
 
     def _run_add_hydrogens(self):
         """执行作用域补氢并给出精准状态提示。"""
@@ -2848,6 +2937,7 @@ class ViewerCanvas(
         self._future.clear()
         self._changed(msg, keep_selection=keep_selection, recenter=recenter, rebuild=rebuild)
         self._notify_symmetry_geometry_changed(live=False)
+        return True
 
     def _changed(self, msg, keep_selection=False, *, recenter=True, rebuild=True):
         self._dirty = True
@@ -2986,6 +3076,10 @@ class ViewerCanvas(
         if first:
             self._live_snapshot = self.struct.copy()
             self._live_was_dirty = self._dirty
+        else:
+            # Each preview starts at the same geometry. Changing the moving
+            # group or dragging back and forth must not accumulate transforms.
+            self.struct = self._live_snapshot.copy()
         sess = getattr(self, "_symmetry_session", None)
         if sess is not None and sess.is_constraining():
             if not self._edit_with_constraint(fn, self._live_snapshot if first else self.struct.copy()):
@@ -2994,7 +3088,6 @@ class ViewerCanvas(
                 return
         else:
             fn()
-        self._dirty = True
         old=self._coords
         self._sync()
         panel=getattr(self,"_measure_panel",None)
@@ -3002,7 +3095,12 @@ class ViewerCanvas(
             self._rebuild()
         self._notify_symmetry_geometry_changed(live=True)
 
-    def _live_end(self):
+    def _live_end(self, *, commit=False):
+        # Only MeasurePanel's Apply action can accept a preview. Other edits,
+        # saving the structure and leaving the editor discard it.
+        if not commit:
+            self._live_cancel()
+            return
         if self._live_snapshot is not None:
             self._sync()
             self._rebuild()
@@ -3016,14 +3114,19 @@ class ViewerCanvas(
             self._notify_symmetry_geometry_changed(live=False)
 
     def _live_cancel(self):
+        panel = getattr(self, "_measure_panel", None)
+        if panel is not None:
+            panel._motion.stop()
+            panel._pending_pos = None
         if self._live_snapshot is None:
             return
         self.struct, self._live_snapshot = self._live_snapshot, None
-        self._dirty = self._live_was_dirty
+        self._dirty = getattr(self, "_live_was_dirty", getattr(self, "_dirty", False))
         self._sync()
         self._rebuild()
-        self._recenter()
         self._notify_symmetry_geometry_changed()
+        if panel is not None and panel.mode:
+            panel._refresh()
 
     def measure_panel(self):
         """SolidWorks 式测量/编辑栏（QDockWidget：可停靠/浮动/关闭/改大小）。"""
@@ -3055,6 +3158,7 @@ class ViewerCanvas(
 
     def _redo(self):
         self._finish_gimbal_drag()
+        self._live_cancel()
         if not self._future:
             self._status(tr("无重做"))
             return
@@ -3458,6 +3562,7 @@ class ViewerCanvas(
                 menu.addAction(tr("在选区中心放置片段（{rn}）", rn=rn_cur), self._place_ring_at_selection_center)
 
             menu.addSeparator()
+            menu.addAction(tr("剪切\tCtrl+X"), self._cut_selection)
             menu.addAction(tr("复制\tCtrl+C"), self._copy_selection)
             if has_clip:
                 menu.addAction(tr("粘贴（{n} 个原子）\tCtrl+V", n=clip.n_atoms), self._paste)

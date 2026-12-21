@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QDialog, QLabel, QProgressBar, QPushButton, QVBoxL
 from shiboken6 import isValid
 from core.cancellation import CancellationToken, cancellation_scope, checkpoint
 from core.i18n import tr
+from core import ui_tokens as T
 from core.tasks import run_in_background
 from vendor.orcaview.publication import capture, render, legend_image
 from file_output import export_image
@@ -18,7 +19,8 @@ from file_output import export_image
 def start(host, canvas, doc, path, options, fmt, transparent):
     w, h = options["width"], options["height"]
     try:
-        scene = capture(canvas, w, h, "white" if options.get("white") else None)
+        scene = capture(canvas, w, h, "white" if options.get("white") else None,
+                        legend_position=options["legend"], legend_size=options["legend_size"])
     except Exception as e:
         QMessageBox.warning(host, tr("导出失败"), str(e))
         return
@@ -27,24 +29,42 @@ def start(host, canvas, doc, path, options, fmt, transparent):
     dialog.setWindowTitle(title)
     layout = QVBoxLayout(dialog)
     bar = QProgressBar()
-    bar.setRange(0, 100)
+    bar.setObjectName("publicationProgress")
+    bar.setRange(0, 10000)
+    bar.setFixedHeight(7)
+    bar.setStyleSheet(
+        f"QProgressBar {{ border: none; border-radius: 2px; background: {T.SURFACE_SUNKEN}; }}"
+        f"QProgressBar::chunk {{ background: {T.ACCENT}; border-radius: 2px; }}")
+    bar.setTextVisible(False)
+    bar.setValue(0)
     stage = QLabel()
-    dialog.setMinimumWidth(320)
+    dialog.setMinimumWidth(396)
+    layout.setSpacing(12)
     cancel = QPushButton(tr("取消"))
     layout.addWidget(stage)
     layout.addWidget(bar)
-    layout.addWidget(cancel)
+    layout.addWidget(cancel, alignment=Qt.AlignRight)
     token = CancellationToken()
     dialog.rejected.connect(token.cancel)
     host.destroyed.connect(token.cancel)
     cancel.clicked.connect(dialog.reject)
     owner = (doc or {}).get("_load_token")
     generation = (doc or {}).get("_load_gen")
-    status = [1]
+    status = [1.]
+    phase = ["prepare"]
+    shown = 0.
+    finished = False
     started = time.monotonic()
     timer = QTimer(dialog)
 
+    def dispose():
+        if isValid(dialog):
+            timer.stop()
+            dialog.hide()
+            dialog.deleteLater()
+
     def refresh():
+        nonlocal shown
         if not isValid(host) or not isValid(dialog):
             token.cancel()
             return
@@ -55,15 +75,33 @@ def start(host, canvas, doc, path, options, fmt, transparent):
         ):
             token.cancel()
         if token.cancelled():
-            dialog.hide()
+            dispose()
             return
-        elapsed = int(time.monotonic() - started)
-        stage.setText(f"{title}  ·  {w} × {h}  ·  {elapsed // 60:02d}:{elapsed % 60:02d}")
-        bar.setValue(status[0])
-        dialog.show()
+        if finished and shown >= 100.:
+            dispose()
+            return
+        age = time.monotonic() - started
+        if age < .2:
+            return
+        elapsed = int(age)
+        pct = status[0]
+        if pct >= 97:
+            text = tr("正在写入图像…")
+        elif phase[0] == "lighting":
+            text = tr("正在计算光照与阴影…")
+        elif phase[0] == "render":
+            text = tr("正在渲染图像…")
+        else:
+            text = tr("正在整理场景…")
+        stage.setText(f"{text}  ·  {w} × {h}  ·  {elapsed // 60:02d}:{elapsed % 60:02d}")
+        remaining = max(0., pct-shown)
+        shown += min(remaining, 6. if finished else 3.5, remaining*.24 + (.8 if finished else .15))
+        bar.setValue(round(shown*100))
+        if dialog.isHidden():
+            dialog.show()
 
     timer.timeout.connect(refresh)
-    timer.start(200)
+    timer.start(30)
 
     def work():
         with cancellation_scope(token.cancelled):
@@ -74,6 +112,7 @@ def start(host, canvas, doc, path, options, fmt, transparent):
                 options["samples"],
                 transparent,
                 lambda pct: status.__setitem__(0, max(status[0], pct)),
+                stage=lambda name: phase.__setitem__(0, name),
             )
             image = legend_image(image, scene.legend, options["legend"], options["legend_size"])
             checkpoint()
@@ -83,10 +122,15 @@ def start(host, canvas, doc, path, options, fmt, transparent):
             return stats
 
     def done(result, error):
+        nonlocal finished
         if isValid(dialog):
-            timer.stop()
-            dialog.hide()
-            dialog.deleteLater()
+            if not result or error or token.cancelled() or dialog.isHidden():
+                dispose()
+            else:
+                finished = True
+                cancel.setEnabled(False)
+                status[0] = 100.
+                timer.start(16)
         if not isValid(host) or token.cancelled() or isinstance(error, CancelledError):
             return
         if error or not result:

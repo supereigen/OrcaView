@@ -1773,7 +1773,7 @@ class OrbitalPanel(
     exportImageRequested = Signal()
     exportTransparentRequested = Signal()
     progressChanged = Signal(int, str)
-    progressFinished = Signal()
+    progressFinished = Signal(bool)
     moreToggled = Signal(bool)
     meshQualityRequested = Signal(str)
     projectionFovRequested = Signal(float)

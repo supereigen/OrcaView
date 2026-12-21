@@ -196,12 +196,14 @@ class ElementPickerPopover(Popover):
         initial_fragment: str | None = None,
         initial_fill: str = "hydrogens",
         replacing: bool = False,
+        pinning: bool = False,
         available: set[str] | None = None,
     ):
         super().__init__(parent)
         self._initial_symbol = initial_symbol if initial_symbol in ELEMENTS else "C"
         self._initial_fragment = initial_fragment
         self._replacing = replacing
+        self._pinning = pinning
         self._available = available
         self._selected = self._initial_symbol
         self._tiles: dict[str, ElementTile] = {}
@@ -340,10 +342,10 @@ class ElementPickerPopover(Popover):
         )
         self.fill_seg.setFixedWidth(150)
         self.fill_seg.set_current(initial_fill, emit=False)
-        self.fill_seg.setVisible(not self._replacing)
+        self.fill_seg.setVisible(not self._replacing and not self._pinning)
         row.addWidget(self.fill_seg)
 
-        verb = tr("替换为") if self._replacing else tr("放置")
+        verb = tr("添加") if self._pinning else tr("替换为") if self._replacing else tr("放置")
         self.btn_commit = PrimaryButton(f"{verb} {self._selected}", self._frag_section)
         self.btn_commit.setFixedHeight(28)
         self.btn_commit.setEnabled(self._tiles[self._selected].isEnabled())
@@ -401,7 +403,7 @@ class ElementPickerPopover(Popover):
         tile.setChecked(True)
         if not self._replacing and changed and tile.cat_key == "transition":
             self.fill_seg.set_current("guides", emit=False)
-        verb = tr("替换为") if self._replacing else tr("放置")
+        verb = tr("添加") if self._pinning else tr("替换为") if self._replacing else tr("放置")
         self.btn_commit.setText(f"{verb} {symbol}")
         self.btn_commit.setEnabled(True)
         if changed or not self._frag_cards:

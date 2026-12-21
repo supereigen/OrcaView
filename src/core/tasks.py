@@ -11,7 +11,7 @@ from queue import SimpleQueue
 from threading import Lock, Thread
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from core.cancellation import CancellationToken, cancellation_scope
 
@@ -51,6 +51,32 @@ _BRIDGE = _Bridge()
 _POOL = _WorkerPool(4, "OrcaView")
 _CONTROL = _WorkerPool(2, "OrcaControl")
 _SSH = _WorkerPool(4, "OrcaSSH")
+
+
+class ProgressRelay:
+    """Sample the newest worker update on the GUI thread without filling the event queue."""
+
+    def __init__(self, send):
+        self._latest = self._sent = None
+        self._send = send
+        self._timer = QTimer()
+        self._timer.timeout.connect(self._flush)
+        self._timer.start(40)
+
+    def __call__(self, pct, stage):
+        # Worker thread. Publish both values in one immutable snapshot.
+        self._latest = (float(pct), stage)
+
+    def _flush(self):
+        update = self._latest
+        if update is not None and update != self._sent and self._send:
+            self._sent = update
+            self._send(*update)
+
+    def stop(self):
+        self._timer.stop()
+        self._timer.deleteLater()
+        self._send = None
 
 
 def run_in_background(fn: Callable, args: tuple = (),

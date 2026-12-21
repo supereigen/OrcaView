@@ -346,6 +346,7 @@ datas = [
     (str(root / "THIRD_PARTY_NOTICES.md"), "."),
     (str(root / "licenses"), "licenses"),
     (str(root / "assets" / "orca_view.png"), "assets"),
+    (str(root / "assets" / "toolbar"), "assets/toolbar"),
     (str(root / "assets" / "orca_view.ico"), "assets"),
     (str(src / "modules" / "structure_editor" / "ring_catalog_baked.json"), r"modules\structure_editor"),
     (str(src / "modules" / "structure_editor" / "fragment_previews_baked.json"), r"modules\structure_editor"),
@@ -444,6 +445,7 @@ coll = COLLECT(
           --add-data "$(Join-Path $PSScriptRoot 'THIRD_PARTY_NOTICES.md');." `
           --add-data "$(Join-Path $PSScriptRoot 'licenses');licenses" `
           --add-data "$(Join-Path $PSScriptRoot 'assets\orca_view.png');assets" `
+          --add-data "$(Join-Path $PSScriptRoot 'assets\toolbar');assets/toolbar" `
           --add-data "$(Join-Path $PSScriptRoot 'assets\orca_view.ico');assets" `
           --add-data "$(Join-Path $PSScriptRoot 'src\modules\structure_editor\ring_catalog_baked.json');modules\structure_editor" `
           --add-data "$(Join-Path $PSScriptRoot 'src\modules\structure_editor\fragment_previews_baked.json');modules\structure_editor" `
@@ -464,7 +466,15 @@ coll = COLLECT(
 
     if ($isOnedir) {
         # 第一级零风险后置裁剪：移除 PySide6 hook 隐式带入的未用 QML/Quick/PDF/Network/TLS/冷门图像插件与非中文翻译
-        $internalDir = Join-Path $package "_internal"
+        # .NET resolves relative paths against the caller's process directory,
+        # which can differ from the PowerShell location in isolated builds.
+        $internalDir = Join-Path (Join-Path $PSScriptRoot $package) "_internal"
+        $iconRoot = Join-Path $internalDir "assets\toolbar"
+        foreach ($svg in Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot "assets\toolbar") -Filter "*.svg" -File) {
+            if (-not (Test-Path -LiteralPath (Join-Path $iconRoot $svg.Name) -PathType Leaf)) {
+                throw "Missing toolbar artwork: $($svg.Name)"
+            }
+        }
         [IO.File]::WriteAllText((Join-Path $internalDir "BUILD_ID"), [DateTime]::UtcNow.Ticks.ToString(), [Text.Encoding]::ASCII)
         $qtDir = Join-Path $internalDir "PySide6"
         if (Test-Path $qtDir) {
@@ -673,6 +683,9 @@ cl /nologo /utf-8 /O2 /MT /std:c++20 /EHsc /W4 /WX /DUNICODE /D_UNICODE /DORCA_V
     }
 }
 
+if ($isOnedir -and -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "build\_internal\BUILD_ID"))) {
+    throw "Incomplete Windows build"
+}
 Write-Host "OK"
 Write-Host ""
 Write-Host "== artifacts =="

@@ -127,7 +127,19 @@ def ask_highres_export_options(
     backend=QComboBox()
     backend.addItem(tr("高清视图 · OpenGL"),"gl")
     if canvas is not None and not getattr(parent,"_editing",False):
+        from vendor.orcaview.publication import library
+        orbital = has_orbitals and getattr(canvas, "_orbital_style", "") != "wireframe"
+        surface = (getattr(canvas, "_surface_kind", None) == "esp"
+                   and getattr(canvas, "_surface_style", "") != "wireframe"
+                   and bool(getattr(canvas, "_surface_result", None)))
         backend.addItem(tr("出版级光追")+" · CPU","cpu")
+        if orbital or surface:
+            try:
+                library()
+            except (OSError, AttributeError, RuntimeError):
+                backend.removeItem(1)
+            else:
+                backend.setCurrentIndex(1)
     samples=QComboBox()
     for n in (4,16,64):
         samples.addItem(tr("最多 {n} 次 / 像素",n=n),n)
@@ -137,7 +149,7 @@ def ask_highres_export_options(
     def change_backend():
         cpu=backend.currentData()=="cpu"
         form.setRowVisible(samples,cpu)
-        cb_ssaa.setEnabled(not cpu)
+        cb_ssaa.setVisible(not cpu)
     backend.currentIndexChanged.connect(change_backend)
     change_backend()
     legend=QComboBox()

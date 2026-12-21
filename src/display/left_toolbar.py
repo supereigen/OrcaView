@@ -19,7 +19,7 @@ RAIL_GROUPS = (
     (("editor", "分子编辑"), ("atom_groups", "原子群"), ("symmetry", "点群与对称性")),
     (("results", "计算结果"),),
     (("job_submit", "创建输入文件"), ("job_runner", "作业监控")),
-    (("surfaces", "分子表面"),),
+    (("surfaces", tr("分子表面", _lang="zh_CN")),),
 )
 
 # 兼容导出顺序
@@ -37,7 +37,8 @@ PRIMARY_TOOLS = (
 
 RESULT_TOOLS = (
     ("opt", "优化与反应路径"), ("vib", "振动频率"), ("spectra", "光谱"),
-    ("charges", "原子电荷"), ("bond_orders", "键级分析"), ("orbitals", "分子轨道"), ("thermo", "热化学"),
+    ("charges", "电荷布局"), ("bond_orders", "键级分析"), ("orbitals", "分子轨道"), ("surfaces", tr("分子表面", _lang="zh_CN")),
+    ("thermo", "热化学"),
     ("md", "分子动力学"), ("em", "电磁性质"), ("compute", "计算详情"),
     ("input", "还原输入"),
 )
@@ -133,8 +134,9 @@ class _RailButton(QToolButton):
         self.setAccessibleName(label)
         self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.setFixedSize(36, 36)
-        self.setIcon(make_tool_icon(act_id, 20))
-        self.setIconSize(QSize(20, 20))
+        size = 22 if act_id in ("mol_info", "editor", "job_submit", "surfaces") else 20
+        self.setIcon(make_tool_icon(act_id, size))
+        self.setIconSize(QSize(size, size))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_active(self, active: bool) -> None:

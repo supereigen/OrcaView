@@ -64,6 +64,281 @@ class EditorToolbarTests(unittest.TestCase):
         QTest.keyRelease(self.host, Qt.Key_Tab)
         self.assertIsNone(self.ctrl.wheel)
 
+    def test_pin_twenty_and_use_independent_fragment_categories(self):
+        self.vc._enter_place_mode("element")
+        params = self.pal.parameters
+        bar = params.quick
+        self.assertLess(params.pick.mapTo(params, QPoint()).x(), bar.x())
+        bar.add.click()
+        pop = self.vc._active_popover
+        self.assertTrue(pop._pinning)
+        self.assertFalse(pop._tiles["C"].isEnabled())
+        pop.select_symbol("Br")
+        pop.commit()
+        self.assertEqual(bar.buttons[6].symbol, "Br")
+        self.assertTrue(bar.add.isVisible())
+        names = "C N O H S F Cl Br Si P Fe Al Cu Zn Mg Se Ni Mn Ag Au I".split()
+        raw = [[sym, None] for sym in names]
+        self.pal._save_bar(quick_elements=normalized_elements(raw))
+        self.app.processEvents()
+        self.assertEqual(len(normalized_elements(raw)), 20)
+        self.assertFalse(bar.add.isVisible())
+        self.assertEqual(len({b.y() for b in bar.buttons}), 2)
+        self.assertTrue(self.host.rect().contains(params.geometry()))
+        self.vc._enter_place_mode("ring")
+        self.app.processEvents()
+        self.assertTrue(params.fragments.isVisible())
+        from .fragment_bar import DEFAULTS
+        buttons = params.fragments.buttons[:8]
+        self.assertEqual(tuple(b.category.key for b in buttons), DEFAULTS)
+        self.assertEqual(len({b.key for b in buttons}), len(DEFAULTS))
+        self.assertTrue(params.fragments.add.isVisible())
+        selected = buttons[3].key
+        buttons[3].click()
+        self.assertEqual(self.vc._active_ring_key, selected)
+        self.assertFalse(self.vc._history)
+
+    def test_fragment_category_shortcuts_pin_and_settings_are_independent(self):
+        from .fragment_bar import DEFAULTS, PIN, FragmentBarPreferences, items
+        from .fragment_library import FragmentLibrary
+        from display.editor_toolbar import preferences
+        library = FragmentLibrary()
+        pinned = tools.DEFAULTS["ring"][5]
+        wheel_slots = [tools.DEFAULTS["ring"][1]]
+        self.pal._save_bar(favorites={"ring": wheel_slots})
+        self.vc._enter_place_mode("ring")
+        self.app.processEvents()
+        bar = self.pal.parameters.fragments
+        self.assertEqual(tuple(bar.config), DEFAULTS)
+        self.assertEqual(items([None, "invalid", {}, PIN+"stale", "arene", "arene"], library), ["arene"])
+        selected = [PIN+pinned, "arene", "functional"]
+        self.pal._save_bar(fragment_bar=selected)
+        self.app.processEvents()
+        self.assertEqual(preferences()["favorites"]["ring"], wheel_slots)
+        self.assertEqual(preferences()["fragment_bar"], selected)
+        self.assertEqual(bar.buttons[0].key, pinned)
+        self.assertIsNone(bar.buttons[0].category)
+        bar.buttons[0].click()
+        self.assertEqual(self.vc._active_ring_key, pinned)
+        self.assertNotEqual(bar.buttons[2].key, pinned)
+        draft = FragmentBarPreferences(selected, self.host)
+        self.addCleanup(draft.deleteLater)
+        draft.list.setCurrentRow(1)
+        draft.up.click()
+        self.assertEqual(draft.value()[0], "arene")
+        draft.remove.click()
+        self.assertNotIn("arene", draft.value())
+        draft.reject()
+        self.assertEqual(preferences()["fragment_bar"], selected)
+        self.pal._save_bar(fragment_bar=[])
+        self.assertTrue(bar.add.isVisible())
+        self.assertTrue(all(b.isHidden() for b in bar.buttons))
+
+    def test_fragment_family_popup_remembers_selection_and_does_not_place(self):
+        from .fragment_bar import _CategoryPicker
+        self.vc._enter_place_mode("ring")
+        self.app.processEvents()
+        bar = self.pal.parameters.fragments
+        button = bar.buttons[1]
+        self.assertEqual(button.category.key, "alicyclic")
+        QTest.mouseDClick(button, Qt.LeftButton, pos=button.rect().center())
+        self.app.processEvents()
+        pop = QApplication.activePopupWidget()
+        self.assertIsInstance(pop, _CategoryPicker)
+        self.assertEqual({c.key for c in pop.cards}, {e.key for e in button.category.entries})
+        choice = pop.cards[1].key
+        pop.cards[1].click()
+        self.app.processEvents()
+        self.assertEqual(self.vc._active_ring_key, choice)
+        self.assertEqual(button.key, choice)
+        self.assertTrue(button.isChecked())
+        self.assertEqual(settings.get(RECENT_KEY, [])[0], choice)
+        QTest.mouseClick(button, Qt.RightButton)
+        self.app.processEvents()
+        pop = QApplication.activePopupWidget()
+        self.assertIsInstance(pop, _CategoryPicker)
+        QTest.keyClick(pop, Qt.Key_Escape)
+        self.app.processEvents()
+        self.assertEqual(button.key, choice)
+        self.assertFalse(self.vc._history)
+        bar.add.click()
+        menu = QApplication.activePopupWidget()
+        self.assertIsNotNone(menu)
+        count = len(bar.config)
+        menu.actions()[1].trigger()
+        menu.close()
+        self.app.processEvents()
+        self.assertEqual(len(bar.config), count+1)
+        self.assertFalse(self.vc._history)
+        self.assertTrue(bar.add.isVisible())
+
+    def test_cut_includes_attached_hydrogens_and_rolls_back_clipboard(self):
+        from . import viewer
+        from types import SimpleNamespace
+        vc = self.vc
+        prior = _ethane()
+        self.enterContext(patch.object(viewer, "_SHARED_CLIPBOARD", prior))
+        self.enterContext(patch.object(viewer, "_INTERNAL_CLIP_ACTIVE", True))
+        vc._selected = [0]
+        vc._symmetry_session = SimpleNamespace(
+            is_constraining=lambda:True, expand_indices=lambda *_:[0,1], frame=None)
+        with patch("modules.structure_editor.symmetry_edit.apply_edit",
+                   side_effect=ValueError("unavailable")):
+            vc._cut_selection()
+        self.assertIs(vc._clipboard,prior)
+        self.assertEqual(vc.struct.n_atoms,8)
+        self.assertEqual(vc._selected,[0])
+        self.assertFalse(vc._history)
+        vc._symmetry_session = None
+        vc._cut_selection()
+        self.assertEqual(vc.struct.n_atoms,4)
+        self.assertEqual(vc._clipboard.n_atoms,4)
+        self.assertEqual(len(vc._clipboard.bonds()),3)
+        self.assertEqual(len(vc._history),1)
+        vc._undo()
+        self.assertEqual(vc.struct.n_atoms,8)
+        self.assertEqual(vc._clipboard.n_atoms,4)
+
+    def test_edge_motion_click_and_resize(self):
+        self.vc._enter_place_mode("element")
+        btn = self.pal.parameters.quick.buttons[2]
+        QTest.mousePress(btn, Qt.LeftButton, pos=QPoint(3, 15))
+        QTest.mouseMove(btn, QPoint(-3, 15))
+        QTest.mouseRelease(btn, Qt.LeftButton, pos=QPoint(-3, 15))
+        self.assertEqual(self.vc._active_element, "O")
+        grip = self.pal._resize_grip
+        initial = self.pal.width()
+        QTest.mousePress(grip, Qt.LeftButton, pos=QPoint(5,5))
+        QTest.mouseMove(grip, QPoint(-110, 5))
+        QTest.mouseRelease(grip, Qt.LeftButton, pos=QPoint(5,5))
+        self.assertLess(self.pal.width(), initial)
+        smaller = self.pal.width()
+        self.pal.configure()
+        self.assertEqual(self.pal.width(), smaller)
+        self.pal.home.click()
+        self.assertEqual(self.pal.width(), initial)
+        self.assertTrue(self.host.window().testAttribute(Qt.WA_AlwaysShowToolTips))
+
+    def test_fragment_popup_drag_and_mouse_ownership(self):
+        vc = self.vc
+        vc._enter_place_mode("ring")
+        vc._open_ring_library()
+        pop = vc._active_popover
+        self.addCleanup(pop.close)
+        self.app.processEvents()
+        pop.move(self.host.mapToGlobal(QPoint(4,4)))
+        pos = pop.pos()
+        QTest.mousePress(pop._header, Qt.LeftButton, pos=QPoint(4,10))
+        QTest.mouseMove(pop._header, QPoint(28,34))
+        QTest.mouseRelease(pop._header, Qt.LeftButton, pos=QPoint(4,10))
+        self.assertNotEqual(pos, pop.pos())
+        covered = self.host.mapFromGlobal(pop._surface.mapToGlobal(QPoint(6,60)))
+        self.assertTrue(vc._over_panel((covered.x(), covered.y())))
+        grid = pop.grid
+        point = grid.visualItemRect(grid.item(1)).center()
+        with patch.object(vc, "_select_fragment_template") as place:
+            QTest.mouseClick(grid.viewport(), Qt.LeftButton, pos=point)
+            self.assertTrue(pop.isVisible())
+            place.assert_not_called()
+            QTest.mouseClick(grid.viewport(), Qt.LeftButton, pos=point)
+            self.assertFalse(pop.isVisible())
+            place.assert_called_once()
+            vc._open_ring_library()
+            pop2 = vc._active_popover
+            self.addCleanup(pop2.close)
+            self.app.processEvents()
+            q = pop2.grid.visualItemRect(pop2.grid.item(1)).center()
+            QTest.mouseDClick(pop2.grid.viewport(), Qt.LeftButton, pos=q)
+            self.assertFalse(pop2.isVisible())
+            self.assertEqual(place.call_count, 2)
+
+    def test_element_and_amino_group_replace_oxygen_but_extend_hydrogen(self):
+        from .model import Atom
+        def methanol():
+            s = Structure([Atom("C",0.,0.,0.), Atom("O",1.43,0.,0.), Atom("H",1.75,.91,0.)])
+            s.add_bond(0,1,1)
+            s.add_bond(1,2,1)
+            return s
+        for use_group in (True, False):
+            for target in (1, 2):
+                vc = self.vc
+                vc.struct = methanol()
+                vc._sync()
+                if use_group:
+                    tools.select_shortcut_fragment(vc, "氨基|N#0", None)
+                else:
+                    tools.choose_element(vc, "N", "pyramidal_n")
+                with patch.object(vc, "_pick", return_value=target):
+                    vc._click_select((10,20), ())
+                if target == 1:
+                    self.assertEqual(vc.struct.symbol(1), "N")
+                    self.assertEqual(len(vc.struct.neighbors(1)), 3)
+                    self.assertEqual(vc.struct.n_atoms, 4)
+                else:
+                    self.assertEqual(vc.struct.symbol(1), "O")
+                    self.assertTrue(any(vc.struct.symbol(i)=="N" for i in vc.struct.neighbors(1)))
+                vc._undo()
+                self.assertEqual(vc.struct.to_xyz(), methanol().to_xyz())
+
+    def test_single_hydrogen_addition_reorients_ammonia_once(self):
+        import numpy as np
+        from .model import Atom
+        vc = self.vc
+        vc.struct = Structure([Atom("N",0.,0.,0.), Atom("H",0.,1.,0.),
+                               Atom("H",.94,-.33,0.), Atom("H",-.45,-.33,.83)])
+        vc._sync()
+        raw = vc.struct.to_xyz()
+        vc._selected = [0]
+        vc._refresh_builder()
+        self.pal.tools["add_h"].click()
+        self.assertEqual(vc.struct.n_atoms, 5)
+        self.assertEqual(vc.struct.bond_order(0,4),1)
+        angles = [vc.struct.angle(i,0,j) for i in range(1,5) for j in range(1,i)]
+        np.testing.assert_allclose(angles, 109.47122, atol=1.e-4)
+        self.assertEqual(len(vc._history), 1)
+        vc._undo()
+        self.assertEqual(vc.struct.to_xyz(),raw)
+
+    def test_add_h_keeps_ring_and_frozen_positions(self):
+        from . import ring_library
+        from core.atom_groups import DEFAULT_FREEZE_GROUP
+        import numpy as np
+        vc = self.vc
+        ring = ring_library.get_ready_structure("C1CCCCC1").copy()
+        cap = next(i for i in ring.neighbors(0) if ring.symbol(i) == "H")
+        ring.remove_atom(cap)
+        fixed = next(i for i in ring.neighbors(0) if ring.symbol(i) == "H")
+        ring.atom_groups = {DEFAULT_FREEZE_GROUP: {"atoms": [fixed], "kind": "geometry"}}
+        vc.struct = ring
+        vc._sync()
+        before = vc._coords.copy()
+        vc._add_one_hydrogen(0)
+        np.testing.assert_allclose(vc._coords[:-1], before, atol=1.e-10)
+        self.assertEqual(vc.struct.bond_order(0, len(before)), 1)
+        self.assertEqual(vc.struct.symbol(len(before)), "H")
+
+    def test_all_measurement_previews_require_apply(self):
+        import numpy as np
+        vc = self.vc
+        for mode, indices in (("bond", [0,1]), ("angle",[2,0,1]), ("dihedral",[2,0,1,5])):
+            with self.subTest(mode=mode):
+                vc._selected = list(indices)
+                vc._builder_measure(mode, force_open=True)
+                initial = vc._coords.copy()
+                panel = vc.measure_panel()
+                self.assertEqual(panel._order_seg._order, ["0","0.5","1","15","2","3"])
+                self.assertGreaterEqual(panel.apply_btn.width(),panel.apply_btn.sizeHint().width())
+                panel._slider.setSliderDown(True)
+                panel._slider.setValue(620)
+                panel._slider.setSliderDown(False)
+                self.assertFalse(np.allclose(vc._coords, initial))
+                self.assertFalse(vc._history)
+                panel.close()
+                self.assertIsNone(vc._live_snapshot)
+                self.assertFalse(vc._dirty)
+                np.testing.assert_allclose(vc._coords, initial, atol=1.e-10)
+                self.assertFalse(vc._history)
+
     def test_default_layout_and_saved_user_choices(self):
         for raw in ({}, {"layout": "bad", "mode": "bad", "sides": {"horizontal": "left"}}):
             settings.set(LAYOUT_KEY, raw)
@@ -848,6 +1123,8 @@ class EditorToolbarTests(unittest.TestCase):
         vc._selected = [2, 0, 1]
         tools.invoke(vc, "angle:120")
         self.assertAlmostEqual(vc.struct.angle(2, 0, 1), 120.)
+        self.assertFalse(vc._history)
+        vc.measure_panel().apply_btn.click()
         self.assertEqual(len(vc._history), 1)
         vc.measure_panel().set_mode(None)
         vc._selected = [0, 1]

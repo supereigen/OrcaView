@@ -72,12 +72,12 @@ class VibrationI18nTests(unittest.TestCase):
                            [{"mode": 6, "freq": 1600.0, "imaginary": False},
                             {"mode": 7, "freq": 3700.0, "imaginary": False},
                             {"mode": 8, "freq": 3800.0, "imaginary": False}])
-        self.assertEqual(panel.chk_vectors.text(), "矢量箭头")
+        self.assertEqual(panel.chk_vectors.text(), "位移矢量")
         self.assertEqual(panel.btn_spectrum.text(), "红外")
         i18n.set_language("en_US", persist=False)   # 已打开的面板与窗口即时切换
         self.assert_english_ui(panel)
         self.assert_english_ui(dialog)
         i18n.set_language("zh_CN", persist=False)
-        self.assertEqual(panel.chk_vectors.text(), "矢量箭头")
+        self.assertEqual(panel.chk_vectors.text(), "位移矢量")
         self.assertEqual(panel.btn_spectrum.text(), "红外")
 

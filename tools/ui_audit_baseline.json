@@ -1,15 +1,15 @@
 {
  "app": {
   "hex_colors": 43,
-  "untranslated_cjk": 197
+  "untranslated_cjk": 196
  },
  "core": {
   "hex_colors": 1,
   "untranslated_cjk": 110
  },
  "display": {
-  "hex_colors": 106,
-  "untranslated_cjk": 115
+  "hex_colors": 103,
+  "untranslated_cjk": 96
  },
  "file_output": {
   "hex_colors": 1,
@@ -84,19 +84,19 @@
   "untranslated_cjk": 12
  },
  "modules/spectrum_viewer": {
-  "hex_colors": 16,
+  "hex_colors": 12,
   "untranslated_cjk": 7
  },
  "modules/structure_editor": {
   "hex_colors": 122,
-  "untranslated_cjk": 703
+  "untranslated_cjk": 696
  },
  "modules/structure_viewer": {
   "hex_colors": 16,
   "untranslated_cjk": 39
  },
  "modules/surface_viewer": {
-  "hex_colors": 15,
+  "hex_colors": 0,
   "untranslated_cjk": 6
  },
  "modules/symmetry_analyzer": {
@@ -117,6 +117,6 @@
  },
  "vendor": {
   "hex_colors": 0,
-  "untranslated_cjk": 67
+  "untranslated_cjk": 64
  }
 }

@@ -146,6 +146,14 @@ def atomic_mass(symbol: str) -> float:
     return float(lookup(sym)["z"] * 2.0)
 
 
+_SUBSCRIPTS = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
+
+
+def display_formula(formula: str) -> str:
+    """Typeset a Hill formula for plain-text labels. Never change file contents."""
+    return formula.translate(_SUBSCRIPTS)
+
+
 def hill_formula(counts: dict[str, int]) -> str:
     """元素计数 -> Hill 记法分子式（C 在前、H 次之、其余按字母序）。
 

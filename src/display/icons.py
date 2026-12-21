@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
-"""display.icons —— 左侧工具栏原创纯矢量简笔图标（QPainter，高 DPI 锐利，零外部图片）。"""
+"""display.icons —— 工具栏的 SVG 与 QPainter 高分辨率图标。"""
 from __future__ import annotations
 
 import math
+import sys
+from pathlib import Path
+
+from core import ui_tokens as T
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -21,6 +25,12 @@ RUBY_MIST = QColor(224, 62, 82, 24)
 EMERALD = QColor(16, 185, 129)
 MUTED = QColor(100, 116, 139)
 WHITE = QColor(255, 255, 255)
+
+ARTWORK = {
+    "tools": "T4-tools.svg", "settings": "S3-settings.svg",
+    "mol_info": "B3-mol-info.svg", "editor": "M26-F-editor.svg",
+    "job_submit": "F2-job-submit.svg", "surfaces": "V3-surfaces.svg",
+}
 
 # 兼容旧导出名
 INK = NAVY
@@ -70,6 +80,27 @@ def _lobe_brush(cx: float, cy: float, r: float, base: QColor,
 
 def make_tool_icon(action_id: str, size: int = 28) -> QIcon:
     """为指定工具 ID 生成与新版虎鲸轨道徽标同源的高清矢量 QIcon（2x HiDPI）。"""
+    if action_id in ARTWORK:
+        from PySide6.QtSvg import QSvgRenderer
+        root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+        renderer = QSvgRenderer(str(root / "assets" / "toolbar" / ARTWORK[action_id]))
+        if renderer.isValid():
+            # Leave a distinct chevron beside the 20 px tools symbol.
+            width = size + (12 if action_id == "tools" else 0)
+            pix = QPixmap(3 * width, 3 * size)
+            pix.fill(Qt.transparent)
+            painter = QPainter(pix)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.scale(3, 3)
+            renderer.render(painter, QRectF(0, 0, size, size))
+            if action_id == "tools":
+                painter.setPen(_pen(QColor(T.TEXT_2), 1.6))
+                y = size / 2 - 1
+                painter.drawLine(QPointF(size+3, y), QPointF(size+6, y+3))
+                painter.drawLine(QPointF(size+6, y+3), QPointF(size+9, y))
+            painter.end()
+            pix.setDevicePixelRatio(3)
+            return QIcon(pix)
     dpr = 2
     px = size * dpr
     pm = QPixmap(px, px)

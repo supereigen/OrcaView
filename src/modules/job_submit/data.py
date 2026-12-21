@@ -618,52 +618,52 @@ PRESETS: list[tuple[str, dict]] = [
     ("GFN2-xTB · 极速半经验优化", {"method": "GFN2-xTB", "basis": None, "task": "opt"}),
 ]
 
-# ---------------------------------------------------------------- 按任务类型智能推荐的计算模板（方法与基组页顶部）
+# ---------------------------------------------------------------- 按任务类型常用计算模板（方法与基组页顶部）
 # 每项: (显示名, {method, basis, dispersion?, def2j?}) — 仅填充方法/基组/色散，不覆盖用户已选任务类型
 TASK_METHOD_TEMPLATES: dict[str, list[tuple[str, dict]]] = {
     "opt": [
-        (tr("推荐 · r²SCAN-3c（快速高精度优化）"), {"method": "R2SCAN-3C", "basis": None, "dispersion": ""}),
-        (tr("通用 · B3LYP-D3BJ / def2-SVP（有机小分子优化）"), {"method": "B3LYP", "basis": "def2-SVP", "dispersion": "D3BJ"}),
+        (tr("常用 · r²SCAN-3c（快速几何优化）"), {"method": "R2SCAN-3C", "basis": None, "dispersion": ""}),
+        (tr("常用 · B3LYP-D3BJ / def2-SVP（有机小分子优化）"), {"method": "B3LYP", "basis": "def2-SVP", "dispersion": "D3BJ"}),
         (tr("高精度 · B3LYP-D3BJ / def2-TZVP"), {"method": "B3LYP", "basis": "def2-TZVP", "dispersion": "D3BJ"}),
-        (tr("配合物 · PBE0-D3BJ / def2-TZVP（过渡金属推荐）"), {"method": "PBE0", "basis": "def2-TZVP", "dispersion": "D3BJ"}),
+        (tr("配合物 · PBE0-D3BJ / def2-TZVP（过渡金属）"), {"method": "PBE0", "basis": "def2-TZVP", "dispersion": "D3BJ"}),
         (tr("弱相互作用 · ωB97X-D3 / def2-TZVP"), {"method": "WB97X-D3", "basis": "def2-TZVP", "dispersion": ""}),
         (tr("极速预优化 · GFN2-xTB（超大体系）"), {"method": "GFN2-xTB", "basis": None, "dispersion": ""}),
     ],
     "sp": [
-        (tr("推荐 · ωB97M-V / def2-TZVPP（高精度单点能）"), {"method": "WB97M-V", "basis": "def2-TZVPP", "dispersion": ""}),
-        (tr("通用高精度 · ωB97X-D3 / def2-TZVP"), {"method": "WB97X-D3", "basis": "def2-TZVP", "dispersion": ""}),
+        (tr("常用 · ωB97M-V / def2-TZVPP（高精度单点能）"), {"method": "WB97M-V", "basis": "def2-TZVPP", "dispersion": ""}),
+        (tr("常用 · ωB97X-D3 / def2-TZVP"), {"method": "WB97X-D3", "basis": "def2-TZVP", "dispersion": ""}),
         (tr("配合物 · PBE0-D3BJ / def2-TZVP"), {"method": "PBE0", "basis": "def2-TZVP", "dispersion": "D3BJ"}),
         (tr("经典 · B3LYP-D3BJ / def2-TZVPP"), {"method": "B3LYP", "basis": "def2-TZVPP", "dispersion": "D3BJ"}),
         (tr("金标准 · DLPNO-CCSD(T) / cc-pVTZ（耦合簇）"), {"method": "DLPNO-CCSD(T)", "basis": "cc-pVTZ", "dispersion": ""}),
         (tr("快速 · r²SCAN-3c"), {"method": "R2SCAN-3C", "basis": None, "dispersion": ""}),
     ],
     "freq": [
-        (tr("推荐 · r²SCAN-3c（快速频率与热化学）"), {"method": "R2SCAN-3C", "basis": None, "dispersion": ""}),
-        (tr("通用 · B3LYP-D3BJ / def2-SVP（有机振动频率）"), {"method": "B3LYP", "basis": "def2-SVP", "dispersion": "D3BJ"}),
+        (tr("常用 · r²SCAN-3c（快速频率与热化学）"), {"method": "R2SCAN-3C", "basis": None, "dispersion": ""}),
+        (tr("常用 · B3LYP-D3BJ / def2-SVP（有机振动频率）"), {"method": "B3LYP", "basis": "def2-SVP", "dispersion": "D3BJ"}),
         (tr("高精度 · PBE0-D3BJ / def2-TZVP"), {"method": "PBE0", "basis": "def2-TZVP", "dispersion": "D3BJ"}),
         (tr("高精度 · ωB97X-D3 / def2-TZVP"), {"method": "WB97X-D3", "basis": "def2-TZVP", "dispersion": ""}),
     ],
     "ts": [
-        (tr("推荐 · B3LYP-D3BJ / def2-SVP（过渡态初搜）"), {"method": "B3LYP", "basis": "def2-SVP", "dispersion": "D3BJ"}),
+        (tr("常用 · B3LYP-D3BJ / def2-SVP（过渡态初搜）"), {"method": "B3LYP", "basis": "def2-SVP", "dispersion": "D3BJ"}),
         (tr("反应能垒 · M062X-D3ZERO / def2-TZVP"), {"method": "M062X", "basis": "def2-TZVP", "dispersion": "D3ZERO"}),
         (tr("高精度 · ωB97X-D3 / def2-TZVP"), {"method": "WB97X-D3", "basis": "def2-TZVP", "dispersion": ""}),
         (tr("快速 · r²SCAN-3c（大体系过渡态 / 路径）"), {"method": "R2SCAN-3C", "basis": None, "dispersion": ""}),
         (tr("配合物 · PBE0-D3BJ / def2-SVP"), {"method": "PBE0", "basis": "def2-SVP", "dispersion": "D3BJ"}),
     ],
     "tddft": [
-        (tr("推荐 · CAM-B3LYP / def2-TZVP（长程校正激发态）"), {"method": "CAM-B3LYP", "basis": "def2-TZVP", "dispersion": ""}),
+        (tr("常用 · CAM-B3LYP / def2-TZVP（长程校正激发态）"), {"method": "CAM-B3LYP", "basis": "def2-TZVP", "dispersion": ""}),
         (tr("电荷转移 · ωB97X-D3 / def2-TZVP"), {"method": "WB97X-D3", "basis": "def2-TZVP", "dispersion": ""}),
-        (tr("通用发色团 · PBE0 / def2-TZVP"), {"method": "PBE0", "basis": "def2-TZVP", "dispersion": ""}),
+        (tr("发色团 · PBE0 / def2-TZVP"), {"method": "PBE0", "basis": "def2-TZVP", "dispersion": ""}),
         (tr("常规局部激发 · B3LYP / def2-TZVP"), {"method": "B3LYP", "basis": "def2-TZVP", "dispersion": ""}),
         (tr("快速预估 · PBE0 / def2-SVP"), {"method": "PBE0", "basis": "def2-SVP", "dispersion": ""}),
     ],
     "nmr": [
-        (tr("推荐 · PBE0-D3BJ / def2-TZVP（核磁屏蔽通用）"), {"method": "PBE0", "basis": "def2-TZVP", "dispersion": "D3BJ"}),
+        (tr("常用 · PBE0-D3BJ / def2-TZVP（核磁屏蔽）"), {"method": "PBE0", "basis": "def2-TZVP", "dispersion": "D3BJ"}),
         (tr("核磁专用基组 · B3LYP / pcSseg-2"), {"method": "B3LYP", "basis": "pcSseg-2", "dispersion": ""}),
         (tr("快速预估 · TPSS / def2-TZVP"), {"method": "TPSS", "basis": "def2-TZVP", "dispersion": ""}),
     ],
     "goat": [
-        (tr("推荐 · GFN2-xTB（全局构象搜索首选）"), {"method": "GFN2-xTB", "basis": None, "dispersion": ""}),
+        (tr("常用 · GFN2-xTB（全局构象搜索）"), {"method": "GFN2-xTB", "basis": None, "dispersion": ""}),
         (tr("极速力场 · GFN-FF（柔性大分子）"), {"method": "GFN-FF", "basis": None, "dispersion": ""}),
         (tr("DFT 精修 · r²SCAN-3c"), {"method": "R2SCAN-3C", "basis": None, "dispersion": ""}),
     ],
@@ -682,7 +682,7 @@ _TASK_TEMPLATE_FAMILY: dict[str, str] = {
 
 
 def recommended_templates_for_task(task_key: str) -> list[tuple[str, dict]]:
-    """按计算任务类型返回智能推荐的计算模板清单。"""
+    """按计算任务类型返回常用计算模板清单。"""
     fam = _TASK_TEMPLATE_FAMILY.get((task_key or "opt").strip().lower(), "opt")
     return list(TASK_METHOD_TEMPLATES.get(fam, TASK_METHOD_TEMPLATES["opt"]))
 

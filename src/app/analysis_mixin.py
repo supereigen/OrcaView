@@ -80,6 +80,7 @@ class AnalysisMixin:
         # 常用结果：扁平排列，不加分隔线
         add(tr("分子轨道"), "orbitals" in available,
             lambda checked=False: self._show_result_tab("orbitals"))
+        add(tr("分子表面"), "surfaces" in available, lambda: self._on_sidebar_action("result_surfaces"))
         add(tr("优化曲线"), has_opt, lambda: self._show_result_tab("opt"))
         add(tr("频率分析"), vib, lambda: self._show_dock_tab(1))
         add(tr("过渡态优化"), has_ts, lambda: self._show_result_tab("opt"))
@@ -276,45 +277,54 @@ class AnalysisMixin:
         if hasattr(self, "_show_result_tab"):
             self._show_result_tab(tid)
 
+    def _close_spectrum(self):
+        from shiboken6 import isValid
+        win = getattr(self, "_spectrum_win", None)
+        self._spectrum_win = self._spectrum_source = None
+        if win is not None and isValid(win):
+            win.close()
+
     def _open_spectrum(self, start: str | None = None) -> None:
         from modules.spectrum_viewer import build_specs, open_window
+        win = self._live_spectrum_window()
+        if win is not None and win.isVisible() and (not start or start in win.specs):
+            if start:
+                from PySide6.QtCore import Qt
+                idx = win.combo.findData(start, role=Qt.UserRole+1)
+                if idx >= 0:
+                    win.combo.setCurrentIndex(idx)
+                self._sync_spectrum_to_mode()
+            win.raise_()
+            win.activateWindow()
+            return
+        self._close_spectrum()
         specs = build_specs(getattr(self, "_meta", {}) or {})
         if not specs:
             return
-        if getattr(self, "_spectrum_win", None) is not None:
-            try:
-                if (start is None and self._spectrum_win.isVisible()
-                        and self._spectrum_source is self._meta):
-                    self._spectrum_win.raise_()
-                    self._spectrum_win.activateWindow()
-                    return
-                self._spectrum_win.close()
-            except Exception:  # noqa: BLE001
-                pass
         self._spectrum_source = self._meta
-        self._spectrum_win = open_window(specs, parent=self, start=start)
-        win = self._spectrum_win
+        self._spectrum_win = win = open_window(specs, parent=self, start=start)
+        self._track_child_window(win)
+        owner = id(win)
+
+        def detached(*_):
+            if id(getattr(self, "_spectrum_win", None)) == owner:
+                self._spectrum_win = self._spectrum_source = None
+
+        win.destroyed.connect(detached)
         panel = getattr(self, "vib_panel", None)
-        if panel is not None and hasattr(win, "set_frequency_scale"):
+        if panel is not None:
             win.set_frequency_scale(panel.freq_scale())
-        if hasattr(win, "peakActivated"):
-            win.peakActivated.connect(self._on_spectrum_peak)
-        if hasattr(win, "calcInputRequested"):
-            win.calcInputRequested.connect(lambda p: self._open_job_submit(preset_calc=p))
+        win.peakActivated.connect(self._on_spectrum_peak)
+        win.calcInputRequested.connect(lambda p: self._open_job_submit(preset_calc=p))
         self._sync_spectrum_to_mode()
-        if hasattr(self, "_child_windows"):
-            self._child_windows.append(self._spectrum_win)
 
     def _live_spectrum_window(self):
+        from shiboken6 import isValid
         win = getattr(self, "_spectrum_win", None)
-        if win is None:
-            return None
-        try:
-            win.isVisible()
-        except RuntimeError:  # 已被 Qt 销毁
-            self._spectrum_win = None
-            return None
-        return win
+        if (win is not None and isValid(win)
+                and getattr(self, "_spectrum_source", None) is self._meta):
+            return win
+        return None
 
     def _on_spectrum_peak(self, spec_name: str, pid) -> None:
         """光谱中选中谱线 → 振动模式 / NMR 原子联动。"""
@@ -500,7 +510,8 @@ class AnalysisMixin:
             from modules.vibration_viewer import VibrationPanel
             vib_panel = VibrationPanel()
             vib_panel.stateChanged.connect(self._on_vibration_changed)
-            vib_panel.saveRequested.connect(self._save_current_structure)
+            vib_panel.saveRequested.connect(lambda p=vib_panel: self._vibration_output(p, False))
+            vib_panel.inputRequested.connect(lambda p=vib_panel: self._vibration_output(p, True))
             vib_panel.jumpLastFrameRequested.connect(self._jump_to_last_frame_for_vib)
             vib_panel.vectorsVisibilityChanged.connect(self._on_vib_vectors_toggled)
             from core import settings as _settings
@@ -874,73 +885,73 @@ class AnalysisMixin:
         elif getattr(self, "vib_panel", None) is not None:
             self.vib_panel.set_motion_available(True)
 
+    def _vibration_output(self, panel, send_to_input):
+        if self.vib_panel is not panel or self._editing or self.canvas is None:
+            return
+        # The panel paused and discarded its draft before emitting the request.
+        # Copy the displayed static geometry, not the equilibrium or last OUT frame.
+        if send_to_input:
+            self._generate_input(list(self.canvas.symbols), self.canvas.coords.copy(),
+                                 vibration_geometry=True)
+        else:
+            self._save_current_structure(force_dialog=True)
+
     def _on_vibration_changed(self):
-        """面板偏移变化 → 多模式位移叠加；播放中按各自频率振荡，否则冻结。"""
-        if self.canvas is None or not len(self.canvas.symbols) or self.vib_panel is None:
+        """Build the static centre once. Only the selected mode oscillates."""
+        if self.canvas is None or not self.canvas.symbols or self.vib_panel is None or self._editing:
             return
         st = self.vib_panel.state()
-        offsets = st.get("offsets") or {}
-        if (offsets and getattr(self.vib_panel, "chk_vectors", None) is not None
-                and self.vib_panel.chk_vectors.isChecked()
+        offsets = st["offsets"]
+        moving = self.vib_panel.current_mode() if st["playing"] else None
+        if moving is not None and (not moving.can_animate or moving.index != st["mode"]):
+            moving = None
+        if ((offsets or moving) and self.vib_panel.chk_vectors.isChecked()
                 and not getattr(self.canvas, "_vib_arrows_on", False)):
             self._sync_vib_vectors()
-        modes, amps = [], []
-        for m in self._vib_modes:
-            if not m.can_animate:
-                continue  # 平动/转动零频：只列出，绝不作为振动位移
-            amp = offsets.get(m.index, 0.0)
-            if abs(amp) > 1e-9:
-                modes.append(m)
-                amps.append(amp)
-
-        if not modes:
-            # 全部归零：回到平衡结构并恢复高精度静态网格
+        modes = [m for m in self._vib_modes if m.can_animate and abs(offsets.get(m.index, 0.)) > 1.e-9]
+        if not modes and moving is None:
             self._vib_timer.stop()
-            if hasattr(self.canvas, "set_animation_mode"):
-                self.canvas.set_animation_mode(False)
+            self.canvas.set_animation_mode(False)
             if self._vib_base is not None:
                 self.canvas.set_coords(self._vib_base)
-            self._vib_base = None
-            self._vib_active = None
-            self._vib_signature = None
-            self._vib_t = 0.0
-            self.vib_panel.set_stats(0.0, 0.0)
+            self._vib_base = self._vib_active = self._vib_signature = None
+            self._vib_t = 0.
+            self.vib_panel.set_stats(0., 0.)
             return
 
         self.frame_dot_strip.pause()
         if self._vib_base is None:
             self._vib_base = self.canvas.coords.copy()
-        sig = tuple(sorted((m.index, round(a, 4)) for m, a in zip(modes, amps)))
-        if sig != self._vib_signature:
-            self._vib_signature = sig
-            self._vib_t = 0.0
-        self._vib_active = (modes, amps)
-
-        if st.get("playing"):
-            if hasattr(self.canvas, "set_animation_mode"):
-                self.canvas.set_animation_mode(True)
+        center = self._vib_base.copy()
+        for mode in modes:
+            center += offsets[mode.index] * mode.vectors
+        signature = (tuple((m.index, offsets[m.index]) for m in modes), st["mode"])
+        if signature != self._vib_signature:
+            self._vib_t = 0.
+        self._vib_signature = signature
+        self._vib_active = (modes, center, moving, st["amplitude"])
+        self._vib_timer.stop()
+        self.canvas.set_animation_mode(moving is not None)
+        self._apply_vibration(animate=moving is not None)
+        if moving is not None:
             self._vib_last_tick = None
             self._vib_timer.start()
-        else:
-            self._vib_timer.stop()
-            if hasattr(self.canvas, "set_animation_mode"):
-                self.canvas.set_animation_mode(False)
-            self._apply_vibration(animate=False)
 
     def _apply_vibration(self, animate: bool):
         if self._vib_base is None or self._vib_active is None:
             return
-        modes, amps = self._vib_active
-        from modules.vibration_viewer import displacement, displacement_stats
-        disp = displacement(modes, amps, animate=animate, t=self._vib_t)
-        if animate and len(modes) == 1 and getattr(self.canvas, "_instanced", False):
+        _, center, moving, amplitude = self._vib_active
+        from modules.vibration_viewer import displacement_stats
+        xyz = center
+        motion = None
+        if animate and moving is not None:
             import math
-            phase = float(amps[0]) * math.sin(2. * math.pi * self._vib_t) if modes[0].freq else 0.
-            self.canvas.set_coords(self._vib_base + disp,
-                                   motion=(self._vib_base, modes[0].vectors, phase))
-        else:
-            self.canvas.set_coords(self._vib_base + disp)
-        stats = displacement_stats(disp)
+            phase = amplitude * math.sin(2. * math.pi * self._vib_t)
+            xyz = center + phase * moving.vectors
+            if getattr(self.canvas, "_instanced", False):
+                motion = (center, moving.vectors, phase)
+        self.canvas.set_coords(xyz, motion=motion)
+        stats = displacement_stats(xyz - self._vib_base)
         self.vib_panel.set_stats(stats["max"], stats["rms"])
 
     def _vibration_tick(self):
@@ -960,7 +971,7 @@ class AnalysisMixin:
         self._vib_t = (self._vib_t + 1.1 * elapsed) % 1.0e6
         self._apply_vibration(animate=True)
 
-    def _stop_vibration(self):
+    def _stop_vibration(self, *, keep_offsets=False):
         self._vib_timer.stop()
         if self.canvas is not None and hasattr(self.canvas, "set_animation_mode"):
             self.canvas.set_animation_mode(False)
@@ -974,13 +985,19 @@ class AnalysisMixin:
         self._vib_t = 0.0
         if getattr(self, "vib_panel", None) is not None:
             # 位移箭头开关是用户偏好（持久化），此处只清除画面上的箭头，不改勾选状态
-            self.vib_panel.reset_offsets(emit=False)
+            if keep_offsets:
+                self.vib_panel.pause_preview()
+            else:
+                self.vib_panel.reset_offsets(emit=False)
 
     def _vib_tag(self) -> str:
         if not self._vib_active:
             return "structure"
-        modes, _amps = self._vib_active
-        return "vib_" + "-".join(f"m{m.index}" for m in modes)
+        modes, _, moving, _ = self._vib_active
+        indices = dict.fromkeys(m.index for m in modes)
+        if moving:
+            indices[moving.index] = None
+        return "vib_" + "-".join(f"m{i}" for i in indices)
 
     # ---------------------------------------------------------------- 能量曲线
 

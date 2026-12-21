@@ -123,6 +123,49 @@ class Scale:
         return list(np.linspace(self.low, self.high, 5))
 
 
+def density_level(data, requested=ISO, *, automatic=False):
+    """Retain the standard contour whenever it is enclosed in the supplied grid.
+
+    For a cropped grid use the nearest interior contour with a 5% margin
+    above the boundary density. Never silently override an explicit cutoff.
+    """
+    if not automatic:
+        return requested
+    edge = max(float(data.take([0, -1], axis=i).max()) for i in range(3))
+    peak = float(np.max(data))
+    if not np.isfinite([peak, edge]).all() or peak <= max(0., edge):
+        raise ValueError(tr("没有闭合的电子密度等值面，请扩大网格。"))
+    if edge < requested < peak:
+        return requested
+    if edge >= requested:
+        level = min(edge * 1.05, (edge + peak) * .5)
+    else:
+        level = max((edge + peak) * .5, peak * .95)
+    level = round(level, 8)
+    if not edge < level < peak or not 1.e-6 <= level <= 10.:
+        raise ValueError(tr("没有闭合的电子密度等值面，请扩大网格。"))
+    return level
+
+
+def inset_limits(lo, hi):
+    """Separate small margins for each sign. Keep weak lobes resolvable."""
+    if lo == hi:
+        radius = max(1.e-4, abs(lo) * .02)
+        return lo - radius, hi + radius
+    margin = (hi - lo) * .02
+    if lo < 0. < hi:
+        left, right = lo * .97, hi * .97
+    else:
+        left, right = lo + margin, hi - margin
+    # Four decimals for normal ESP scales. Avoid merging the endpoints
+    # or erasing a sign in a particularly narrow numerical range.
+    for places in (4, 5, 6, 7, 8):
+        a, b = round(left, places), round(right, places)
+        if (lo < a < b < hi and (lo >= 0 or a < 0) and (hi <= 0 or b > 0)):
+            return a, b
+    return left, right
+
+
 def scale(values, weights=None, mode="smart", limits=None):
     v = np.asarray(values, dtype=float)
     if v.ndim != 1 or not len(v) or not np.isfinite(v).all():
@@ -138,6 +181,8 @@ def scale(values, weights=None, mode="smart", limits=None):
             or (hi > 0 and upper <= 0)
         ):
             raise ValueError(tr("范围必须递增并覆盖实际正负号。"))
+    elif mode == "inset":
+        lower, upper = inset_limits(lo, hi)
     elif mode == "full" or flat:
         lower, upper = min(0.0, lo), max(0.0, hi)
     elif mode == "local" and (lo >= 0 or hi <= 0):

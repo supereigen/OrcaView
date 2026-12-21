@@ -15,6 +15,34 @@ from core.i18n import tr
 from .iso_native import _load_dll
 
 _Check = ct.CFUNCTYPE(ct.c_int)
+_Tracked = ct.CFUNCTYPE(ct.c_int, ct.c_double)
+
+
+def _observer(progress):
+    # A ctypes callback must never unwind through a native stack frame.
+    failures = []
+    last = -1.
+
+    @_Tracked
+    def track(fraction):
+        nonlocal last
+        if failures:
+            return 1
+        try:
+            checkpoint()
+            if fraction > last and not failures:
+                progress(fraction)
+                last = fraction
+        except Exception as exc:
+            failures.append(exc)
+        return int(bool(failures))
+
+    def check(ok):
+        if failures:
+            raise failures[0]
+        _check(ok)
+
+    return track, check
 
 
 @_Check
@@ -47,6 +75,11 @@ def _library():
     if hasattr(api,"ov_field_band"):
         api.ov_field_band.argtypes=[p,p,p,ct.c_double,p,_Check,ct.c_double]
     api.ov_field_esp.argtypes = [p, i, p, p, _Check]
+    if hasattr(api, "ov_field_new_progress"):
+        api.ov_field_new_progress.restype = p
+        api.ov_field_new_progress.argtypes = [*api.ov_field_new.argtypes[:-1], _Tracked]
+        api.ov_field_grid_progress.argtypes = [*api.ov_field_grid.argtypes[:-1], _Tracked, ct.c_double]
+        api.ov_field_esp_progress.argtypes = [*api.ov_field_esp.argtypes[:-1], _Tracked]
     return api
 
 
@@ -107,7 +140,7 @@ def _angular(l, spherical, orca):
     return powers, transform
 
 
-def _contract(wave):
+def _contract(wave, progress=None):
     orca = "orca" in wave.title.casefold()
     shells, prim, powers, blocks = [], [], [], []
     off = 0
@@ -149,6 +182,8 @@ def _contract(wave):
         for i in range(0, count, 512):
             checkpoint()
             density[i:i+512] += cart[:, i:i+512].T @ cart
+        if progress:
+            progress(.58 * (start + len(batch)) / len(occupied))
     if not np.isfinite(density).all():
         raise ValueError(tr("轨道系数数目与基函数不匹配"))
     return (np.asarray(shells, dtype=np.int32), density,
@@ -156,21 +191,27 @@ def _contract(wave):
 
 
 class GaussianField:
-    def __init__(self, wave, centers, charges):
+    def __init__(self, wave, centers, charges, *, progress=None):
         self.api = _library()
         self.centers = np.ascontiguousarray(centers, dtype="d")
         self.charges = np.ascontiguousarray(charges, dtype="d")
         if (self.centers.shape != (len(wave.atoms), 3) or self.charges.shape != (len(wave.atoms),)
                 or not np.isfinite(self.centers).all() or not np.isfinite(self.charges).all()):
             raise ValueError(tr("无法核对 Molden 电子数或净电荷。"))
-        shells, d, prim, powers = _contract(wave)
+        shells, d, prim, powers = _contract(wave, progress)
         total = ct.c_double()
-        self.ptr = self.api.ov_field_new(len(shells), shells.ctypes.data, len(d), d.ctypes.data,
-                                         self.centers.ctypes.data, prim.ctypes.data, powers.ctypes.data,
-                                         ct.byref(total), _cancel)
+        create, track, check = self.api.ov_field_new, _cancel, _check
+        if progress and hasattr(self.api, "ov_field_new_progress"):
+            create = self.api.ov_field_new_progress
+            track, check = _observer(lambda fraction: progress(.58 + .42*fraction))
+        self.ptr = create(len(shells), shells.ctypes.data, len(d), d.ctypes.data,
+                          self.centers.ctypes.data, prim.ctypes.data, powers.ctypes.data,
+                          ct.byref(total), track)
         if self.ptr:
             self.close = weakref.finalize(self, self.api.ov_field_free, self.ptr)
-        _check(self.ptr)
+        check(self.ptr)
+        if progress:
+            progress(1.)
         self.nbytes = 1 << 30
         if hasattr(self.api,"ov_field_bytes"):
             self.nbytes = self.api.ov_field_bytes(self.ptr) + self.charges.nbytes + self.centers.nbytes
@@ -182,7 +223,7 @@ class GaussianField:
             self.close()
             raise ValueError(tr("积分电子数与占据数不符，请核对 Molden 基函数约定。"))
 
-    def grid(self, origin, step, shape, *, threshold=0.):
+    def grid(self, origin, step, shape, *, threshold=0., progress=None):
         origin = np.ascontiguousarray(origin, dtype="d")
         dims = np.ascontiguousarray(shape, dtype="i")
         if (not self.close.alive or dims.shape != (3,) or origin.shape != (3,) or not 0 < step < 1.e5
@@ -190,12 +231,17 @@ class GaussianField:
             raise ValueError(tr("电子密度网格无效。"))
         out = np.zeros(tuple(dims), dtype="d")
         args=(self.ptr, dims.ctypes.data, origin.ctypes.data, step, out.ctypes.data, _cancel)
-        if threshold>0 and hasattr(self.api,"ov_field_band") and accelerated():
+        if progress and hasattr(self.api, "ov_field_grid_progress"):
+            track, check = _observer(progress)
+            check(self.api.ov_field_grid_progress(*args[:-1], track, threshold if accelerated() else 0.))
+        elif threshold>0 and hasattr(self.api,"ov_field_band") and accelerated():
             _check(self.api.ov_field_band(*args,threshold))
         else:
             _check(self.api.ov_field_grid(*args))
         if not np.isfinite(out).all() or out.min() < -1e-7:
             raise ValueError(tr("电子密度网格无效。"))
+        if progress:
+            progress(1.)
         return out.astype("f4")
 
     def nuclear(self, points):
@@ -215,10 +261,16 @@ class GaussianField:
             out[i:i+batch] = (1/np.sqrt(r2)) @ self.charges
         return out
 
-    def esp(self, points):
+    def esp(self, points, *, progress=None):
         pts = np.ascontiguousarray(points, dtype="d")
         out = self.nuclear(pts)
-        _check(self.api.ov_field_esp(self.ptr, len(pts), pts.ctypes.data, out.ctypes.data, _cancel))
+        if progress and hasattr(self.api, "ov_field_esp_progress"):
+            track, check = _observer(progress)
+            check(self.api.ov_field_esp_progress(self.ptr, len(pts), pts.ctypes.data, out.ctypes.data, track))
+        else:
+            _check(self.api.ov_field_esp(self.ptr, len(pts), pts.ctypes.data, out.ctypes.data, _cancel))
+        if progress:
+            progress(1.)
         if not np.isfinite(out).all():
             raise ValueError(tr("电势为空或含无效值。"))
         return out

@@ -117,6 +117,8 @@ class Molden:
     source: str = ""
     complete: bool = True
     dense: bool = True
+    # Field evaluation needs per-centre effective charges, including after [MO].
+    nuclear_records: list[tuple[str, str]] = field(default_factory=list, repr=False)
     _io_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def __post_init__(self):
@@ -407,6 +409,9 @@ def _parse_stream(line_iter, *, field_mode=False, source: str = "", total_bytes:
 
         if section == "title":
             molden.title = (molden.title + " " + s).strip()
+
+        elif field_mode and section in ("nval", "pseudo"):
+            molden.nuclear_records.append((section, s))
 
         elif section == "atoms":
             parts = s.split()
@@ -865,6 +870,9 @@ def _parse_file_lazy(
 
             if section == "title":
                 molden.title = (molden.title + " " + s).strip()
+
+            elif field_mode and section in ("nval", "pseudo"):
+                molden.nuclear_records.append((section, s))
 
             elif section == "atoms":
                 parts = s.split()

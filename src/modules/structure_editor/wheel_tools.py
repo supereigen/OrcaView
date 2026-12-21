@@ -40,7 +40,7 @@ DEFAULTS = {
     "dihedral": ("dihedral", "torsion:0", "torsion:60", "torsion:120", "torsion:180", "torsion:-60"),
     "rotate": ("rotate", "box", "lasso", "all", "invert", "connected"),
     "gimbal": ("gimbal", "precise", "fit", "freeze_sel"),
-    "add_h": ("add_h", "clean_h", "remove_h", "hydrogen"),
+    "add_h": ("hydrogen", "add_h", "clean_h", "remove_h"),
     "optimize": ("optimize", "clean_h", "freeze_sel", "unfreeze"),
     "delete_item": ("delete_item", "delete_bond", "remove_h", "branch"),
     "more": ("import_smiles", "chirality", "center_el", "center_frag", "fuse_sel", "freeze_sel", "undo", "redo"),
@@ -89,7 +89,7 @@ def action_titles():
     titles = {**group_titles(), "rotate": tr("点选"), "box": tr("框选"), "lasso": tr("套索"),
               "all": tr("全选"), "invert": tr("反选"), "connected": tr("选中分子"),
               "add_h": tr("补氢"), "clean_h": tr("优化氢"), "remove_h": tr("删氢"),
-              "hydrogen": tr("放置氢"), "delete_item": tr("删原子"), "delete_bond": tr("删键"),
+              "hydrogen": tr("增加新的氢"), "delete_item": tr("删原子"), "delete_bond": tr("删键"),
               "branch": tr("删分支"), "unfreeze": tr("解冻"), "freeze_sel": tr("冻结/解冻"),
               "center_el": tr("中心放原子"), "center_frag": tr("中心放片段"), "fuse_sel": tr("并环合并"),
               "import_smiles": tr("导入"), "chirality": tr("手性"), "gimbal": tr("万向节"),
@@ -230,6 +230,8 @@ def enabled(vc, key):
         return len(vc.measure_picks if vc.measure_mode == mode else vc._selected) == n
     if key in ("branch", "connected", "hide", "unfreeze"):
         return bool(vc._selected)
+    if key == "hydrogen":
+        return vc.struct.n_atoms > 0
     if key == "remove_h":
         return any(a.symbol == "H" for a in vc.struct.atoms)
     if key == "show":
@@ -244,10 +246,12 @@ def invoke(vc, key):
     if not enabled(vc, key):
         return
     button = vc._builder.tools.get(key)
-    if button is not None:
-        button.click()
+    if key == "add_h":
+        vc._run_add_hydrogens()
     elif key == "hydrogen":
-        choose_element(vc, "H", element_default("H"))
+        vc._start_atom_tool("new_h")
+    elif button is not None:
+        button.click()
     elif key == "custom":
         vc._prompt_custom_bond_order(*pair_for(vc))
     elif key.startswith("order:"):
@@ -266,8 +270,7 @@ def invoke(vc, key):
         panel = vc.measure_panel()
         if panel.target.isEnabled():
             panel.target.setValue(float(key.partition(":")[2]))
-            vc._live_end()
-            panel._refresh()
+            panel._update_measurement()
     else:
         actions = {
             "all": vc._select_all, "invert": vc._invert_selection, "connected": vc._select_connected_molecules,

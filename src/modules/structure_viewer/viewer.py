@@ -317,7 +317,6 @@ class StructureCanvas(
         self._anim_ghost_orders: list[float] = []
         self._anim_ghost_radial: int = 8
         self._cached_pivot: np.ndarray | None = None
-        self._last_axes_sync_t: float = 0.0
         self._cached_bonds: list[tuple[int, int]] = []
         self._cached_orders: list[float] = []
         self.bond_overrides = []
@@ -350,8 +349,8 @@ class StructureCanvas(
         self._esp_request = None
         self._esp_reference = None
         self._surface_light = {}
-        self._esp_scale_mode = "fixed"
-        self._esp_limits = (-.03, .03)
+        self._esp_scale_mode = "inset"
+        self._esp_limits = None
         self._esp_unit = "a.u."
         self._esp_before_atoms = None
         self._esp_notify = None
@@ -365,7 +364,7 @@ class StructureCanvas(
         self._surface_quality = str(self.appearance.get("surface_quality", "fine"))
         self._surface_style: str = str(self.appearance.get("surface_style", "scientific"))
         self._esp_colormap: str = str(self.appearance.get("esp_colormap", "bwr"))
-        if self._esp_colormap not in ESP_COLORMAPS:
+        if self._esp_colormap.removesuffix("_r") not in ESP_COLORMAPS:
             self._esp_colormap = "bwr"
         self._esp_vmax_override: float = 0.0
         self._esp_show_extrema: bool = False
@@ -1425,7 +1424,7 @@ class StructureCanvas(
         self._surface_quality = str(self.appearance["surface_quality"])
         self._surface_style = str(self.appearance["surface_style"])
         self._esp_colormap = str(self.appearance["esp_colormap"])
-        self._esp_scale_mode,self._esp_limits,self._esp_unit="fixed",(-.03,.03),"a.u."
+        self._esp_scale_mode,self._esp_limits,self._esp_unit="inset",None,"a.u."
         self._surface_light = {}
         self._esp_show_extrema=False
         self._esp_vmax_override=0.
@@ -1853,17 +1852,10 @@ class StructureCanvas(
             self.update()
 
     def _refresh_lighting(self, *, zoom_changed: bool = True, interactive: bool = False) -> None:
-        """视角变化钩子：交互拖动时节流子控件坐标轴重绘并实时更新正负叶瓣前后渲染次序。"""
+        """视角变化钩子：同步子控件坐标轴并实时更新正负叶瓣前后渲染次序。"""
         if len(self._orbital_filters) >= 2:
             self._sort_orbital_phase_orders()
-        if interactive:
-            import time
-            now = time.monotonic()
-            if (now - getattr(self, "_last_axes_sync_t", 0.0)) >= 0.032:
-                self._last_axes_sync_t = now
-                self._sync_axes_overlay()
-        else:
-            self._sync_axes_overlay()
+        self._sync_axes_overlay()
         if zoom_changed:
             self._sync_label_sizes()
         self.update()

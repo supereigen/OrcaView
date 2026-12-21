@@ -3,7 +3,7 @@
 
 遵循计算化学真实撰写 ORCA .inp 的自然顺序：
   1. 任务（计算类型与按任务动态展示的条件参数；对称性/坐标格式/标题收于高级设置）
-  2. 方法与基组（按任务智能推荐计算模板、电荷/多重度、方法、色散、基组、RI 加速与混合基组；SCF 收敛与积分网格收于高级设置）
+  2. 方法与基组（按任务选择计算模板、电荷/多重度、方法、色散、基组、RI 加速与混合基组；SCF 收敛与积分网格收于高级设置）
   3. 溶剂化（气相 / CPCM / SMD + 高频溶剂快捷选择与自由输入）
   4. 资源与附加（%pal 核数、%maxcore 内存、附加 ! 关键词与自定义 % 块）
   5. 任务队列（ORCA $new_job 多任务串联）
@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import ui_tokens as T
-from core.elements import hill_formula
+from core.elements import hill_formula, display_formula
 from core.i18n import attach_retranslator, option_text, tr
 from core.orca_scheduler import (
     get_shared_scheduler, set_shared_scheduler_interval,
@@ -424,11 +424,13 @@ class JobSubmitDialog(
         )
 
     def on_language_changed(self):
+        self._help_button.setAccessibleName(tr("使用帮助"))
         self.method_options.refresh()
         if self.method_combo.panel is not None and self.method_combo.panel.isVisible():
             self.method_combo.panel.refresh()
         # Only refresh presentation. Do not regenerate a manually edited input.
         self._set_iteration_hint()
+        self._show_method_version()
         self._rerank_basis()
         self._validate_basis_covers()
         if self.uses_ssh:
@@ -673,14 +675,18 @@ class JobSubmitDialog(
 
         tb.addStretch(1)
 
+        self._mol_formula = QLabel("", top_bar)
+        self._mol_formula.setTextFormat(Qt.PlainText)
+        self._mol_formula.setFont(make_font(T.FONT_BODY, 600))
+        self._mol_formula.setStyleSheet(f"color:{T.TEXT}; background:transparent;")
+        tb.addWidget(self._mol_formula)
+        divider = QFrame(top_bar)
+        divider.setFixedSize(1, 15)
+        divider.setStyleSheet(f"background:{T.LINE_STRONG};")
+        tb.addWidget(divider)
         self._mol_badge = QLabel("", top_bar)
-        self._mol_badge.setFixedHeight(28)
-        self._mol_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._mol_badge.setFont(make_font(T.FONT_CAPTION, 500))
-        self._mol_badge.setStyleSheet(
-            f"background: {T.SURFACE_SUNKEN}; color: {T.TEXT_2};"
-            f" border: 1px solid {T.LINE}; border-radius: 14px; padding: 0 12px;"
-        )
+        self._mol_badge.setFont(make_font(T.FONT_CAPTION))
+        self._mol_badge.setStyleSheet(f"background:transparent; color:{T.TEXT_2};")
         tb.addWidget(self._mol_badge)
         root.addWidget(top_bar)
 
@@ -696,6 +702,7 @@ class JobSubmitDialog(
         left_lay.setContentsMargins(16, 12, 16, 12)
         left_lay.setSpacing(10)
 
+        from display.ui_kit import draw_line_icon
         self._tabs = SegmentedControl(
             [
                 ("task", tr("任务")),
@@ -703,14 +710,24 @@ class JobSubmitDialog(
                 ("solvent", tr("溶剂化")),
                 ("resources", tr("资源与附加")),
                 ("chain", tr("任务队列")),
-                ("help", tr("使用帮助")),
+                ("help", "", draw_line_icon("help", 17, T.TEXT_2)),
             ],
             left_pane,
             compact=True,
         )
         self._tabs.set_current("task", emit=False)
         self._tabs.currentChanged.connect(self._on_tab_changed)
-        left_lay.addWidget(self._tabs)
+        tabs_row = QHBoxLayout()
+        tabs_row.setSpacing(6)
+        tabs_row.addWidget(self._tabs, 1)
+        # Keep "help" addressable for keyboard navigation and lazy loading,
+        # while displaying it separately from the calculation controls.
+        self._help_button = self._tabs.take_button("help", left_pane)
+        self._help_button.setToolTip(tr("使用帮助"))
+        self._help_button.setAccessibleName(tr("使用帮助"))
+        self._help_button.setFixedSize(32, 28)
+        tabs_row.addWidget(self._help_button)
+        left_lay.addLayout(tabs_row)
 
         self._stack = QStackedWidget(left_pane)
         self._tab_order = ("task", "method", "solvent", "resources", "chain", "help")
@@ -1418,11 +1435,11 @@ class JobSubmitDialog(
         lay.setSpacing(8)
         lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        # ---- 顶部单行：按任务类型智能推荐的计算模板（位于电子态上方） ----
+        # ---- 顶部单行：按任务类型选择的计算模板（位于电子态上方） ----
         tpl_form = FormGrid(page, label_width=_FGRID_W)
         self.method_template_combo = QComboBox(page)
         self.method_template_combo.setFixedHeight(30)
-        self.method_template_combo.setToolTip(tr("根据当前计算任务智能推荐方法与基组组合，选择后自动填充"))
+        self.method_template_combo.setToolTip(tr("按任务列出常用的方法与基组，选择后填入表单。"))
         tpl_form.add_row(tr("计算模板"), self.method_template_combo)
         lay.addWidget(tpl_form)
 
@@ -1473,30 +1490,25 @@ class JobSubmitDialog(
 
         mform = FormGrid(page, label_width=_FGRID_W)
         from .method_picker import MethodCombo, MethodOptions
-        line = QWidget(page)
-        row = QHBoxLayout(line)
-        row.setContentsMargins(0,0,0,0)
-        self.method_combo = MethodCombo(self, line)
+        self.method_combo = MethodCombo(self, page)
         self.method_combo.setFixedHeight(30)
-        row.addWidget(self.method_combo,1)
-        self.method_engine = QComboBox(line)
+        self.method_engine = QComboBox(page)
         self.method_engine.addItems([tr("内置"), "LibXC"])
         self.method_engine.setFixedHeight(30)
-        row.addWidget(self.method_engine)
         self.method_options = MethodOptions(self, page)
         self.method_engine.currentIndexChanged.connect(self.method_options._changed)
-        mform.add_row(tr("计算方法"), line)
-        mform.add_row("", self.method_options)
+        mform.add_row(tr("计算方法"), self.method_combo)
+        mform.add_full(self.method_options)
 
         self.dispersion_combo = QComboBox(page)
         self.dispersion_combo.setFixedHeight(30)
         for lbl_dp, key_dp in DISPERSION_OPTIONS:
             self.dispersion_combo.addItem(option_text(lbl_dp), key_dp)
-        mform.add_row(tr("色散修正"), self.dispersion_combo)
+        mform.add_row(tr("色散校正"), self.dispersion_combo)
         lay.addWidget(mform)
 
         # 复合方法说明提示
-        self._composite_banner = QLabel(tr("该复合方法已内置匹配基组与色散修正，无需另行指定基组。"), page)
+        self._composite_banner = QLabel(tr("该复合方法已内置匹配基组与色散校正，无需另行指定基组。"), page)
         self._composite_banner.setFont(make_font(T.FONT_CAPTION))
         self._composite_banner.setStyleSheet(
             f"background: {T.ACCENT_SOFT}; color: {T.ACCENT};"
@@ -1573,6 +1585,9 @@ class JobSubmitDialog(
 
         map_lay.addWidget(_section_label(tr("方法与拟合高级选项"), self._method_adv_panel))
         mform_adv = FormGrid(self._method_adv_panel, label_width=_FGRID_W)
+        self._engine_form = FormGrid(self._method_adv_panel, label_width=_FGRID_W)
+        self._engine_form.add_row(tr("泛函实现"), self.method_engine)
+        map_lay.addWidget(self._engine_form)
         self._populate_methods()
 
         self.ref_type_combo = QComboBox(self._method_adv_panel)
@@ -2649,11 +2664,16 @@ class JobSubmitDialog(
             fallback_data="" if allow_fallback else None,
         )
 
+        self._version_fell_back = fell_back
+        self._show_method_version()
+
+    def _show_method_version(self):
+        ver = self.current_orca_version()
         if version_supports(ver, DEFAULT_ORCA_VERSION):
             msg = tr("目标版本 ORCA 7.0")
         else:
             msg = tr("目标版本 ORCA {ver} · 基组可保留，运行前检查兼容性").format(ver=ver)
-            if fell_back:
+            if getattr(self, "_version_fell_back", False):
                 msg += tr(" · 已自动切换不兼容选项")
         self._method_ver_hint.setText(msg)
 
@@ -2685,12 +2705,12 @@ class JobSubmitDialog(
             self.method_combo.blockSignals(False)
 
     def _refresh_task_method_templates(self, task_key: str | None = None) -> None:
-        """按当前计算任务刷新方法与基组页顶部的智能推荐「计算模板」。"""
+        """按当前计算任务刷新方法与基组页顶部的常用计算模板。"""
         tk = task_key or str(self.task_combo.currentData() or "optfreq")
         recs = recommended_templates_for_task(tk)
         self.method_template_combo.blockSignals(True)
         self.method_template_combo.clear()
-        self.method_template_combo.addItem(tr("按当前任务智能推荐…"), None)
+        self.method_template_combo.addItem(tr("选择常用计算模板…"), None)
         for label, cfg in recs:
             self.method_template_combo.addItem(option_text(label), cfg)
         self.method_template_combo.setCurrentIndex(0)
@@ -2809,7 +2829,7 @@ class JobSubmitDialog(
 
         # 1) 优先恢复同一文件上次保存的计算参数记忆（GaussView 式记忆）
         restored = sanitize_memory_state_for_atoms(self._initial_saved_state, self.n_atoms)
-        if restored is None and self._memory_source_path:
+        if restored is None and self._memory_source_path and not self.structure.get("vibration_geometry"):
             restored = load_file_job_memory(
                 self._memory_source_path,
                 n_atoms=self.n_atoms,
@@ -3270,7 +3290,7 @@ class JobSubmitDialog(
         self.method_options.refresh()
         self._basis_hidden = method_is_composite(name)
         self._composite_banner.setText(tr("此方法无需单独选择轨道基组。") if GROUPS.get(name) in ("semi","ff")
-            else tr("该复合方法已内置匹配基组与色散修正，无需另行指定基组。"))
+            else tr("该复合方法已内置匹配基组与色散校正，无需另行指定基组。"))
         self.basis_widget.setVisible(not self._basis_hidden)
         self._composite_banner.setVisible(self._basis_hidden)
         self.dispersion_combo.setEnabled(not self._basis_hidden and name not in D3)
@@ -3420,7 +3440,10 @@ class JobSubmitDialog(
         ne = n_electrons(syms, self.charge_spin.value())
         mult = self.mult_spin.value()
         spin_lbl = tr(_SPIN_NAMES[mult]) if mult in _SPIN_NAMES else tr("{mult} 重态", mult=mult)
-        self._mol_badge.setText(tr("{formula} · {n} 原子 · {ne} 电子", formula=formula, n=self.n_atoms, ne=ne))
+        formula = display_formula(formula)
+        self._mol_formula.setText(self._mol_formula.fontMetrics().elidedText(formula, Qt.ElideMiddle, 176))
+        self._mol_formula.setToolTip(formula)
+        self._mol_badge.setText(tr("{n} 原子 · {ne} 电子", n=self.n_atoms, ne=ne))
         self._spin_hint.setText(tr("{spin}（{ne} 电子）", spin=spin_lbl, ne=ne))
 
     def _update_mem_hint(self) -> None:

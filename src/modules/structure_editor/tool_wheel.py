@@ -353,7 +353,7 @@ class WheelController(QObject):
             return {"bond": "bond_len", "angle": "bond_angle", "dihedral": "dihedral"}.get(vc.measure_mode)
         if vc._atom_tool:
             return {"delete_atom": "delete_item", "delete_bond": "delete_item",
-                    "element": "element"}.get(vc._atom_tool, "more")
+                    "element": "element", "new_h": "add_h"}.get(vc._atom_tool, "more")
         return "gimbal" if vc.gimbal_active() else tools.group_for(vc._tool_mode)
 
     def _state(self):

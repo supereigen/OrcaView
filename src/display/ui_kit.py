@@ -106,7 +106,7 @@ def draw_line_icon(name: str, size: int = T.ICON_SIZE, color: str = T.TEXT_2) ->
         "info", "check", "eye", "eye_off", "undo", "redo", "reset_view",
         "cursor", "box_select", "lasso", "trash", "save", "sparkle",
         "settings", "help", "dock_in", "pop_out", "globe", "sliders",
-        "cpu", "mouse", "folder", "wrench", "history",
+        "cpu", "mouse", "folder", "wrench", "history", "reverse",
     }
     if name not in known:
         return QIcon()
@@ -130,6 +130,13 @@ def draw_line_icon(name: str, size: int = T.ICON_SIZE, color: str = T.TEXT_2) ->
     if name == "close":
         p.drawLine(QPointF(6.5, 6.5), QPointF(17.5, 17.5))
         p.drawLine(QPointF(17.5, 6.5), QPointF(6.5, 17.5))
+
+    elif name == "reverse":
+        for _ in range(2):
+            p.drawLine(QPointF(3, 8), QPointF(21, 8))
+            p.drawLine(QPointF(17, 4), QPointF(21, 8))
+            p.translate(24, 24)
+            p.rotate(180)
 
     elif name in ("chevron_up", "chevron_down"):
         if name == "chevron_up":
@@ -960,6 +967,13 @@ class SegmentedControl(QFrame):
         if emit and changed:
             self.currentChanged.emit(self._current)
 
+    def take_button(self, key: str, parent: QWidget) -> QPushButton:
+        """Show an auxiliary action outside the track, retaining selection state."""
+        button = self._btns[key]
+        self.layout().removeWidget(button)
+        button.setParent(parent)
+        return button
+
     def set_item_enabled(self, key: str, enabled: bool) -> None:
         btn = self._btns.get(key)
         if btn is not None:
@@ -1140,6 +1154,15 @@ class ToggleSwitch(QAbstractButton):
         self._pos = float(val)
         self.update()
 
+    def setChecked(self, checked: bool) -> None:
+        super().setChecked(checked)
+        # Programmatic preset changes block outward notifications, but the
+        # painted thumb must always track the underlying button state.
+        if self.signalsBlocked():
+            self._anim.stop()
+            self._pos = float(self.isChecked())
+            self.update()
+
     def _start_anim(self, checked: bool) -> None:
         target = 1.0 if checked else 0.0
         if self.isVisible():
@@ -1283,6 +1306,8 @@ class Popover(QFrame):
             | Qt.WindowType.NoDropShadowWindowHint,
         )
         self.setObjectName("uiPopover")
+        self.setAttribute(Qt.WA_NoMousePropagation)
+        self.setAttribute(Qt.WA_NoMouseReplay)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setStyleSheet("QFrame#uiPopover { background: transparent; border: none; }")
 
