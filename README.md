@@ -1,28 +1,32 @@
+<p align="right">
+  <a href="README.zh-CN.md" title="简体中文"><img src="assets/readme/lang-zh-CN.svg" alt="简体中文" width="116" height="30"></a>
+</p>
+
 <div align="center">
 
 <img src="assets/readme/logo.png" width="76" alt="OrcaView">
 
 # OrcaView
 
-**所算即所见**<br>
-<sub>面向量子化学程序 ORCA 2.0 – 7.0 的可视化 · 建模 · 作业工作台</sub>
+**Explore your ORCA calculations in 3D**<br>
+<sub>Visualize results, edit molecules, and monitor jobs for ORCA 2.0–7.0.</sub>
 
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
 &nbsp;
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-linux64-setup.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Linux-334155?style=for-the-badge&logo=linux&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-linux64-setup.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/Download-Linux-334155?style=for-the-badge&logo=linux&logoColor=white"></a>
 &nbsp;
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-android.apk"><img alt="Download for Android" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Android-16A34A?style=for-the-badge&logo=android&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-android.apk"><img alt="Download for Android" src="https://img.shields.io/badge/Download-Android-16A34A?style=for-the-badge&logo=android&logoColor=white"></a>
 <br>
-<a href="https://github.com/supereigen/OrcaView/releases"><img alt="Release" src="https://img.shields.io/github/v/release/supereigen/OrcaView?include_prereleases&label=release&style=flat-square&color=2563EB"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/supereigen/OrcaView?label=release&style=flat-square&color=2563EB"></a>
 <a href="https://github.com/supereigen/OrcaView/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/supereigen/OrcaView/ci.yml?branch=main&style=flat-square&label=CI"></a>
 <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Android-334155?style=flat-square">
 <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-334155?style=flat-square"></a>
 
-<sub><a href="#功能">功能</a> · <a href="#下载安装">下载安装</a> · <a href="#快速上手">快速上手</a> · <a href="#支持格式">支持格式</a> · <a href="#开发">开发</a> · <a href="CHANGELOG.md">更新日志</a></sub>
+<sub><a href="#features">Features</a> · <a href="#downloads">Downloads</a> · <a href="#quick-start">Quick start</a> · <a href="#supported-formats">Supported formats</a> · <a href="#development">Development</a> · <a href="CHANGELOG.md">Changelog (Chinese)</a></sub>
 
 <br><br>
 
-<img src="assets/screenshots/hero.png" width="100%" alt="OrcaView 主界面">
+<img src="assets/screenshots/hero.en.png" width="100%" alt="The highest occupied molecular orbital of caffeine and its position in the orbital energy list">
 
 </div>
 
@@ -32,142 +36,148 @@
 <tr>
 <td width="33%" valign="top">
 
-### 📂 拖入即看
-<sub>拖入 <code>.out</code>、<code>.gbw</code>、<code>.cube</code> 等文件，自动识别计算类型并打开相应的分析页面。</sub>
+### 📂 Open a calculation
+<sub>Drop an <code>.out</code>, <code>.gbw</code>, or <code>.cube</code> file into the window. OrcaView identifies the calculation and opens the relevant view.</sub>
 
 </td>
 <td width="33%" valign="top">
 
-### 🔗 三维与数据联动
-<sub>光谱、振动模式、轨道能级与三维结构相互联动，选中任一项即可定位。</sub>
+### 🔗 Link data to structure
+<sub>Select an IR peak to animate its normal mode, or choose an orbital energy level to see the orbital on the molecule.</sub>
 
 </td>
 <td width="33%" valign="top">
 
-### ⚙️ 从编辑到监控
-<sub>编辑分子、生成输入文件，在本机或超算集群上运行 ORCA，随时查看计算进度。</sub>
+### ⚙️ Run and monitor jobs
+<sub>Edit a structure, prepare an input file, and follow the calculation on your computer or an HPC cluster over SSH.</sub>
 
 </td>
 </tr>
 </table>
 
 > [!NOTE]
-> OrcaView 目前是**公开测试版（v1.1.4）**，功能还在持续迭代。欢迎在 [Issues](https://github.com/supereigen/OrcaView/issues) 反馈问题或建议。
+> **[OrcaView v1.1.4](https://github.com/supereigen/OrcaView/releases/tag/v1.1.4)** is the latest Windows release. Report bugs or suggest features in [GitHub Issues](https://github.com/supereigen/OrcaView/issues).
 
-## 功能
+## Features
 
-### 分子轨道与分子表面
-<sub>分子轨道、电子密度与分子表面的三维可视化。</sub>
+### Molecular orbitals and surfaces
 
-<img src="assets/screenshots/orbital-styles.png" width="100%" alt="多种轨道渲染风格">
+<img src="assets/screenshots/orbital-styles.png" width="100%" alt="Four rendering styles for molecular orbital isosurfaces">
 
-- **分子轨道**：按能级列表浏览轨道，可按 HOMO / LUMO 相对序号快速定位。
-- **渲染风格**：内置多套轨道配色，可调整光照、透明度与剖切显示，并导出高清图片。
-- **分子表面**：支持静电势（ESP）、范德华表面与溶剂可及表面，也可载入外部 `.cube` 文件。
+- **Orbitals** — Browse energy levels, jump to the HOMO or LUMO, and locate nearby orbitals by relative index. Compare the α and β channels of open-shell calculations.
+- **Rendering** — Adjust colors, lighting, opacity, and clipping. Export high-resolution images with a white or transparent background.
+- **Surfaces** — Map electrostatic potential (ESP) onto an electron density isosurface using a Molden wavefunction. Display van der Waals and solvent-accessible surfaces, or load an external `.cube` file.
 
-### 振动、光谱与电子性质
-<sub>振动模式、各类光谱与电子结构性质的分析。</sub>
+### Vibrations, spectra, and electronic properties
 
 <table>
 <tr>
-<td width="50%"><img src="assets/screenshots/vibration.png" alt="简正振动与位移箭头"><br><sub><b>简正振动</b> · 振动动画与原子位移矢量显示</sub></td>
-<td width="50%"><img src="assets/screenshots/charges.png" alt="原子电荷着色"><br><sub><b>原子电荷</b> · 按电荷着色并标注数值，支持多种电荷方案</sub></td>
+<td width="50%"><img src="assets/screenshots/vibration.en.png" alt="Displacement vectors for a carbonyl stretching mode in acetone"><br><sub><b>Normal modes</b> · Animate vibrations and inspect atomic displacement vectors.</sub></td>
+<td width="50%"><img src="assets/screenshots/charges.en.png" alt="Mulliken charges on the atoms of acetone"><br><sub><b>Charge distribution</b> · Compare charge schemes using atom colors and numerical labels.</sub></td>
 </tr>
 </table>
 
-<img src="assets/screenshots/ir-spectrum.png" width="100%" alt="红外光谱联动">
-<p align="center"><sub><b>光谱联动</b> · 点击谱峰即可查看对应的振动模式，支持叠加实验谱</sub></p>
+<img src="assets/screenshots/ir-spectrum.en.png" width="100%" alt="Simulated IR transmittance of acetone with labeled bands and a sortable peak table">
+<p align="center"><sub><b>IR assignments</b> · Select a peak to inspect its normal mode, adjust the confidence threshold, or overlay an experimental spectrum.</sub></p>
 
-- **光谱**：IR、Raman、UV-Vis、ECD、VCD、NMR、荧光、XPS、XAS，可设置展宽并导出矢量图。
-- **热力学**：可在指定温度与压力下重新计算热力学量，支持准 RRHO 校正。
-- **电子结构**：Mulliken、Löwdin、Hirshfeld、MBIS、NBO 等电荷与键级分析，以及 EPR、溶剂化、CASSCF 等结果。
+- **IR analysis** — View simulated transmittance or absorbance. Preliminary assignments use normal-mode displacements, local geometry, and wavenumber ranges. Use the score to filter candidates and verify each assignment against the animation.
+- **Spectra** — Plot IR, Raman, UV–Vis, ECD, VCD, NMR, fluorescence, XPS, and XAS spectra. Adjust line broadening and export vector graphics.
+- **Thermochemistry** — Recalculate thermodynamic quantities at a chosen temperature and pressure, including quasi-RRHO corrections.
+- **Electronic structure** — Inspect Mulliken, Löwdin, Hirshfeld, MBIS, and NBO analyses, bond orders, EPR parameters, solvation results, and CASSCF data.
 
-### 分子编辑与片段库
-<sub>经典工具盘 &nbsp;·&nbsp; 双列工具盘 &nbsp;·&nbsp; 横向编辑栏 &nbsp;·&nbsp; 竖向工具带 &emsp; <a href="docs/modeling-shortcuts.zh-CN.md#工具栏布局与轮盘">布局与轮盘 →</a></sub>
+### Molecule editing and fragment library
+
+<sub>Classic palette &nbsp;·&nbsp; Two columns &nbsp;·&nbsp; Horizontal bar &nbsp;·&nbsp; Vertical strip &emsp; <a href="docs/modeling-shortcuts.zh-CN.md#工具栏布局与轮盘">Layouts and radial menus (Chinese) →</a></sub>
 
 <table>
 <tr>
-<td width="50%"><img src="assets/screenshots/modeling-triad.png" alt="双列工具盘与咖啡因分子上的变换万向节"><br><sub><b>变换万向节</b> · 沿坐标轴平移或旋转选中的原子与片段</sub></td>
-<td width="50%"><img src="assets/screenshots/fragment-library.png" alt="右侧竖向工具带与片段库中的色氨酸位点预览"><br><sub><b>片段库</b> · 常用基团与配体一键添加，支持收藏与 η 配位</sub></td>
+<td width="50%"><img src="assets/screenshots/modeling-triad.en.png" alt="Two-column toolbar and 3D transform gizmo on caffeine"><br><sub><b>Transform gizmo</b> · Move or rotate selected atoms and fragments along the coordinate axes.</sub></td>
+<td width="50%"><img src="assets/screenshots/fragment-library.en.png" alt="Fragment library with an attachment site preview for L-tryptophan"><br><sub><b>Fragment library</b> · Pick an attachment site, save favorites, and add ligands with η coordination.</sub></td>
 </tr>
 </table>
 
-<img src="assets/screenshots/element-wheel.png" width="100%" alt="酪氨酸、底部常用元素栏与氮元素轮盘，外圈显示硝基、氨基和氰基">
-<p align="center"><sub><b>元素轮盘</b> · 指向 N，滑向构型或官能团。双击常用元素也能直接选用，可在设置中加入自己的片段</sub></p>
+<img src="assets/screenshots/element-wheel.en.png" width="100%" alt="Nitrogen geometries and functional groups in the element wheel above the horizontal toolbar">
+<p align="center"><sub><b>Element wheel</b> · Point to N and move outward to choose a geometry or functional group. Double-click a pinned element to see its shortcuts. Add your own fragments in Settings.</sub></p>
 
-- **编辑模式**　常规模式点选工具，现代模式还可按住 <kbd>Tab</kbd> 或长按左键，用轮盘切换元素、构型和片段。
-- **导入结构式**　支持 SMILES、Molfile、SDF、CDXML、CDX，自动生成三维结构。
-- **结构调整**　可设定键长、键角与二面角，支持点群识别与对称化。
+- **Editing controls** — Click tools directly in either mode. In Modern mode, hover over a tool and hold <kbd>Tab</kbd> or the left mouse button to open its radial menu.
+- **Fragments** — Browse common families, pin individual fragments, and reuse attachment sites.
+- **Structure import** — Generate 3D structures from SMILES, Molfile, SDF, CDXML, or CDX.
+- **Geometry** — Set bond lengths, angles, and dihedral angles. Identify a point group and symmetrize the structure.
 
-### 输入生成与作业监控
-<sub>本地任务 &nbsp;·&nbsp; SSH 输出文件 &nbsp;·&nbsp; SSH 作业队列 &emsp; <a href="docs/ssh-monitor.zh-CN.md">集群配置指南 →</a></sub>
+### Input files and job monitoring
 
-<img src="assets/screenshots/job-monitor.png" width="100%" alt="实时作业监控">
+<sub>Local jobs &nbsp;·&nbsp; Remote output files &nbsp;·&nbsp; Cluster queues &emsp; <a href="docs/ssh-monitor.zh-CN.md">SSH setup guide (Chinese) →</a></sub>
 
-- **输入向导**　涵盖常见计算任务，提供计算模板与关键词说明，也可由已有输出文件生成输入文件。详见[基组选择](docs/ssh-monitor.zh-CN.md#基组选择)。
-- **超算集群**　通过 SSH 提交作业、查看队列并跟踪 ORCA 输出。内置 Slurm、PBS、LSF 模板，也可自定义调度命令。
-- **实时监控**　查看几何优化、SCF 收敛曲线和[频率计算进度](docs/ssh-monitor.zh-CN.md#频率计算进度)。选中优化步可联动三维结构。
-- **ORCA 配套工具**　可调用本机已安装的 `orca_2mkl`、`orca_plot` 等程序，支持 WSL。
+<img src="assets/screenshots/job-monitor.en.png" width="100%" alt="Frequency calculation monitor with the residual, solved equations, and time per iteration">
 
-## 下载安装
+- **Input wizard** — Start from a template or recover the original input from an ORCA output file. Search methods, select basis sets, and check keywords before submission. [Basis set guide (Chinese)](docs/ssh-monitor.zh-CN.md#基组选择)
+- **HPC clusters** — Submit jobs over SSH, inspect the queue, and follow ORCA output. Use the Slurm, PBS, or LSF templates, or enter commands for your scheduler.
+- **Live monitoring** — Follow geometry optimization, SCF convergence, and [frequency calculations (Chinese)](docs/ssh-monitor.zh-CN.md#频率计算进度). Select an optimization step to inspect the corresponding structure.
+- **ORCA utilities** — To convert GBW files to Molden format, configure a compatible `orca_2mkl` locally, in WSL, or on an SSH cluster. You can also use `orca_plot` to generate cube files. [Conversion guide (Chinese)](docs/ssh-monitor.zh-CN.md#波函数转换)
 
-| 平台 | 安装包 | 大小 | |
-| :-- | :-- | :-: | :-- |
-| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-setup.exe) | 53 MB | 安装向导，**推荐** |
-| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-portable.zip) | 49 MB | 免安装，解压即用 |
-| Linux | [`linux64-setup.tar.gz`](https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-linux64-setup.tar.gz) | 69 MB | x86_64，含三套原生加速库 |
-| Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-android.apk) | 11.3 MB | Android 8.0+，离线查看、编辑与超算 SSH 监控（自 1.1.3 起提供，不含本地计算） |
+## Downloads
+
+| Platform | Package | Size | Installation |
+| :-- | :-- | --: | :-- |
+| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-setup.exe) | 53.5 MiB | **Recommended.** Run the installer for guided setup. |
+| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-portable.zip) | 49.6 MiB | Extract the entire archive and run `ORCA-View.exe`. |
+| Linux | [`linux64-setup.tar.gz`](https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-linux64-setup.tar.gz) | 68.9 MiB | x86-64, with native libraries for force fields, isosurfaces, and ray tracing. |
+| Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.3/ORCA-View-v1.1.3-android.apk) | 11.3 MiB | Android 8.0 or later. View and edit structures offline, or monitor cluster jobs over SSH. |
+
+**Linux installation**
 
 ```bash
-# Linux
 tar -xzf ORCA-View-v1.1.3-linux64-setup.tar.gz
 cd ORCA-View-v1.1.3-linux64-setup && ./setup.sh
 ```
 
-> **Windows v1.1.4 · Linux v1.1.3 · Android v1.1.3**　其他版本见 [Releases](https://github.com/supereigen/OrcaView/releases)。
+> **Windows v1.1.4 · Linux v1.1.3 · Android v1.1.3** · [All releases](https://github.com/supereigen/OrcaView/releases)
 
 <details>
-<summary>系统要求</summary>
+<summary>System requirements</summary>
 
-- **Windows**：Windows 10 / 11 x64，显卡支持 OpenGL 2.1
-- **Linux**：glibc ≥ 2.35，X11 或 Wayland 桌面，OpenGL 2.1（无独立显卡时自动使用软件渲染）
-- **Android**：Android 8.0+（API 26+），支持 OpenGL ES 3.0；不含本地 ORCA 计算，通过 SSH/SFTP 连接超算集群
-- **ORCA**：需自行从官方渠道获取，见文末[声明](#声明)
-- 使用便携版即表示同意包内 `必读-README.txt` 中的条款
+- **Windows** — Windows 10 or 11, 64-bit, with OpenGL 2.1 support.
+- **Linux** — glibc 2.35 or later, X11 or Wayland, and OpenGL 2.1. Software rendering is available on systems without a dedicated GPU.
+- **Android** — Android 8.0 (API 26) or later with OpenGL ES 3.0. Run ORCA jobs on a cluster over SSH. Local ORCA execution and WSL are unavailable on Android.
+- **ORCA** — Obtain ORCA separately from its official distribution channels to run calculations. See the [disclaimer](#disclaimer).
+- Using the portable edition means accepting the terms in `必读-README.txt` included in the archive.
 
 </details>
 
-## 快速上手
+## Quick start
 
-1. **打开文件**　将 ORCA 输出文件或结构文件拖入主窗口。
-2. **分析与出图**　在右侧面板切换分析页面，右键画布可导出 PNG、SVG 或 PDF。
-3. **分子编辑**　在左栏选择「分子编辑」，首次进入可选布局与交互模式。按 <kbd>W</kbd> 调出万向节调整结构。
-4. **提交与监控**　在「创建输入文件」中选择本机或 SSH，提交后从「作业监控」查看进度。
+1. **Open a file.** Drag an ORCA output or molecular structure into the main window.
+2. **Inspect a result.** Choose a tab in the right panel. Right-click the 3D view to export a PNG, SVG, or PDF.
+3. **Edit a molecule.** Select the molecule editor in the left toolbar. Choose a layout and interaction mode on first use. Press <kbd>W</kbd> to move or rotate your selection with the gizmo.
+4. **Run a calculation.** Create an input file, choose the local computer or an SSH profile, then submit the job and open the job monitor.
 
 <details>
-<summary>常用快捷键</summary>
+<summary>Keyboard and mouse shortcuts</summary>
 
-| 操作 | 效果 |
+| Action | Result |
 | :-- | :-- |
-| 左键拖动 | 旋转 |
-| <kbd>Shift</kbd> + 左键 / 中键拖动 | 平移 |
-| 滚轮 | 以光标为中心缩放 |
-| <kbd>Ctrl</kbd> + 左键 | 点选或框选原子 |
-| <kbd>Alt</kbd> + <kbd>Shift</kbd> + 左键拖动 | 平移单个原子（分子编辑模式） |
-| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + 左键拖动 | 旋转单个片段（分子编辑模式） |
-| <kbd>W</kbd> | 调出或锁定万向节 |
-| <kbd>G</kbd> / <kbd>H</kbd> | UFF 力场优化 / 自动补氢 |
-| 右键 | 上下文菜单 |
+| Left-drag | Rotate the view |
+| <kbd>Shift</kbd> + left-drag or middle-drag | Pan |
+| Scroll wheel | Zoom around the pointer |
+| <kbd>Ctrl</kbd> + left-click or drag | Select atoms individually or by rectangle |
+| <kbd>Alt</kbd> + <kbd>Shift</kbd> + left-drag | Move one atom in the editor |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + left-drag | Rotate one fragment in the editor |
+| <kbd>W</kbd> | Toggle the transform gizmo |
+| <kbd>G</kbd> / <kbd>H</kbd> | Optimize with UFF / Add hydrogens |
+| <kbd>Ctrl</kbd> + <kbd>X</kbd> | Cut selected atoms in the editor |
+| <kbd>Ctrl</kbd> + <kbd>W</kbd> | Close the current tab |
+| <kbd>Ctrl</kbd> + <kbd>Tab</kbd> | Switch to the next tab |
+| Right-click | Open the context menu |
 
-完整说明见 [docs/modeling-shortcuts.zh-CN.md](docs/modeling-shortcuts.zh-CN.md)。
+[Full keyboard and mouse guide (Chinese)](docs/modeling-shortcuts.zh-CN.md)
 
 </details>
 
-## 支持格式
+## Supported formats
 
-可解析 **ORCA 2.0 – 7.0** 各主版本系列的输出，自动识别 UTF-8 与 UTF-16 编码。回归实测覆盖 **22 个版本、374 个真实输出样例**：
+OrcaView reads UTF-8 and UTF-16 output from **ORCA 2.0–7.0**. Regression tests cover **374 real output files from 22 versions**.
 
-| ORCA 主版本 | 回归实测版本 |
+| ORCA series | Versions tested |
 | :-- | :-- |
 | 2.x | 2.6 · 2.8 · 2.9.0 · 2.9.1 |
 | 3.x | 3.0.0 – 3.0.3 |
@@ -176,87 +186,93 @@ cd ORCA-View-v1.1.3-linux64-setup && ./setup.sh
 | 6.x | 6.0.0 – 6.1.1 |
 | 7.x | 7.0.0 |
 
-`.out` `.log` `.inp` `.gbw` `.molden` `.cube` `.hess` `.opt` `.trj`
+**Calculation files** · `.out` `.log` `.inp` `.gbw` `.molden` `.cube` `.hess` `.opt` `.trj`
 
-**3D 坐标 / 结构文件**：`.xyz` `.pdb` `.cif` `.mol` `.sdf` · SMILES · CDXML · CDX
+**Molecular structures** · `.xyz` `.pdb` `.cif` `.mol` `.sdf` · SMILES · CDXML · CDX
 
 <details>
-<summary>解析支持情况</summary>
+<summary>Output parsing coverage</summary>
 
-<br>
-
-| 状态 | 内容 |
+| Status | Calculation types and properties |
 | :-- | :-- |
-| ✅ 支持 | 单点能、几何优化 / 过渡态、IRC、NEB、弛豫扫描、频率 / IR / Raman / VCD、热化学、TD-DFT / ECD、NMR、电荷与键级、偶极矩与极化率、EPR、AIMD、XAS / XPS、⟨S²⟩、CPCM / SMD、CASSCF |
-| 🟡 初步支持 | NEVPT2、多步任务（`$new_job`）、SOC 吸收谱、ESD 磷光 |
-| ⬜ 暂不支持 | 破对称 J、ZFS、Mössbauer / EFG、CHELPG / RESP、QM/MM、MECP |
+| ✅ Supported | Single-point energies, geometry and transition-state optimizations, IRC, NEB, relaxed scans, frequencies, IR, Raman, VCD, thermochemistry, TD-DFT, ECD, NMR, charges and bond orders, dipole moments and polarizabilities, EPR, AIMD, XAS, XPS, ⟨S²⟩, CPCM, SMD, CASSCF |
+| 🟡 Partial | NEVPT2, multi-step jobs (`$new_job`), SOC absorption spectra, ESD phosphorescence |
+| ⬜ Currently unsupported | Broken-symmetry exchange coupling (J), ZFS, Mössbauer parameters, EFG, CHELPG, RESP, QM/MM, MECP |
 
 </details>
 
-## 开发
+## Development
+
+To run the Python desktop app from source on Windows, use Python 3.11 or later. The project has been tested with Python 3.12.
 
 ```powershell
-git clone https://github.com/supereigen/OrcaView.git && cd OrcaView
+git clone https://github.com/supereigen/OrcaView.git
+Set-Location OrcaView
 python -m venv .venv
-.\.venv\Scripts\python -m pip install -r requirements.txt -c constraints.txt
-$env:PYTHONPATH = "src"; .\.venv\Scripts\python src/app/launcher.py
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -c constraints.txt
+$env:PYTHONPATH = "src"
+.\.venv\Scripts\python.exe src/app/launcher.py
 ```
-
-<sub>需要 Python ≥ 3.11（已在 3.12 上验证）。</sub>
 
 <details>
-<summary>测试与打包</summary>
+<summary>Tests and packaging</summary>
 
 ```powershell
-.\.venv\Scripts\python tools/check_arch.py                                   # 架构边界检查
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_tests.ps1    # 全量测试
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1             # 打包（需 pyinstaller；单文件安装程序需 VS 2022 C++）
+# Check module boundaries
+.\.venv\Scripts\python.exe tools/check_arch.py
+
+# Run the full test suite
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_tests.ps1 -Python .\.venv\Scripts\python.exe
+
+# Build the Windows packages
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
+
+Packaging requires PyInstaller. The single-file installer also requires the Visual Studio 2022 C++ build tools.
 
 </details>
 
 <details>
-<summary>目录结构</summary>
+<summary>Project layout</summary>
 
 ```text
 src/
-├── app/            主窗口与全局调度
-├── core/           配置、双语文案、元素表、UI 令牌
-├── display/        通用组件与三维视口
-├── file_output/    图像 / 矢量 / 表格导出
-├── parsing/        ORCA 2.0–7.0 及结构 / 波函数格式解析
-├── modules/        24 个互相独立的功能模块
-└── vendor/         渲染内核与 C++20 加速库（ov_ff / ov_iso / ov_ray）
-assets/toolbar/     顶栏与左侧工具栏的 SVG 图标
+├── app/            Main window and application coordination
+├── core/           Settings, translations, element data, and UI tokens
+├── display/        Shared widgets and 3D viewport
+├── file_output/    Image, vector, and table export
+├── parsing/        ORCA output, structures, and wavefunctions
+├── modules/        24 independent feature modules
+└── vendor/         Rendering and native libraries (ov_ff, ov_iso, ov_ray)
+assets/toolbar/     SVG icons for the top and left toolbars
 tools/ · tests/ · docs/ · assets/ · installer/ · licenses/
 ```
 
 </details>
 
-在 Windows 上修改等值面或静电势内核后，用 x64 MSVC 开发者命令提示符运行 `src\vendor\orcaview\iso_native\build.cmd`。
+After changing the isosurface or ESP engine on Windows, run `src\vendor\orcaview\iso_native\build.cmd` from an x64 MSVC Developer Command Prompt.
 
-提交 Pull Request 前，请先在本地跑通 `tools/run_tests.ps1`。
+Run the full test suite locally before submitting a pull request.
 
-## 作者
+## Authors
 
-| | |
+| Contributor | Affiliation and contact |
 | :-- | :-- |
 | **Mengyang Han** · [@WilliamWhite080808](https://github.com/WilliamWhite080808) | Tsinghua University · [hanmy26@mails.tsinghua.edu.cn](mailto:hanmy26@mails.tsinghua.edu.cn) |
 | **Haozong Guan** · [@supereigen](https://github.com/supereigen) | Guizhou University · [ce.hzguan24@gzu.edu.cn](mailto:ce.hzguan24@gzu.edu.cn) |
 
-## 许可
+## License
 
-源码以 [MIT](LICENSE) 协议发布。发行包包含的第三方组件（PySide6 / Qt 6 为 LGPL-3.0，VisPy 和 NumPy 为 BSD-3-Clause 等）见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+OrcaView is released under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for bundled components, including PySide6 and Qt 6 (LGPL-3.0), VisPy and NumPy (BSD-3-Clause), and their license terms.
+
+## Disclaimer
+
+OrcaView is an independent open-source project. It has no affiliation with, authorization from, sponsorship by, or endorsement from FACCTs GmbH, the Max-Planck-Institut für Kohlenforschung, or the ORCA development team. Institutional affiliations identify the authors only.
+
+OrcaView does not bundle or distribute ORCA binaries or proprietary files. Obtain ORCA from official channels and follow its EULA. Verify calculations and parsed results before publication. Please report copyright or compliance concerns through [Issues](https://github.com/supereigen/OrcaView/issues) or email the authors.
+
+**Acknowledgments** — We thank F. Neese and the ORCA development team for making ORCA freely available to the academic community. Follow the [official ORCA citation instructions](https://orca-programm.de/) when publishing your work.
 
 ---
 
-<a id="声明"></a>
-<sub>
-
-**声明**：OrcaView 是独立的开源项目，与 FACCTs GmbH、Max-Planck-Institut für Kohlenforschung 及 ORCA 开发团队没有任何隶属、授权、赞助或背书关系。本项目不包含、不捆绑、不分发 ORCA 程序或其专有文件。请从官方渠道合法获取 ORCA 并遵守其 EULA，在发表前自行核验计算与解析结果。如发现版权或合规问题，请通过 Issues 或邮箱联系我们，我们会尽快处理。
-
-**Disclaimer**: OrcaView is an independent open-source project, not affiliated with, endorsed or sponsored by FACCTs GmbH, the Max-Planck-Institut für Kohlenforschung, or the ORCA development team (affiliations are for identification only). It does not include or distribute any ORCA binaries. Obtain ORCA from official channels, comply with its EULA, and verify all results before publication.
-
-**致谢**：感谢 ORCA 开发团队（F. Neese 及合作者）将 ORCA 免费提供给学术界。发表成果时，请按 [ORCA 官网](https://orca-programm.de/)的要求引用 ORCA。
-
-</sub>
+<p align="center"><a href="#orcaview">Back to top ↑</a> &nbsp;·&nbsp; <a href="README.zh-CN.md">简体中文</a></p>
