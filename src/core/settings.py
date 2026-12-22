@@ -52,7 +52,9 @@ _DEFAULTS = {
     "last_dir": "",
     "bg_color": "#FFFFFF",
     "orca_dir": "",
-    "wsl_orca_dir": "",            # WSL / Linux 子系统内 ORCA 目录（如 /opt/orca）
+    "orca_installations": [],      # 自动发现/已保存的多版本 ORCA 列表
+    "wsl_orca_dir": "",            # WSL / Linux 子系统内 ORCA 目录（如 /opt/orca 或 /home/user/Apps/orca700）
+    "wsl_distro": "",              # Windows 侧调用 WSL 时的目标发行版名称（留空用默认发行版）
     "wave_tools": [],
     "wave_default": "",
     "wave_last": "",

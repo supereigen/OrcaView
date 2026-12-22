@@ -39,7 +39,27 @@ def _configure_linux_gl() -> None:
         os.environ["ORCAVIEW_GL_MISSING"] = ",".join(missing)
 
 
+def _configure_linux_i18n_and_ime() -> None:
+    """Linux 中文区域与输入法预配置（须在 QApplication 创建前执行）。
+
+    - 避免极简容器/WSL 下 POSIX/C 区域导致中文文件名编解码异常；
+    - 保留用户已设定的 fcitx5/fcitx/ibus 输入法环境。
+    """
+    if sys.platform != "linux":
+        return
+    lang = (os.environ.get("LANG") or "").strip()
+    if not lang or lang.upper() in ("C", "POSIX"):
+        os.environ["LANG"] = "C.UTF-8"
+    if not os.environ.get("QT_IM_MODULE"):
+        xmod = (os.environ.get("XMODIFIERS") or "").lower()
+        if "fcitx" in xmod:
+            os.environ["QT_IM_MODULE"] = "fcitx"
+        elif "ibus" in xmod:
+            os.environ["QT_IM_MODULE"] = "ibus"
+
+
 _configure_linux_gl()
+_configure_linux_i18n_and_ime()
 
 
 def _install_frozen_vispy_qt_shims() -> None:
@@ -76,6 +96,14 @@ def main() -> None:
     from core.logs import setup_logging
     setup_logging()   # 文件日志 + 未捕获异常 / 后台线程异常兜底
     app = QApplication(sys.argv)
+    # 在启动卡片显示前即注册内置 CJK 字体与 Qt 中文翻译，避免 Linux 首个启动画面出现乱码/英文按钮
+    try:
+        from app.theme import register_bundled_fonts, sync_qt_locale, ui_font
+        register_bundled_fonts()
+        sync_qt_locale(app)
+        app.setFont(ui_font())
+    except Exception:  # noqa: BLE001
+        pass
     if "--setup" in sys.argv:
         from app.setup_wizard import run_setup_wizard
 

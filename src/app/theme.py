@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRect, Qt
+from PySide6.QtCore import QEvent, QLibraryInfo, QLocale, QObject, QPointF, QRect, QTranslator, Qt
 from PySide6.QtGui import (
     QColor, QFont, QFontDatabase, QIcon, QLinearGradient, QPainter,
     QPainterPath, QPalette, QPen, QPixmap, QPolygonF,
@@ -745,29 +747,102 @@ def apply_font_size(app: QApplication | None, body_pt: float) -> float:
 
 
 def register_bundled_fonts() -> list[str]:
-    """注册随包分发的字体（目前为中文界面用的 Noto Sans CJK 子集）。
+    """注册随包分发的字体（Noto Sans CJK 子集与 DejaVu Sans Mono）。
 
-    动机：Windows 自带微软雅黑，Linux 若未安装 CJK 字体，中文界面会显示为方块。
-    随包携带子集字体后，中文字形不再依赖用户环境；系统已装同名字体时二者可共存。
-    返回成功注册的字体族名列表（找不到字体文件时返回空列表，不报错）。
+    关键修正：当 Linux 系统已安装完整 `Noto Sans CJK SC`（含 Regular/Bold 全字集）时，
+    不得再用随包 Regular-only 子集覆盖同名字族，避免新字/生僻字与粗体退化为缺字方块；
+    仅在系统缺失该字体时才加载随包子集兜底。
     """
     loaded: list[str] = []
-    for fname in ("orcaview-cjk-regular.otf", "orcaview-cjk-regular.ttf", "DejaVuSansMono.ttf"):
+    try:
+        existing = set(QFontDatabase.families())
+    except Exception:  # noqa: BLE001
+        existing = set()
+
+    has_sys_cjk = "Noto Sans CJK SC" in existing
+    candidates: list[tuple[str, bool]] = [
+        ("orcaview-cjk-regular.otf", not has_sys_cjk),
+        ("orcaview-cjk-regular.ttf", not has_sys_cjk),
+        ("DejaVuSansMono.ttf", "DejaVu Sans Mono" not in existing),
+    ]
+    for fname, should_load in candidates:
+        if not should_load:
+            continue
         asset = _find_brand_asset(fname, subdir="fonts")
         if asset is None:
             continue
         try:
             font_id = QFontDatabase.addApplicationFont(str(asset))
             if font_id >= 0:
-                loaded.extend(QFontDatabase.applicationFontFamilies(font_id))
+                fams = QFontDatabase.applicationFontFamilies(font_id)
+                loaded.extend(fams)
+                if fname.startswith("orcaview-cjk"):
+                    has_sys_cjk = True
         except Exception:  # noqa: BLE001
             continue
     return loaded
 
 
+def _qt_translation_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    try:
+        p = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+        if p and os.path.isdir(p):
+            dirs.append(Path(p))
+    except Exception:  # noqa: BLE001
+        pass
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cand = Path(meipass) / "PySide6" / "Qt" / "translations"
+            if cand.is_dir() and cand not in dirs:
+                dirs.append(cand)
+    return dirs
+
+
+def sync_qt_locale(app: QApplication | None, lang: str | None = None) -> None:
+    """按当前界面语言同步 Qt 默认区域与内置翻译（qtbase_zh_CN.qm）。
+
+    Linux/WSL 默认常为 LANG=C.UTF-8；若不显式加载 qtbase_zh_CN.qm，
+    文件选择框、消息框按钮（OK/Cancel）与输入框右键菜单都会显示为英文。
+    """
+    from core import i18n
+    target = (lang or i18n.get_language() or "zh_CN").strip()
+    is_zh = target.lower().startswith("zh")
+    try:
+        QLocale.setDefault(QLocale("zh_CN" if is_zh else "en_US"))
+    except Exception:  # noqa: BLE001
+        pass
+    if app is None:
+        return
+    prev = getattr(app, "_ov_qt_translators", None) or []
+    for tr_obj in prev:
+        try:
+            app.removeTranslator(tr_obj)
+        except Exception:  # noqa: BLE001
+            pass
+    installed: list[QTranslator] = []
+    if is_zh:
+        tdirs = _qt_translation_dirs()
+        for qm_name in ("qtbase_zh_CN", "qt_zh_CN"):
+            for d in tdirs:
+                tr_obj = QTranslator(app)
+                if tr_obj.load(qm_name, str(d)):
+                    app.installTranslator(tr_obj)
+                    installed.append(tr_obj)
+                    break
+    app._ov_qt_translators = installed  # type: ignore[attr-defined]
+
+
 def apply(app: QApplication) -> None:
     """在 QApplication 建好后调用一次：统一皮肤、浅色调色板、字体、QSS 与图标。"""
     register_bundled_fonts()
+    sync_qt_locale(app)
+    if not hasattr(app, "_ov_locale_listener"):
+        from core import i18n
+        cb = lambda: sync_qt_locale(app)  # noqa: E731
+        i18n.register_listener(cb)
+        app._ov_locale_listener = cb  # type: ignore[attr-defined]
     T.apply_ui_font_size(float(settings.get("ui_font_size", T.FONT_BODY_DEFAULT) or T.FONT_BODY_DEFAULT))
     app.setStyle(_OrcaProxyStyle("Fusion"))
     try:

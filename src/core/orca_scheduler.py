@@ -120,33 +120,29 @@ def apply_resource_override(inp_text: str, nprocs: int, maxcore_mb: int) -> str:
 
 
 def find_orca_exe() -> str | None:
+    from core import orca_discovery
+
     d = settings.resolve_orca_dir()
     if d and os.path.isdir(d):
-        for nm in ("orca.exe", "orca"):
+        for nm in ("orca.exe", "orca") if os.name == "nt" else ("orca", "orca.exe"):
             c = os.path.join(d, nm)
             if os.path.isfile(c):
                 return c
     cfg = settings.get("orca_exe", "")
     if cfg and os.path.isfile(cfg):
         return cfg
-    for key in ("ORCA_PATH", "ORCA_DIR"):
+    for key in ("ORCA_PATH", "ORCA_DIR", "ORCA_HOME"):
         if os.environ.get(key):
-            for name in ("orca.exe", "orca"):
+            for name in ("orca.exe", "orca") if os.name == "nt" else ("orca", "orca.exe"):
                 cand = os.path.join(os.environ[key], name)
                 if os.path.isfile(cand):
                     return cand
+    best = orca_discovery.find_best_orca_exe()
+    if best:
+        return best
     found = shutil.which("orca")
     if found:
         return found
-    for cand in (r"D:\Apps\ORCA_6.1.1\orca.exe", r"C:\ORCA\orca.exe", r"C:\Program Files\ORCA\orca.exe"):
-        if os.path.isfile(cand):
-            return cand
-    if os.name == "nt":
-        import glob
-        for base in (r"D:\Apps", r"C:\Apps", r"E:\Apps", "C:/", "D:/", "E:/", r"C:\Program Files"):
-            for cand in sorted(glob.glob(os.path.join(base, "ORCA*", "orca.exe")), reverse=True):
-                if os.path.isfile(cand):
-                    return cand
     return None
 
 

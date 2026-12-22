@@ -159,13 +159,15 @@ class HelpGuideDialog(QDialog):
             "QTabBar::tab:selected { font-weight: 700; color: #1D4ED8; }"
         )
         css = (
-            "body { font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif; "
+            "body { font-family: 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Micro Hei', "
+            "'Microsoft YaHei UI', 'Segoe UI', sans-serif; "
             "font-size: 9.5pt; color: #1E293B; line-height: 1.6; }"
             "h3 { color: #0F172A; margin-top: 4px; }"
             "h4 { color: #1D4ED8; margin-top: 10px; margin-bottom: 4px; }"
             "li { margin-bottom: 5px; }"
             "code { background: #F1F5F9; padding: 1px 4px; border-radius: 3px; "
-            "font-family: Consolas, monospace; color: #0F172A; }"
+            "font-family: 'DejaVu Sans Mono', 'Noto Sans Mono CJK SC', Consolas, 'Noto Sans CJK SC', monospace; "
+            "color: #0F172A; }"
         )
         for title, body in (_GUIDE_TABS_EN if en else _GUIDE_TABS_ZH):
             view = QTextBrowser()

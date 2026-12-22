@@ -1770,6 +1770,27 @@ _EN_CATALOG = {
     "更新压缩包包含不安全的路径条目：{name}": "Archive contains unsafe path entry: {name}",
     "更新压缩包包含越界路径：{name}": "Archive contains out-of-bounds path: {name}",
     "未找到已下载的更新文件：{path}": "Downloaded update file not found: {path}",
+    # Multi-version ORCA & WSL discovery
+    "已检测版本": "Detected Versions",
+    "Windows 挂载": "Windows mount",
+    "同步到波函数转换": "Sync to Wavefunction Tools",
+    "点击「自动探测」扫描本机与 WSL 中的全部 ORCA 版本":
+        "Click \"Auto Detect\" to scan all local and WSL ORCA versions",
+    "已检测到 {total} 个 ORCA 版本（含 {wsl} 个 WSL 版本），切换下拉列表可直接选用。":
+        "Detected {total} ORCA version(s) (including {wsl} in WSL). Select from the dropdown to apply.",
+    "已检测到 {total} 个 ORCA 版本（含 {mnt} 个 Windows 挂载版本），切换下拉列表可直接选用。":
+        "Detected {total} ORCA version(s) (including {mnt} on Windows mount). Select from the dropdown to apply.",
+    "已检测到 {total} 个 ORCA 版本，切换下拉列表可直接选用。":
+        "Detected {total} ORCA version(s). Select from the dropdown to apply.",
+    "正在扫描本机与 WSL 中的 ORCA 版本…": "Scanning local and WSL ORCA installations…",
+    "未在 WSL 中找到 ORCA 安装目录。": "No ORCA installation found in WSL.",
+    "已同步 {count} 个 ORCA 版本到波函数转换工具列表。":
+        "Synced {count} ORCA version(s) to wavefunction conversion tools.",
+    "已检测到的 ORCA 版本均已在波函数转换工具列表中。":
+        "All detected ORCA versions are already in wavefunction conversion tools.",
+    "所有文件 (*)": "All Files (*)",
+    "未检测到 ORCA 可执行程序，请在设置中指定 ORCA 安装目录或配置环境变量 ORCA_PATH":
+        "ORCA executable not found. Specify the ORCA directory in Settings or set the ORCA_PATH environment variable.",
 }
 
 # 分析模块词条（按模块分批接入，见 core/i18n_modules.py）

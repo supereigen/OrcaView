@@ -171,8 +171,11 @@ def executable(path):
 
 
 def default_local():
+    from . import orca_discovery
     path = (executable(settings.resolve_orca_dir()) or executable(os.environ.get("ORCA_DIR"))
-            or executable(os.environ.get("ORCA_PATH")) or shutil.which("orca_2mkl"))
+            or executable(os.environ.get("ORCA_PATH")) or executable(os.environ.get("ORCA_HOME"))
+            or executable(orca_discovery.detect_best_orca_dir(prefer_local=True))
+            or shutil.which("orca_2mkl"))
     return Tool(path=path or "")
 
 
@@ -215,6 +218,19 @@ def select_tool(version):
         return default if default in matching else matching[0]
     if default:
         return default
+    if version:
+        from . import orca_discovery
+        cached = [inst for rec in (settings.get("orca_installations", []) or [])
+                  if (inst := orca_discovery.OrcaInstallation.load(rec)) is not None]
+        if cached:
+            matched = orca_discovery.match_orca_2mkl_for_version(version, cached)
+            if matched is not None:
+                if matched.env == "wsl":
+                    return Tool(mode="wsl", path=matched.path.rstrip("/") + "/orca_2mkl",
+                                version=matched.version, distro=matched.distro)
+                exe = executable(matched.path)
+                if exe:
+                    return Tool(mode="local", path=exe, version=matched.version)
     original = default_local()
     if original.path:
         return original
@@ -223,7 +239,11 @@ def select_tool(version):
     if known:
         return next((t for t in known if t.name == last), known[0])
     if settings.get("wsl_orca_dir", ""):
-        return Tool(mode="wsl", path=settings.get("wsl_orca_dir").rstrip("/") + "/orca_2mkl")
+        return Tool(
+            mode="wsl",
+            path=settings.get("wsl_orca_dir").rstrip("/") + "/orca_2mkl",
+            distro=str(settings.get("wsl_distro", "") or "").strip(),
+        )
     return original
 
 

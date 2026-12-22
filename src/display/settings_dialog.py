@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, QSize, Qt, QTimer, QUrl, Signal
 from shiboken6 import isValid
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from core import get_version, i18n, settings, updater
+from core import get_version, i18n, orca_discovery, settings, updater
 from core import ui_tokens as T
 from core.i18n import tr
 from core.tasks import run_in_background
@@ -42,47 +42,12 @@ def _exe_candidates(directory: str, stem: str) -> list[str]:
 
 def _probe_orca_dir(directory: str) -> dict[str, bool]:
     """检测目录中是否存在 orca / orca_2mkl / orca_plot 可执行程序。"""
-    d = str(directory or "").strip()
-    if not d or not os.path.isdir(d):
-        return {"orca": False, "orca_2mkl": False, "orca_plot": False}
-    return {
-        tool: any(os.path.isfile(p) for p in _exe_candidates(d, tool))
-        for tool in ("orca", "orca_2mkl", "orca_plot")
-    }
+    return orca_discovery.probe_orca_dir(directory, allow_win_on_posix=True)
 
 
 def _auto_detect_orca_dir() -> str:
-    """无外部依赖探测本机 ORCA 安装目录：已保存设置 -> 环境变量 -> PATH -> 常见目录。"""
-    saved = settings.resolve_orca_dir()
-    if saved and _probe_orca_dir(saved)["orca"]:
-        return saved
-    for env_key in ("ORCA_DIR", "ORCA_HOME", "ORCA_PATH"):
-        val = str(os.environ.get(env_key, "") or "").strip()
-        if not val:
-            continue
-        cand = os.path.dirname(val) if os.path.isfile(val) else val
-        if os.path.isdir(cand) and _probe_orca_dir(cand)["orca"]:
-            return cand
-    which_orca = shutil.which("orca")
-    if which_orca:
-        cand = os.path.dirname(os.path.abspath(which_orca))
-        if _probe_orca_dir(cand)["orca"]:
-            return cand
-    roots = (
-        ["D:\\Apps", "C:\\Apps", "E:\\Apps", "C:\\", "D:\\", "E:\\", "F:\\", "C:\\Program Files"]
-        if sys.platform == "win32" else ["/opt", "/usr/local"]
-    )
-    for root in roots:
-        if not os.path.isdir(root):
-            continue
-        try:
-            for entry in sorted(os.scandir(root), key=lambda e: e.name.lower(), reverse=True):
-                if entry.is_dir() and "orca" in entry.name.lower():
-                    if _probe_orca_dir(entry.path)["orca"]:
-                        return entry.path
-        except OSError:
-            continue
-    return ""
+    """智能探测本机 ORCA 安装目录（委托给 core.orca_discovery，支持 Linux / WSL / Windows 多版本）。"""
+    return orca_discovery.detect_best_orca_dir(prefer_local=True)
 
 
 def _format_bytes(nbytes: int) -> str:
@@ -171,6 +136,7 @@ class SettingsDialog(QDialog):
         self._probe_timer.timeout.connect(self._run_probe)
         self._cache_generation = 0
         self._clearing_cache = False
+        self._discovered_orca: list[orca_discovery.OrcaInstallation] = []
         self._build_ui()
         self._load_from_settings()
         self._applied = self._collect_payload(draft=True)
@@ -509,7 +475,7 @@ class SettingsDialog(QDialog):
         dir_row = QHBoxLayout()
         dir_row.setSpacing(6)
         self.edit_orca_dir = QLineEdit(page)
-        self.edit_orca_dir.setPlaceholderText("C:\\orca_6_0_0")
+        self.edit_orca_dir.setPlaceholderText("C:\\ORCA_6_1_1" if sys.platform == "win32" else "/opt/orca")
         self.edit_orca_dir.textChanged.connect(self._refresh_orca_probe)
         btn_browse = SecondaryButton(tr("浏览…"), page)
         btn_browse.clicked.connect(self._browse_orca_dir)
@@ -534,17 +500,57 @@ class SettingsDialog(QDialog):
         badge_row.addStretch(1)
         self._sec_orca_dir.addLayout(badge_row)
 
+        self._lbl_orca_versions = QLabel("", page)
+        self._lbl_orca_versions.setWordWrap(True)
+        self._lbl_orca_versions.setFont(make_font(T.FONT_CAPTION))
+        self._lbl_orca_versions.setStyleSheet(f"color: {T.TEXT_2}; background: transparent; border: none;")
+        self._lbl_orca_versions.setVisible(False)
+        self._sec_orca_dir.addWidget(self._lbl_orca_versions)
+
         ext_fg = FormGrid(self._sec_orca_dir, label_width=190)
-        self.edit_wsl_orca_dir = QLineEdit(page)
+
+        ver_wrap = QWidget(page)
+        ver_row = QHBoxLayout(ver_wrap)
+        ver_row.setContentsMargins(0, 0, 0, 0)
+        ver_row.setSpacing(6)
+        self.combo_orca_versions = QComboBox(ver_wrap)
+        self.combo_orca_versions.setMinimumWidth(220)
+        self.combo_orca_versions.activated.connect(self._on_orca_version_activated)
+        self._btn_sync_wave = SecondaryButton(tr("同步到波函数转换"), ver_wrap)
+        self._btn_sync_wave.clicked.connect(self._sync_discovered_to_wave_tools)
+        self._btn_sync_wave.setEnabled(False)
+        ver_row.addWidget(self.combo_orca_versions, 1)
+        ver_row.addWidget(self._btn_sync_wave)
+        ext_fg.add_row(tr("已检测版本"), ver_wrap)
+
+        wsl_wrap = QWidget(page)
+        wsl_row = QHBoxLayout(wsl_wrap)
+        wsl_row.setContentsMargins(0, 0, 0, 0)
+        wsl_row.setSpacing(6)
+        self.edit_wsl_orca_dir = QLineEdit(wsl_wrap)
         self.edit_wsl_orca_dir.setPlaceholderText("/opt/orca")
-        ext_fg.add_row(tr("WSL ORCA 路径"), self.edit_wsl_orca_dir)
+        self._detect_wsl_button = SecondaryButton(tr("自动探测"), wsl_wrap)
+        self._detect_wsl_button.clicked.connect(self._auto_detect_wsl_clicked)
+        wsl_row.addWidget(self.edit_wsl_orca_dir, 1)
+        wsl_row.addWidget(self._detect_wsl_button)
+
+        self.edit_wsl_distro = QLineEdit(page)
+        self.edit_wsl_distro.setPlaceholderText(tr("留空使用默认发行版"))
+        if sys.platform == "win32":
+            ext_fg.add_row(tr("WSL ORCA 路径"), wsl_wrap)
+            ext_fg.add_row(tr("WSL 发行版"), self.edit_wsl_distro)
+        else:
+            wsl_wrap.setVisible(False)
+            self.edit_wsl_distro.setVisible(False)
 
         nbo_wrap = QWidget(page)
         nbo_row = QHBoxLayout(nbo_wrap)
         nbo_row.setContentsMargins(0, 0, 0, 0)
         nbo_row.setSpacing(6)
         self.edit_nbo_path = QLineEdit(nbo_wrap)
-        self.edit_nbo_path.setPlaceholderText("D:\\NBO7\\bin\\nbo7.exe")
+        self.edit_nbo_path.setPlaceholderText(
+            "D:\\NBO7\\bin\\nbo7.exe" if sys.platform == "win32" else "/opt/nbo7/bin/nbo7.i4.exe"
+        )
         btn_nbo_browse = SecondaryButton(tr("浏览…"), nbo_wrap)
         btn_nbo_browse.clicked.connect(self._browse_nbo_path)
         nbo_row.addWidget(self.edit_nbo_path, 1)
@@ -1250,29 +1256,196 @@ class SettingsDialog(QDialog):
             self.edit_orca_dir.setText(d)
 
     def _browse_nbo_path(self) -> None:
-        cur = self.edit_nbo_path.text().strip() or "C:\\"
+        default_dir = "C:\\" if sys.platform == "win32" else str(Path.home())
+        cur = self.edit_nbo_path.text().strip() or default_dir
+        flt = tr("可执行程序 (*.exe);;所有文件 (*)") if sys.platform == "win32" else tr("所有文件 (*)")
         fp, _ = QFileDialog.getOpenFileName(
-            self, tr("选择外部 NBO 可执行程序"), cur, tr("可执行程序 (*.exe);;所有文件 (*)")
+            self, tr("选择外部 NBO 可执行程序"), cur, flt
         )
         if fp:
             self.edit_nbo_path.setText(fp)
+
+    def _refresh_orca_versions_combo(self, *, select_current: bool = True) -> None:
+        if not hasattr(self, "combo_orca_versions") or not isValid(self.combo_orca_versions):
+            return
+        english = i18n.get_language() == "en_US"
+        with QSignalBlocker(self.combo_orca_versions):
+            self.combo_orca_versions.clear()
+            if not self._discovered_orca:
+                self.combo_orca_versions.addItem(
+                    tr("点击「自动探测」扫描本机与 WSL 中的全部 ORCA 版本"), None
+                )
+                self._btn_sync_wave.setEnabled(False)
+                self._lbl_orca_versions.setText("")
+                self._lbl_orca_versions.setVisible(False)
+                return
+            for inst in self._discovered_orca:
+                self.combo_orca_versions.addItem(inst.display_label(english=english), inst)
+            if select_current:
+                cur_local = os.path.normcase(self.edit_orca_dir.text().strip().rstrip("/\\"))
+                cur_wsl = self.edit_wsl_orca_dir.text().strip().rstrip("/")
+                matched = -1
+                for idx, inst in enumerate(self._discovered_orca):
+                    if inst.env == "wsl":
+                        if cur_wsl and inst.path.rstrip("/") == cur_wsl:
+                            matched = idx
+                            break
+                    elif cur_local and os.path.normcase(inst.path.rstrip("/\\")) == cur_local:
+                        matched = idx
+                        break
+                if matched >= 0:
+                    self.combo_orca_versions.setCurrentIndex(matched)
+        self._btn_sync_wave.setEnabled(any(inst.has_2mkl for inst in self._discovered_orca))
+        n_total = len(self._discovered_orca)
+        n_wsl = sum(1 for inst in self._discovered_orca if inst.env == "wsl")
+        n_mnt = sum(1 for inst in self._discovered_orca if inst.env == "windows_mnt")
+        if n_wsl:
+            msg = tr(
+                "已检测到 {total} 个 ORCA 版本（含 {wsl} 个 WSL 版本），切换下拉列表可直接选用。",
+                total=n_total, wsl=n_wsl,
+            )
+        elif n_mnt:
+            msg = tr(
+                "已检测到 {total} 个 ORCA 版本（含 {mnt} 个 Windows 挂载版本），切换下拉列表可直接选用。",
+                total=n_total, mnt=n_mnt,
+            )
+        else:
+            msg = tr("已检测到 {total} 个 ORCA 版本，切换下拉列表可直接选用。", total=n_total)
+        self._lbl_orca_versions.setText(msg)
+        self._lbl_orca_versions.setVisible(True)
+
+    def _on_orca_version_activated(self, index: int) -> None:
+        inst = self.combo_orca_versions.itemData(index)
+        if not isinstance(inst, orca_discovery.OrcaInstallation):
+            return
+        if inst.env == "wsl":
+            self.edit_wsl_orca_dir.setText(inst.path)
+            if inst.distro:
+                self.edit_wsl_distro.setText(inst.distro)
+        else:
+            self.edit_orca_dir.setText(inst.path)
 
     def _auto_detect_orca_clicked(self) -> None:
         button = self._detect_button
         previous = self.edit_orca_dir.text()
         button.setEnabled(False)
+        self._lbl_orca_versions.setText(tr("正在扫描本机与 WSL 中的 ORCA 版本…"))
+        self._lbl_orca_versions.setVisible(True)
 
         def done(found, _err):
             if not isValid(self) or not isValid(button) or button is not self._detect_button:
                 return
             button.setEnabled(True)
-            if previous != self.edit_orca_dir.text() or not self.isVisible():
-                return
-            if found:
-                self.edit_orca_dir.setText(found)
+            items = list(found) if found else []
+            if items:
+                self._discovered_orca = items
+                if previous == self.edit_orca_dir.text():
+                    best_local = (
+                        next((i for i in items if i.env == "local" and i.has_orca), None)
+                        or next((i for i in items if i.env != "wsl" and i.has_orca), None)
+                    )
+                    if best_local is not None:
+                        self.edit_orca_dir.setText(best_local.path)
+                best_wsl = next((i for i in items if i.env == "wsl" and i.has_orca), None)
+                if best_wsl is not None and not self.edit_wsl_orca_dir.text().strip():
+                    self.edit_wsl_orca_dir.setText(best_wsl.path)
+                    if best_wsl.distro and not self.edit_wsl_distro.text().strip():
+                        self.edit_wsl_distro.setText(best_wsl.distro)
+                self._refresh_orca_versions_combo(select_current=True)
             else:
-                QMessageBox.information(self, tr("ORCA 安装目录"), tr("未找到 ORCA 安装目录。"))
-        run_in_background(_auto_detect_orca_dir, on_done=done)
+                self._discovered_orca = []
+                self._refresh_orca_versions_combo()
+                if self.isVisible():
+                    QMessageBox.information(self, tr("ORCA 安装目录"), tr("未找到 ORCA 安装目录。"))
+
+        run_in_background(
+            lambda: orca_discovery.discover_orca_installations(include_wsl=True, include_windows_mnt=True),
+            on_done=done,
+        )
+
+    def _auto_detect_wsl_clicked(self) -> None:
+        button = self._detect_wsl_button
+        button.setEnabled(False)
+
+        def done(found, _err):
+            if not isValid(self) or not isValid(button) or button is not self._detect_wsl_button:
+                return
+            button.setEnabled(True)
+            items = list(found) if found else []
+            if items:
+                best = items[0]
+                self.edit_wsl_orca_dir.setText(best.path)
+                if best.distro:
+                    self.edit_wsl_distro.setText(best.distro)
+                # 合并 WSL 探测结果进缓存列表，保留已有本机条目
+                non_wsl = [i for i in self._discovered_orca if i.env != "wsl"]
+                self._discovered_orca = non_wsl + items
+                self._refresh_orca_versions_combo(select_current=True)
+            elif self.isVisible():
+                QMessageBox.information(self, tr("WSL ORCA 路径"), tr("未在 WSL 中找到 ORCA 安装目录。"))
+
+        run_in_background(orca_discovery.discover_wsl_installations, on_done=done)
+
+    def _sync_discovered_to_wave_tools(self) -> None:
+        from core import wave
+
+        existing_keys: set[tuple[str, str, str]] = set()
+        existing_names: set[str] = set()
+        for rec in self.wave_tools.records:
+            existing_names.add(rec.name)
+            norm = rec.path.replace("\\", "/").rstrip("/").lower()
+            existing_keys.add((rec.mode, norm, rec.distro))
+            existing_keys.add((rec.mode, os.path.dirname(norm).rstrip("/"), rec.distro))
+
+        added = 0
+        for inst in self._discovered_orca:
+            if not inst.has_2mkl:
+                continue
+            mode = "wsl" if inst.env == "wsl" else "local"
+            exe_name = (
+                "orca_2mkl.exe"
+                if (sys.platform == "win32" and mode == "local") or inst.env == "windows_mnt"
+                else "orca_2mkl"
+            )
+            if mode == "wsl":
+                tool_path = f"{inst.path.rstrip('/')}/{exe_name}"
+            else:
+                tool_path = os.path.join(inst.path, exe_name)
+            norm_tool = tool_path.replace("\\", "/").rstrip("/").lower()
+            norm_dir = inst.path.replace("\\", "/").rstrip("/").lower()
+            distro = inst.distro if mode == "wsl" else ""
+            if (mode, norm_tool, distro) in existing_keys or (mode, norm_dir, distro) in existing_keys:
+                continue
+
+            base_name = f"ORCA {inst.version}" if inst.version else (inst.variant or "ORCA")
+            if inst.variant and inst.variant.lower() != f"orca{inst.version.replace('.', '')}":
+                candidate = f"{base_name} ({inst.variant})"
+            else:
+                candidate = base_name
+            if mode == "wsl":
+                candidate = f"{candidate} [WSL]"
+            elif inst.env == "windows_mnt":
+                candidate = f"{candidate} [Win]"
+            name = candidate
+            suffix = 2
+            while name in existing_names:
+                name = f"{candidate} #{suffix}"
+                suffix += 1
+            existing_names.add(name)
+            existing_keys.add((mode, norm_tool, distro))
+            existing_keys.add((mode, norm_dir, distro))
+            self.wave_tools.records.append(
+                wave.Tool(name=name, mode=mode, path=tool_path, version=inst.version, distro=distro)
+            )
+            added += 1
+
+        self.wave_tools.refresh(self.wave_tools.default)
+        if added > 0:
+            self.wave_tools.feedback.setText(
+                tr("已同步 {count} 个 ORCA 版本到波函数转换工具列表。", count=added)
+            )
+        else:
+            self.wave_tools.feedback.setText(tr("已检测到的 ORCA 版本均已在波函数转换工具列表中。"))
 
     def _browse_export_dir(self) -> None:
         cur = self.edit_export_dir.text().strip() or str(settings.get("last_dir", "") or "")
@@ -1424,10 +1597,17 @@ class SettingsDialog(QDialog):
 
         # Opening Display must not synchronously probe drives or network paths.
         path = str(settings.get("orca_dir") or settings.get("orca_exe") or settings.get("orca_path") or "")
-        if os.path.basename(path).lower() in {"orca.exe", "orca_2mkl.exe"}:
+        if os.path.basename(path).lower() in {"orca.exe", "orca_2mkl.exe", "orca", "orca_2mkl"}:
             path = os.path.dirname(path)
         self.edit_orca_dir.setText(path)
         self.edit_wsl_orca_dir.setText(str(settings.get("wsl_orca_dir", "") or ""))
+        self.edit_wsl_distro.setText(str(settings.get("wsl_distro", "") or ""))
+        raw_insts = settings.get("orca_installations", [])
+        self._discovered_orca = [
+            inst for raw in (raw_insts if isinstance(raw_insts, list) else [])
+            if (inst := orca_discovery.OrcaInstallation.load(raw)) is not None
+        ]
+        self._refresh_orca_versions_combo(select_current=True)
         self.edit_nbo_path.setText(str(settings.get("nbo_exe_path", "") or ""))
         self.ssh_editor.set_data(settings.get("ssh_profile", {}))
         self.cluster_editor.set_data(settings.get("ssh_scheduler", {}), settings.get("ssh_presets", {}))
@@ -1482,6 +1662,8 @@ class SettingsDialog(QDialog):
             "orbital_quality": str(self.combo_orb_quality.currentData() or "medium"),
             "orca_dir": self.edit_orca_dir.text().strip(),
             "wsl_orca_dir": self.edit_wsl_orca_dir.text().strip(),
+            "wsl_distro": self.edit_wsl_distro.text().strip(),
+            "orca_installations": [inst.payload() for inst in self._discovered_orca],
             "nbo_exe_path": self.edit_nbo_path.text().strip(),
             "ssh_scheduler": self.cluster_editor.value().payload(draft=draft),
             "ssh_presets": dict(self.cluster_editor.saved),
@@ -1722,6 +1904,13 @@ class SettingsDialog(QDialog):
             switch.setChecked(snap.get(key, False) is True)
         self.edit_orca_dir.setText(snap["orca_dir"])
         self.edit_wsl_orca_dir.setText(snap.get("wsl_orca_dir", ""))
+        self.edit_wsl_distro.setText(snap.get("wsl_distro", ""))
+        raw_insts = snap.get("orca_installations", [])
+        self._discovered_orca = [
+            inst for raw in (raw_insts if isinstance(raw_insts, list) else [])
+            if (inst := orca_discovery.OrcaInstallation.load(raw)) is not None
+        ]
+        self._refresh_orca_versions_combo(select_current=True)
         self.edit_nbo_path.setText(snap.get("nbo_exe_path", ""))
         self.ssh_editor.set_data(snap.get("ssh_profile"))
         self.cluster_editor.set_data(snap.get("ssh_scheduler"), snap.get("ssh_presets"))

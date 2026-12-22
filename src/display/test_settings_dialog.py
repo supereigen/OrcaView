@@ -465,6 +465,65 @@ class SettingsAndI18nTests(unittest.TestCase):
                 dlg._on_update_download_done(str(dl_file))
             open_folder.assert_called_once()
 
+    def test_multi_version_orca_discovery_sync_and_bilingual(self):
+        from core import orca_discovery
+
+        fake_found = [
+            orca_discovery.OrcaInstallation(
+                path="/home/u/Apps/orca700", version="7.0.0", env="local",
+                has_orca=True, has_2mkl=True, has_plot=True, variant="orca700",
+            ),
+            orca_discovery.OrcaInstallation(
+                path="/home/u/Apps/orca611", version="6.1.1", env="local",
+                has_orca=True, has_2mkl=True, has_plot=False, variant="orca611",
+            ),
+            orca_discovery.OrcaInstallation(
+                path="/opt/orca601", version="6.0.1", env="wsl", distro="Ubuntu-24.04",
+                has_orca=True, has_2mkl=True, has_plot=True, variant="orca601",
+            ),
+        ]
+
+        dlg = SettingsDialog(initial_tab="orca")
+        self.addCleanup(dlg.close)
+        self.assertFalse(dlg._btn_sync_wave.isEnabled())
+
+        with patch("display.settings_dialog.run_in_background") as runner:
+            dlg._auto_detect_orca_clicked()
+            on_done = runner.call_args.kwargs["on_done"]
+            on_done(fake_found, None)
+
+        self.assertEqual(dlg.edit_orca_dir.text(), "/home/u/Apps/orca700")
+        self.assertEqual(dlg.edit_wsl_orca_dir.text(), "/opt/orca601")
+        self.assertEqual(dlg.edit_wsl_distro.text(), "Ubuntu-24.04")
+        self.assertEqual(dlg.combo_orca_versions.count(), 3)
+        self.assertTrue(dlg._btn_sync_wave.isEnabled())
+        self.assertIn("3", dlg._lbl_orca_versions.text())
+
+        # 下拉切换版本：选中本机 6.1.1 -> 更新 edit_orca_dir；选中 WSL 6.0.1 -> 更新 edit_wsl_orca_dir
+        dlg._on_orca_version_activated(1)
+        self.assertEqual(dlg.edit_orca_dir.text(), "/home/u/Apps/orca611")
+        dlg._on_orca_version_activated(2)
+        self.assertEqual(dlg.edit_wsl_orca_dir.text(), "/opt/orca601")
+        self.assertEqual(dlg.edit_wsl_distro.text(), "Ubuntu-24.04")
+
+        # 同步到波函数转换工具（幂等，不重复追加）
+        dlg._sync_discovered_to_wave_tools()
+        self.assertEqual(len(dlg.wave_tools.records), 3)
+        self.assertEqual(dlg.wave_tools.records[2].mode, "wsl")
+        self.assertEqual(dlg.wave_tools.records[2].distro, "Ubuntu-24.04")
+        dlg._sync_discovered_to_wave_tools()
+        self.assertEqual(len(dlg.wave_tools.records), 3)
+
+        # 应用保存并切换英文，验证完整保留并重译
+        dlg._select_combo(dlg.combo_lang, "en_US")
+        payload = dlg._apply_changes()
+        self.assertEqual(payload["wsl_distro"], "Ubuntu-24.04")
+        self.assertEqual(len(payload["orca_installations"]), 3)
+        self.assertEqual(len(settings.get("orca_installations", [])), 3)
+        self.assertEqual(dlg.combo_orca_versions.count(), 3)
+        self.assertIn("Detected 3 ORCA version(s)", dlg._lbl_orca_versions.text())
+        self.assertIn("Local", dlg.combo_orca_versions.itemText(0))
+
 
 if __name__ == "__main__":
     unittest.main()

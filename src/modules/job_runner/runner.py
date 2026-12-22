@@ -31,28 +31,9 @@ _SCRATCH_EXTS = {
 
 
 def detect_orca_dir() -> str:
-    """探测 ORCA 安装目录：设置 → 环境变量 → PATH → 常见路径。找不到返回空串。"""
-    import shutil
-    d = settings.resolve_orca_dir()
-    if d and os.path.isdir(d) and (
-        os.path.isfile(os.path.join(d, "orca.exe"))
-        or os.path.isfile(os.path.join(d, "orca"))
-        or os.path.isfile(os.path.join(d, "orca_2mkl.exe"))
-        or os.path.isfile(os.path.join(d, "orca_2mkl"))
-    ):
-        return d
-    env = os.environ.get("ORCA_PATH") or os.environ.get("ORCA_DIR")
-    if env and os.path.isdir(env):
-        return env
-    for cmd in ("orca", "orca_2mkl"):
-        found = shutil.which(cmd)
-        if found:
-            return os.path.dirname(os.path.abspath(found))
-    for base in ("D:\\Apps", "C:\\Apps", "E:\\Apps", "C:\\", "D:\\", "E:\\", "C:\\Program Files"):
-        for p in sorted(glob.glob(os.path.join(base, "ORCA*")), reverse=True):
-            if os.path.isfile(os.path.join(p, "orca.exe")) or os.path.isfile(os.path.join(p, "orca_2mkl.exe")):
-                return p
-    return ""
+    """智能探测 ORCA 安装目录：设置 → 环境变量 → PATH/Shell RC → 本机多版本目录（支持 Linux/WSL/Windows）。"""
+    from core import orca_discovery
+    return orca_discovery.detect_best_orca_dir(prefer_local=True)
 
 
 def orca_exe(orca_dir: str | None = None) -> str:
@@ -91,7 +72,7 @@ def launch(inp_path: str | Path, orca_dir: str | None = None):
     exe = orca_exe(orca_dir)
     if not exe:
         raise FileNotFoundError(
-            tr("未检测到 orca.exe，请在设置中指定 ORCA 安装目录或配置环境变量 ORCA_PATH")
+            tr("未检测到 ORCA 可执行程序，请在设置中指定 ORCA 安装目录或配置环境变量 ORCA_PATH")
         )
     inp = Path(inp_path).resolve()
     if not inp.is_file():

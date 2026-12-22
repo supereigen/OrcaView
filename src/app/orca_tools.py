@@ -64,6 +64,9 @@ def resolve_orca_tool_runner(parent, tool_stem: str, ensure_orca_dir_cb=None) ->
             return ("win", cand_plain)
 
     wsl_dir = str(settings.get("wsl_orca_dir", "") or "").strip().rstrip("/")
+    if not wsl_dir and os.name == "nt" and shutil.which("wsl.exe"):
+        from core.orca_discovery import detect_best_wsl_orca
+        wsl_dir, _ = detect_best_wsl_orca()
     if wsl_dir and os.name == "nt" and shutil.which("wsl.exe"):
         return ("wsl", f"{wsl_dir}/{tool_stem}")
 
@@ -114,7 +117,8 @@ def _run_tool_cmd(
         wsl_cwd = win_to_wsl_path(cwd)
         quoted_args = " ".join(shlex.quote(a) for a in args)
         sh_cmd = f"cd {shlex.quote(wsl_cwd)} && {shlex.quote(bin_path)} {quoted_args}"
-        cmd = ["wsl.exe", "-e", "sh", "-c", sh_cmd]
+        distro = str(settings.get("wsl_distro", "") or "").strip()
+        cmd = ["wsl.exe", *(["-d", distro] if distro else []), "-e", "sh", "-c", sh_cmd]
         run_cwd = cwd if os.path.isdir(cwd) else None
     else:
         cmd = [os.path.abspath(bin_path), *args]

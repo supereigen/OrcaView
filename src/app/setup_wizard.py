@@ -71,50 +71,16 @@ def default_install_dir() -> str:
 
 
 def detect_orca_installation() -> str:
-    """无模块依赖地自动探测本机 ORCA 安装目录。"""
-    saved = settings.resolve_orca_dir()
-    if saved and _has_orca_binary(saved):
-        return saved
-    for key in ("ORCA_PATH", "ORCA_DIR"):
-        env_d = os.environ.get(key, "").strip()
-        if env_d and _has_orca_binary(env_d):
-            return env_d
-    for cmd in ("orca", "orca_2mkl"):
-        found = shutil.which(cmd)
-        if found:
-            cand = os.path.dirname(os.path.abspath(found))
-            if _has_orca_binary(cand):
-                return cand
-    for base in (r"C:\Program Files", r"C:\ORCA", r"D:\ORCA", r"D:\Apps", r"C:\Apps", "C:\\", "D:\\", "E:\\"):
-        for cand in sorted(glob.glob(os.path.join(base, "ORCA*")), reverse=True):
-            if _has_orca_binary(cand):
-                return cand
-    return ""
+    """无模块依赖地自动探测本机 ORCA 安装目录（支持多版本智能发现）。"""
+    from core.orca_discovery import detect_best_orca_dir
+    return detect_best_orca_dir(prefer_local=True)
 
 
 def detect_wsl_orca_installation() -> str:
-    """无阻塞探测 WSL 子系统中常见的 ORCA 安装目录（未安装 WSL 或超时立即返回空串）。"""
-    saved = str(settings.get("wsl_orca_dir", "") or "").strip()
-    if saved:
-        return saved
-    if os.name != "nt" or not shutil.which("wsl.exe"):
-        return ""
-    probe_cmd = (
-        "for d in $(dirname $(command -v orca 2>/dev/null) 2>/dev/null) "
-        "/opt/orca* $HOME/orca* /usr/local/orca*; do "
-        "if [ -x \"$d/orca\" ] || [ -x \"$d/orca_2mkl\" ]; then echo \"$d\"; exit 0; fi; done"
-    )
-    try:
-        proc = subprocess.run(
-            ["wsl.exe", "-e", "sh", "-c", probe_cmd],
-            capture_output=True, text=True, timeout=2.5, creationflags=_NO_WIN, check=False,
-        )
-        first = (proc.stdout or "").strip().splitlines()
-        if proc.returncode == 0 and first and first[0].startswith("/"):
-            return first[0].strip()
-    except Exception:  # noqa: BLE001
-        pass
-    return ""
+    """无阻塞探测 WSL 子系统中常见的 ORCA 安装目录（支持多发行版多版本，未安装或超时返回空串）。"""
+    from core.orca_discovery import detect_best_wsl_orca
+    wsl_dir, _distro = detect_best_wsl_orca()
+    return wsl_dir
 
 
 def _format_legal_agreement_html() -> str:
