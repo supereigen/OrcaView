@@ -1033,7 +1033,7 @@ class _OrbitalMode:
     def _switch_orbital_mode(self, uco):
         from dataclasses import replace
         from core.molden import Orbital
-        if self._closed or self._uco_active==uco:
+        if self._closed or self._basis_blocked or self._uco_active==uco:
             return
         levels=self.levels_widget
         match=levels._spin_match
@@ -1091,6 +1091,47 @@ class _OrbitalMode:
         if not levels.select_orbital(target,emit=True):
             self._select_initial()
 
+    def _basis_options(self, layout):
+        from core.gaussian_basis import inspect_basis
+        from display.molden_choice import BasisChoice
+        decision = inspect_basis(self.molden)
+        self._basis_blocked = decision.basis is None
+        self._image_export = getattr(self, "btn_win_export", None) or self.btn_export
+        self._image_export.setEnabled(not self._basis_blocked)
+        self._basis_warning = QLabel(tr(decision.reason) if decision.reason else "")
+        self._basis_warning.setWordWrap(True)
+        self._basis_warning.setVisible(self._basis_blocked)
+        layout.addWidget(self._basis_warning)
+        self.basis_choice = BasisChoice()
+        layout.addWidget(self.basis_choice)
+        self.basis_choice.bind(self.path)
+        self.basis_choice.confirmed.connect(self._basis_changed)
+
+    def _basis_changed(self):
+        if self._closed:
+            return
+        if self._uco_active:
+            self._switch_orbital_mode(False)
+        self._invalidate_render()
+        self._prefetch_gen += 1
+        self._disk_cache.cancel_pending()
+        self._disk_cache = OrbitalDiskCache(self.path)
+        self._disk_cache.bind(self.molden)
+        self.evaluator = MOEvaluator(self.molden)
+        with self._cache_lock:
+            self._cache.clear()
+            self._surf_cache.clear()
+        self._basis_blocked = False
+        self._image_export.setEnabled(True)
+        self._basis_warning.hide()
+        self._displayed_idx = -1
+        self._present_surfaces([], False)
+        self._populate()
+        if self._current < 0:
+            self._select_initial()
+        else:
+            self._refresh_surface()
+
     def _populate(self):
         if self._uco_active:
             entries=self._uco_entries
@@ -1098,7 +1139,8 @@ class _OrbitalMode:
                 e.cached=self._disk_cache.has(e.index,self.grid)
         else:
             entries=_molden_to_entries(self.molden,self._disk_cache,self.grid)
-        self.levels_widget.set_entries(entries, wavefunction=self.molden, default_expanded=self._uco_active)
+        self.levels_widget.set_entries(entries, wavefunction=None if self._basis_blocked else self.molden,
+                                      default_expanded=self._uco_active)
         if self._uco_active:
             self.levels_widget.btn_scope.hide()
 
@@ -1253,18 +1295,18 @@ class OrbitalWindow(_OrbitalMode, OrbitalRenderQueue, QMainWindow):
         prow = QHBoxLayout()
         prow.setContentsMargins(0, 0, 0, 0)
         prow.setSpacing(6)
-        plab = QLabel("预设样式")
+        plab = QLabel(tr("预设样式"))
         plab.setMinimumWidth(48)
         plab.setStyleSheet(f"font-size: 11px; color: {DIM};")
         prow.addWidget(plab)
         self.combo_preset = QComboBox()
-        self.combo_preset.setFixedHeight(26)
+        self.combo_preset.setMinimumHeight(30)
         self.combo_preset.setIconSize(QSize(24, 14))
         for spec in CLASSIC_FOUR_STYLES:
             _plbl, pos_c, neg_c = ORBITAL_PALETTES[spec["palette"]]
-            self.combo_preset.addItem(_make_style_swatch_icon(pos_c, neg_c), spec["title"], spec["key"])
-            self.combo_preset.setItemData(self.combo_preset.count() - 1, spec["tip"], Qt.ToolTipRole)
-        self.combo_preset.addItem("自定义", "custom")
+            self.combo_preset.addItem(_make_style_swatch_icon(pos_c, neg_c), tr(spec["title"]), spec["key"])
+            self.combo_preset.setItemData(self.combo_preset.count() - 1, tr(spec["tip"]), Qt.ToolTipRole)
+        self.combo_preset.addItem(tr("自定义"), "custom")
         self.combo_preset.setCurrentIndex(max(0, self.combo_preset.findData(self._preset_key)))
         self.combo_preset.currentIndexChanged.connect(self._on_win_preset_changed)
         prow.addWidget(self.combo_preset, 1)
@@ -1273,18 +1315,18 @@ class OrbitalWindow(_OrbitalMode, OrbitalRenderQueue, QMainWindow):
         isostyle_row = QHBoxLayout()
         isostyle_row.setContentsMargins(0, 0, 0, 0)
         isostyle_row.setSpacing(6)
-        isostyle_lab = QLabel("等值面")
+        isostyle_lab = QLabel(tr("等值面"))
         isostyle_lab.setMinimumWidth(48)
         isostyle_lab.setStyleSheet(f"font-size: 11px; color: {DIM};")
         isostyle_row.addWidget(isostyle_lab)
         self.combo_isosurface = QComboBox()
-        self.combo_isosurface.setFixedHeight(26)
+        self.combo_isosurface.setMinimumHeight(30)
         self.combo_isosurface.setIconSize(QSize(24, 14))
-        self.combo_isosurface.setToolTip("单独切换轨道等值面外观，不影响当前分子骨架")
+        self.combo_isosurface.setToolTip(tr("单独切换轨道等值面外观，不影响当前分子骨架"))
         for ispec in ISOSURFACE_STYLES:
             _ilbl, pos_c, neg_c = ORBITAL_PALETTES[ispec["palette"]]
-            self.combo_isosurface.addItem(_make_style_swatch_icon(pos_c, neg_c), ispec["title"], ispec["key"])
-            self.combo_isosurface.setItemData(self.combo_isosurface.count() - 1, ispec["tip"], Qt.ToolTipRole)
+            self.combo_isosurface.addItem(_make_style_swatch_icon(pos_c, neg_c), tr(ispec["title"]), ispec["key"])
+            self.combo_isosurface.setItemData(self.combo_isosurface.count() - 1, tr(ispec["tip"]), Qt.ToolTipRole)
         self.combo_isosurface.setCurrentIndex(max(0, self.combo_isosurface.findData(self._iso_style_key)))
         self.combo_isosurface.currentIndexChanged.connect(self._on_win_isosurface_changed)
         isostyle_row.addWidget(self.combo_isosurface, 1)
@@ -1293,17 +1335,17 @@ class OrbitalWindow(_OrbitalMode, OrbitalRenderQueue, QMainWindow):
         skrow = QHBoxLayout()
         skrow.setContentsMargins(0, 0, 0, 0)
         skrow.setSpacing(6)
-        sklab = QLabel("骨架")
+        sklab = QLabel(tr("骨架"))
         sklab.setMinimumWidth(48)
         sklab.setStyleSheet(f"font-size: 11px; color: {DIM};")
         skrow.addWidget(sklab)
         self.combo_skeleton = QComboBox()
-        self.combo_skeleton.setFixedHeight(26)
+        self.combo_skeleton.setMinimumHeight(30)
         self.combo_skeleton.setIconSize(QSize(26, 14))
-        self.combo_skeleton.setToolTip("单独切换分子骨架样式，不影响当前轨道等值面")
+        self.combo_skeleton.setToolTip(tr("单独切换分子骨架样式，不影响当前轨道等值面"))
         from display.icons import make_skeleton_icon as _make_skel_icon
         for sk_key, sk_spec in _SKEL_PRESETS.items():
-            self.combo_skeleton.addItem(_make_skel_icon(sk_key, spec=sk_spec), sk_spec["label"], sk_key)
+            self.combo_skeleton.addItem(_make_skel_icon(sk_key, spec=sk_spec), tr(sk_spec["label"]), sk_key)
         init_sk = str(_init_win_spec["skeleton"])
         self.combo_skeleton.setCurrentIndex(max(0, self.combo_skeleton.findData(init_sk)))
         self.combo_skeleton.currentIndexChanged.connect(self._on_win_skeleton_changed)
@@ -1313,7 +1355,7 @@ class OrbitalWindow(_OrbitalMode, OrbitalRenderQueue, QMainWindow):
         iso_row = QHBoxLayout()
         iso_row.setContentsMargins(0, 2, 0, 0)
         iso_row.setSpacing(6)
-        lab = QLabel("等值阈值")
+        lab = QLabel(tr("等值阈值"))
         lab.setMinimumWidth(48)
         lab.setStyleSheet(f"font-size: 11px; color: {DIM};")
         iso_row.addWidget(lab)
@@ -1325,7 +1367,7 @@ class OrbitalWindow(_OrbitalMode, OrbitalRenderQueue, QMainWindow):
         self.slider.sliderReleased.connect(self._on_iso_slider_released)
         self.spin.setSuffix(" a.u.")
         self.spin.setFixedWidth(max(110, self.spin.sizeHint().width() + 4))
-        self.spin.setFixedHeight(26)
+        self.spin.setMinimumHeight(30)
         self.spin.valueChanged.connect(self._on_iso_changed)
         iso_row.addWidget(self.spin)
         iv.addLayout(iso_row)
@@ -1380,7 +1422,7 @@ class OrbitalWindow(_OrbitalMode, OrbitalRenderQueue, QMainWindow):
         w_act.addWidget(self.cb_atoms)
         w_act.addStretch(1)
         self.btn_win_export = QPushButton("导出图像")
-        self.btn_win_export.setToolTip("导出高清出版级图像（可在选项中选择格式、分辨率与透明背景）")
+        self.btn_win_export.setToolTip(tr("导出高清出版级图像（可在选项中选择格式、分辨率与透明背景）"))
         self.btn_win_export.setCursor(Qt.PointingHandCursor)
         self.btn_win_export.setStyleSheet(
             f"QPushButton {{ background: {ACCENT}; color: #FFFFFF; border: 1px solid {ACCENT};"
@@ -1391,6 +1433,7 @@ class OrbitalWindow(_OrbitalMode, OrbitalRenderQueue, QMainWindow):
         w_act.addWidget(self.btn_win_export)
         lv.addLayout(w_act)
 
+        self._basis_options(lv)
         self.lbl_status = QLabel("")
         self.lbl_status.setWordWrap(True)
         self.lbl_status.setStyleSheet(f"font-size: 10.5px; color: {DIM};")
@@ -1860,8 +1903,18 @@ class OrbitalPanel(
         self.molden_status.setText(self.molden_status.fontMetrics().elidedText(
             label, Qt.ElideRight, max(20, self.molden_status.width()-2)))
 
+    def _align_styles(self):
+        from display.ui_kit import align_field_labels
+
+        align_field_labels(self._style_labels, floor=50, limit=92)
+        for lb in self._style_labels:
+            lb.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+            lb.setFixedHeight(max(30, lb.fontMetrics().height() + 6))
+        self.lbl_opacity.setFixedWidth(self.lbl_opacity.fontMetrics().horizontalAdvance("100%") + 8)
+
     def on_language_changed(self):
         from PySide6.QtCore import QTimer
+        self._align_styles()
         QTimer.singleShot(0,self,self._fit_molden_status)
 
     def resizeEvent(self, event):
@@ -1975,19 +2028,19 @@ class OrbitalPanel(
         prow = QHBoxLayout()
         prow.setContentsMargins(0, 0, 0, 0)
         prow.setSpacing(6)
-        plab = QLabel("预设样式")
+        plab = QLabel(tr("预设样式"))
         plab.setMinimumWidth(48)
         plab.setStyleSheet(f"font-size: 11px; color: {DIM};")
         prow.addWidget(plab)
         self.combo_preset = QComboBox()
-        self.combo_preset.setFixedHeight(26)
+        self.combo_preset.setMinimumHeight(30)
         self.combo_preset.setIconSize(QSize(24, 14))
-        self.combo_preset.setToolTip("一键套用「等值面 + 骨架」整套预设；单独更改下方等值面或骨架时自动切为自定义")
+        self.combo_preset.setToolTip(tr("一键套用「等值面 + 骨架」整套预设；单独更改下方等值面或骨架时自动切为自定义"))
         for spec in CLASSIC_FOUR_STYLES:
             _plbl, pos_c, neg_c = ORBITAL_PALETTES[spec["palette"]]
-            self.combo_preset.addItem(_make_style_swatch_icon(pos_c, neg_c), spec["title"], spec["key"])
-            self.combo_preset.setItemData(self.combo_preset.count() - 1, spec["tip"], Qt.ToolTipRole)
-        self.combo_preset.addItem("自定义", "custom")
+            self.combo_preset.addItem(_make_style_swatch_icon(pos_c, neg_c), tr(spec["title"]), spec["key"])
+            self.combo_preset.setItemData(self.combo_preset.count() - 1, tr(spec["tip"]), Qt.ToolTipRole)
+        self.combo_preset.addItem(tr("自定义"), "custom")
         self.combo_preset.setCurrentIndex(max(0, self.combo_preset.findData(self._preset_key)))
         self.combo_preset.currentIndexChanged.connect(self._on_preset_changed)
         prow.addWidget(self.combo_preset, 1)
@@ -1996,18 +2049,18 @@ class OrbitalPanel(
         isostyle_row = QHBoxLayout()
         isostyle_row.setContentsMargins(0, 0, 0, 0)
         isostyle_row.setSpacing(6)
-        isostyle_lab = QLabel("等值面")
+        isostyle_lab = QLabel(tr("等值面"))
         isostyle_lab.setMinimumWidth(48)
         isostyle_lab.setStyleSheet(f"font-size: 11px; color: {DIM};")
         isostyle_row.addWidget(isostyle_lab)
         self.combo_isosurface = QComboBox()
-        self.combo_isosurface.setFixedHeight(26)
+        self.combo_isosurface.setMinimumHeight(30)
         self.combo_isosurface.setIconSize(QSize(24, 14))
-        self.combo_isosurface.setToolTip("单独切换轨道等值面外观，不影响当前分子骨架")
+        self.combo_isosurface.setToolTip(tr("单独切换轨道等值面外观，不影响当前分子骨架"))
         for ispec in ISOSURFACE_STYLES:
             _ilbl, pos_c, neg_c = ORBITAL_PALETTES[ispec["palette"]]
-            self.combo_isosurface.addItem(_make_style_swatch_icon(pos_c, neg_c), ispec["title"], ispec["key"])
-            self.combo_isosurface.setItemData(self.combo_isosurface.count() - 1, ispec["tip"], Qt.ToolTipRole)
+            self.combo_isosurface.addItem(_make_style_swatch_icon(pos_c, neg_c), tr(ispec["title"]), ispec["key"])
+            self.combo_isosurface.setItemData(self.combo_isosurface.count() - 1, tr(ispec["tip"]), Qt.ToolTipRole)
         self.combo_isosurface.setCurrentIndex(max(0, self.combo_isosurface.findData(self._iso_style_key)))
         self.combo_isosurface.currentIndexChanged.connect(self._on_isosurface_changed)
         isostyle_row.addWidget(self.combo_isosurface, 1)
@@ -2016,17 +2069,17 @@ class OrbitalPanel(
         skrow = QHBoxLayout()
         skrow.setContentsMargins(0, 0, 0, 0)
         skrow.setSpacing(6)
-        sklab = QLabel("骨架")
+        sklab = QLabel(tr("骨架"))
         sklab.setMinimumWidth(48)
         sklab.setStyleSheet(f"font-size: 11px; color: {DIM};")
         skrow.addWidget(sklab)
         self.combo_skeleton = QComboBox()
-        self.combo_skeleton.setFixedHeight(26)
+        self.combo_skeleton.setMinimumHeight(30)
         self.combo_skeleton.setIconSize(QSize(26, 14))
-        self.combo_skeleton.setToolTip("单独切换分子骨架样式，不影响当前轨道等值面")
+        self.combo_skeleton.setToolTip(tr("单独切换分子骨架样式，不影响当前轨道等值面"))
         from display.icons import make_skeleton_icon as _make_skel_icon
         for sk_key, sk_spec in _SKEL_PRESETS.items():
-            self.combo_skeleton.addItem(_make_skel_icon(sk_key, spec=sk_spec), sk_spec["label"], sk_key)
+            self.combo_skeleton.addItem(_make_skel_icon(sk_key, spec=sk_spec), tr(sk_spec["label"]), sk_key)
         self.combo_skeleton.setCurrentIndex(max(0, self.combo_skeleton.findData(self._skeleton_preset)))
         self.combo_skeleton.currentIndexChanged.connect(self._on_skeleton_changed)
         skrow.addWidget(self.combo_skeleton, 1)
@@ -2035,7 +2088,7 @@ class OrbitalPanel(
         iso_row = QHBoxLayout()
         iso_row.setContentsMargins(0, 1, 0, 0)
         iso_row.setSpacing(5)
-        lab = QLabel("等值阈值")
+        lab = QLabel(tr("等值阈值"))
         lab.setMinimumWidth(48)
         lab.setStyleSheet(f"font-size: 11px; color: {DIM};")
         iso_row.addWidget(lab)
@@ -2047,7 +2100,7 @@ class OrbitalPanel(
         self.slider.sliderReleased.connect(self._on_iso_slider_released)
         self.spin.setSuffix(" a.u.")
         self.spin.setFixedWidth(max(110, self.spin.sizeHint().width() + 4))
-        self.spin.setFixedHeight(26)
+        self.spin.setMinimumHeight(30)
         self.spin.valueChanged.connect(self._on_iso_changed)
         iso_row.addWidget(self.spin)
         iv.addLayout(iso_row)
@@ -2070,6 +2123,8 @@ class OrbitalPanel(
         orow.addWidget(self.slider_opacity, 1)
         orow.addWidget(self.lbl_opacity)
         iv.addLayout(orow)
+        self._style_labels = (plab,isostyle_lab,sklab,lab,olab)
+        self._align_styles()
         lv.addWidget(iso_card)
 
         # 3. 底部两排清晰结构：上排图层开关，最底行左侧「‹ 更多」展开次级侧边栏、右侧「导出图像」
@@ -2135,6 +2190,7 @@ class OrbitalPanel(
         self._sync_material_sliders_from_style()
 
         # 状态提示默认隐藏，仅在后台计算或出错时显示单行提示
+        self._basis_options(lv)
         self.lbl_status = QLabel("")
         self.lbl_status.setWordWrap(True)
         self.lbl_status.setStyleSheet(f"font-size: 10.5px; color: {DIM};")

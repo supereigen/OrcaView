@@ -10,7 +10,11 @@ from __future__ import annotations
 from pathlib import Path
 import re
 
-JOB_MARKER_RE = re.compile(r"\${4,}\s*JOB NUMBER\s+(\d+)\s*\${2,}")
+# Match a complete execution banner, not a job number quoted by an input echo.
+JOB_MARKER_RE = re.compile(
+    r"^[ \t]*(?:[$*=-]*|#{3,})[ \t]*(?:ORCA[ \t]+)?JOB NUMBER[ \t]+(\d+)[ \t]*[$*#=-]*[ \t]*\r?$",
+    re.MULTILINE,
+)
 
 __all__ = ["detect_encoding", "decode_bytes", "read_text", "char_width", "encode_needle",
            "file_contains"]

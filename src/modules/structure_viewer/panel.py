@@ -62,6 +62,9 @@ def _dim(text: str) -> QLabel:
     return lab
 
 
+from core.i18n import attach_retranslator, tr
+
+
 class StructurePanel(QWidget):
     """右侧面板。只发信号，不干活。"""
 
@@ -83,7 +86,7 @@ class StructurePanel(QWidget):
         # 只保留默认折叠的「渲染精度」。原子标签/复位视角走右键菜单，选中原子信息走底部状态栏。
 
         # -- 高级：网格质量（默认折叠——不必要的信息不展示） --
-        self._adv_toggle = QPushButton("高级设置 ▸")
+        self._adv_toggle = QPushButton(tr("高级设置 ▸"))
         self._adv_toggle.setCursor(Qt.PointingHandCursor)
         self._adv_toggle.setStyleSheet(
             f"QPushButton {{ background: transparent; border: none; color: {TXT_DIM}; font-size: 11px; padding: 2px 4px; text-align: left; }}"
@@ -92,15 +95,15 @@ class StructurePanel(QWidget):
         root.addWidget(self._adv_toggle)
 
         self._adv_frame, adv_box = _card()
-        adv_box.addWidget(_h2("渲染精度"))
-        self._quality_hint = _dim(QUALITY_HINT["high"])
+        adv_box.addWidget(_h2(tr("渲染精度")))
+        self._quality_hint = _dim(tr(QUALITY_HINT["high"]))
         adv_box.addWidget(self._quality_hint)
         row = QHBoxLayout()
         row.setSpacing(6)
         self._q_buttons: dict[str, QPushButton] = {}
         self._q_group = QButtonGroup(self)
         for name in QUALITY_ORDER:
-            btn = QPushButton(QUALITY_LABEL[name])
+            btn = QPushButton(tr(QUALITY_LABEL[name]))
             btn.setCheckable(True)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setStyleSheet(
@@ -117,13 +120,21 @@ class StructurePanel(QWidget):
         root.addWidget(self._adv_frame)
 
         root.addStretch(1)
+        attach_retranslator(self)
+
+    def on_language_changed(self):
+        self._adv_toggle.setText(tr("高级设置 ▸") if self._adv_frame.isHidden() else tr("高级设置 ▾"))
+        for key, button in self._q_buttons.items():
+            button.setText(tr(QUALITY_LABEL[key]))
+            if button.isChecked():
+                self._quality_hint.setText(tr(QUALITY_HINT[key]))
 
     # ------------------------------------------------------------ 对外
 
     def set_quality(self, name: str) -> None:
         if name in self._q_buttons:
             self._q_buttons[name].setChecked(True)
-            self._quality_hint.setText(QUALITY_HINT[name])
+            self._quality_hint.setText(tr(QUALITY_HINT[name]))
 
     def show_selection(self, text: str) -> None:
         # 测量框已移除（v1.35）：选中原子信息改由 app 壳写底部状态栏
@@ -138,8 +149,8 @@ class StructurePanel(QWidget):
     def _toggle_advanced(self):
         visible = self._adv_frame.isHidden()
         self._adv_frame.setVisible(visible)
-        self._adv_toggle.setText("高级设置 ▾" if visible else "高级设置 ▸")
+        self._adv_toggle.setText(tr("高级设置 ▾") if visible else tr("高级设置 ▸"))
 
     def _on_quality(self, name: str):
-        self._quality_hint.setText(QUALITY_HINT[name])
+        self._quality_hint.setText(tr(QUALITY_HINT[name]))
         self.qualityChanged.emit(name)

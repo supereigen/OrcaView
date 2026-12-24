@@ -343,6 +343,7 @@ class VibrationPanel(QWidget):
         self.spin_arrow.valueChanged.connect(lambda val: self.arrowScaleChanged.emit(float(val)))
         disp_row.addWidget(self.spin_arrow, 0, 4)
         self._vector_layout = None
+        self._fit_vector_controls(compact=True)
         pc.addLayout(disp_row)
 
         sep = QFrame(self.params_card)
@@ -392,11 +393,11 @@ class VibrationPanel(QWidget):
 
         v.addWidget(self.params_card)
 
-    def _fit_vector_controls(self):
+    def _fit_vector_controls(self, *, compact=False):
         grid = self._vector_grid
         controls = (self.chk_vectors, self.chk_pin, self.lbl_arrow, self.spin_arrow)
         required = sum(w.sizeHint().width() if w is not self.spin_arrow else w.width() for w in controls)
-        narrow = self.width() < required + 4*grid.horizontalSpacing() + 50
+        narrow = compact or self.width() < required + 4*grid.horizontalSpacing() + 50
         if self._vector_layout is narrow:
             return
         self._vector_layout = narrow
@@ -418,7 +419,7 @@ class VibrationPanel(QWidget):
         self.play_mode.setItemText(1, tr("叠加偏移"))
         if hasattr(self, "_last_stats"):
             self.set_stats(*self._last_stats)
-        self.list.setHorizontalHeaderLabels([tr(label) for label in _HEADERS])
+        self._update_vibration_headers()
         self.list.invalidate()
         self.list.refresh_natural_widths()
         self._fit_vector_controls()
@@ -428,9 +429,19 @@ class VibrationPanel(QWidget):
 
     # ------------------------------------------------------------ 数据
 
+    def _update_vibration_headers(self):
+        headers = [tr(label) for label in _HEADERS]
+        self._raw_t2 = any(m.ir_t2 is not None for m in self.modes) and all(
+            m.intensity is None for m in self.modes
+        )
+        if self._raw_t2:
+            headers[2] = tr("T²\n原始值")
+        self.list.setHorizontalHeaderLabels(headers)
+
     def set_modes(self, modes: list[Mode]):
         self._suspend = True
         self.modes = modes
+        self._update_vibration_headers()
         self._max_ir = max(
             (float(m.intensity) for m in modes
              if not m.is_transrot and not m.imaginary and m.intensity is not None),
@@ -547,6 +558,8 @@ class VibrationPanel(QWidget):
             return tr("平动")          # 只写平动/转动（不写 0）
         if m.kind == "rotation":
             return tr("转动")
+        if self._raw_t2 and m.ir_t2 is not None:
+            return f"{m.ir_t2:.5g}"
         if m.imaginary or m.intensity is None:
             return ""
         return f"{m.intensity:.1f}"
@@ -562,7 +575,7 @@ class VibrationPanel(QWidget):
         if column == 1:
             return 0. if mode.is_transrot else mode.freq * self._freq_scale
         if column == 2:
-            return None if mode.is_transrot or mode.imaginary else mode.intensity
+            return None if mode.is_transrot or mode.imaginary else (mode.ir_t2 if self._raw_t2 else mode.intensity)
         return self.offsets.get(mode.index)
 
     def _mode_items(self, row: int):

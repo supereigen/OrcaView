@@ -19,15 +19,17 @@ from pathlib import Path
 from typing import Callable
 
 from core.elements import ELEMENTS
+from core.nmr_records import read_nmr
 from core.textio import char_width, detect_encoding, read_text
+from core.frequencies import classify
+from .output_scope import Scope
+from .esd import read_esd
 from .orca_extras import (
     parse_bond_orders_extra,
     parse_compute_resources,
-    parse_fluorescence,
     parse_hirshfeld,
     parse_irc_summary,
     parse_md_out,
-    parse_nmr_2d,
     parse_orbital_energies,
     parse_vcd,
     parse_xas_xps,
@@ -171,25 +173,30 @@ def _frames_from_text(text: str) -> list[dict]:
                 frames.append({"atoms": atoms})
                 positions.append(m.start())
     if frames:
-        _mark_cycle_frames(frames, positions, (
-            m.start() for m in re.finditer("GEOMETRY OPTIMIZATION CYCLE", text)))
+        _mark_cycle_frames(frames, positions,
+                           (m.start() for m in re.finditer("GEOMETRY OPTIMIZATION CYCLE", text)),
+                           (m.start() for m in re.finditer("FINAL ENERGY EVALUATION", text)))
     if not frames:
         frames = _neb_frames_from_text(text)
     return frames
 
 
-def _mark_cycle_frames(frames, positions, cycles) -> None:
+def _mark_cycle_frames(frames, positions, cycles, finals=()) -> None:
     """Use the first geometry printed in each cycle, including repeated cycle numbers."""
-    starts = iter(cycles)
-    next_start = next(starts, None)
+    starts, evaluations = iter(cycles), iter(finals)
+    next_start, next_final = next(starts, None), next(evaluations, None)
     cycle = 0
     for frame, pos in zip(frames, positions):
-        first_in_cycle = False
+        cycle_pos = final_pos = -1
         while next_start is not None and next_start < pos:
             cycle += 1
-            next_start = next(starts, None)
-            first_in_cycle = True
-        if first_in_cycle:
+            cycle_pos, next_start = next_start, next(starts, None)
+        while next_final is not None and next_final < pos:
+            final_pos, next_final = next_final, next(evaluations, None)
+        if final_pos > cycle_pos and cycle:
+            # This point has its own coordinates, never the preceding cycle's criteria.
+            frame["opt_final_step"] = cycle + 1
+        elif cycle_pos >= 0:
             frame["opt_cycle"] = cycle
 
 
@@ -214,55 +221,7 @@ def scan_point_frames(path: str | Path, energies: list[float]) -> list[dict]:
 
 
 def _nmr_from_text(text: str) -> list[dict]:
-    i = text.rfind("CHEMICAL SHIELDING SUMMARY")
-    if i >= 0:
-        out: list[dict] = []
-        for line in text[i:i + 8000].splitlines():
-            parts = line.split()
-            if len(parts) >= 4 and parts[0].isdigit() and parts[1] in _ELM:
-                try:
-                    iso = float(parts[2].replace("D", "E"))
-                    aniso = float(parts[3].replace("D", "E"))
-                except ValueError:
-                    continue
-                out.append({"index": int(parts[0]), "element": parts[1],
-                            "isotropic": iso, "anisotropy": aniso})
-        if out:
-            return out
-    # ORCA 3.x 兼容：CHEMICAL SHIFTS -> Nucleus 0C : ... Total s1 s2 s3 iso= val（无量纲 × 1e6 = ppm）
-    j = text.rfind("CHEMICAL SHIFTS")
-    if j < 0:
-        return []
-    out3: list[dict] = []
-    cur_idx = None
-    cur_el = None
-    for line in text[j:j + 80_000].splitlines():
-        nm = re.match(r"^\s*Nucleus\s+(\d+)\s*([A-Za-z]{1,2})\s*:", line)
-        if nm and nm.group(2) in _ELM:
-            cur_idx = int(nm.group(1))
-            cur_el = nm.group(2)
-            continue
-        if cur_idx is not None and line.lstrip().startswith("Total"):
-            tm = re.search(
-                r"Total\s+([-+\d.EeDd]+)\s+([-+\d.EeDd]+)\s+([-+\d.EeDd]+)\s+iso=\s*([-+\d.EeDd]+)",
-                line,
-            )
-            if tm:
-                try:
-                    s1, s2, s3, iso = (float(tm.group(k).replace("D", "E")) for k in (1, 2, 3, 4))
-                    scale = 1e6 if abs(iso) < 0.05 and max(abs(s1), abs(s2), abs(s3)) < 0.05 else 1.0
-                    iso_ppm = iso * scale
-                    aniso_ppm = (max(s1, s2, s3) - min(s1, s2, s3)) * scale
-                    out3.append({
-                        "index": cur_idx, "element": cur_el,
-                        "isotropic": round(iso_ppm, 4),
-                        "anisotropy": round(aniso_ppm, 4),
-                    })
-                except ValueError:
-                    pass
-                cur_idx = None
-                cur_el = None
-    return out3
+    return read_nmr(text)[0]
 
 
 def _raman_from_text(text: str) -> list[dict]:
@@ -291,45 +250,70 @@ def _raman_from_text(text: str) -> list[dict]:
     return out
 
 
-def _tddft_state_transitions(text: str, before_pos: int) -> dict[int, str]:
-    """提取 ABSORPTION SPECTRUM 之前的 TD-DFT/CIS STATE 主轨道跃迁（如 3a→5a (94.7%)）。
+def _tddft_state_transitions(text: str, before_pos: int):
+    """Return separate contributions for every root, multiplicity and irrep."""
+    from collections import defaultdict
 
-    只在上一个吸收谱标题之后查找，避免多点扫描中把前一几何的跃迁归属到当前谱线。
-    """
-    start = max(0, before_pos - 160_000)
-    prev = text.rfind("ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS", start, max(0, before_pos - 1))
-    if prev != -1:
-        start = prev + 10
-    chunk = text[start:before_pos]
-    by_state: dict[int, list[tuple[float, str]]] = {}
-    cur_state: int | None = None
-    for line in chunk.splitlines():
-        ms = re.match(r"^\s*STATE\s+(\d+)\s*:", line)
+    chunk = text[:before_pos]
+    start = max(
+        chunk.rfind(_ABS_TITLE),
+        chunk.rfind("CARTESIAN COORDINATES (ANGSTROEM)"),
+        chunk.rfind("GEOMETRY OPTIMIZATION CYCLE"),
+        0,
+    )
+    by_state = defaultdict(list)
+    current = None
+    family = None
+    for line in chunk[start:].splitlines():
+        if "EXCITED STATES" in line.upper():
+            family = next(
+                (
+                    i
+                    for i, k in enumerate(("SINGLET", "DOUBLET", "TRIPLET", "QUARTET", "QUINTET"), 1)
+                    if k in line.upper()
+                ),
+                None,
+            )
+            current = None
+        ms = re.match(r"^\s*STATE\s+(\d+)\s*:\s*E\s*=", line, re.I)
         if ms:
-            cur_state = int(ms.group(1))
-            by_state.setdefault(cur_state, [])
-            continue
-        if cur_state is not None:
-            mt = re.match(r"^\s*(\d+[ab]?)\s*->\s*(\d+[ab]?)\s*:\s*([-+\d.]+)", line)
+            mult = re.search(r"\bMult(?:iplicity)?\s*[=:]?\s*(\d+)", line, re.I)
+            irrep = re.search(r"\b(?:irrep|symmetry|sym)\s*[=:]?\s*([^\s,]+)", line, re.I)
+            energy = re.search(r"([\d.+-]+)\s+eV\b", line)
+            current = {
+                "mult": int(mult[1]) if mult else family,
+                "irrep": irrep[1].casefold() if irrep else None,
+                "ev": float(energy[1]) if energy else None,
+                "components": [],
+            }
+            by_state[int(ms[1])].append(current)
+        elif current is not None:
+            mt = re.match(
+                r"^\s*(\d+[ab]?)\s*->\s*(\d+[ab]?)\s*:\s*([-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[EeDd][-+]?\d+)?)",
+                line,
+            )
             if mt:
-                try:
-                    wt = float(mt.group(3))
-                except ValueError:
-                    continue
-                by_state[cur_state].append((wt, f"{mt.group(1)}→{mt.group(2)}"))
+                current["components"].append((float(mt[3].replace("D", "E")), f"{mt[1]}→{mt[2]}"))
             elif not line.strip():
-                cur_state = None
-    out: dict[int, str] = {}
-    for st, items in by_state.items():
-        if not items:
+                current = None
+    return by_state
+
+
+def _dominant(candidates, spin, ev):
+    m = re.fullmatch(r"(\d+)(.*)", spin)
+    matches = []
+    for state in candidates:
+        if m and state["mult"] is not None and int(m[1]) != state["mult"]:
             continue
-        items.sort(key=lambda pair: -pair[0])
-        top = items[0]
-        parts = [f"{top[1]} ({top[0] * 100:.1f}%)"]
-        if len(items) > 1 and items[1][0] >= 0.10:
-            parts.append(f"{items[1][1]} ({items[1][0] * 100:.1f}%)")
-        out[st] = ", ".join(parts)
-    return out
+        if m and m[2] and state["irrep"] and m[2].casefold() != state["irrep"]:
+            continue
+        if state["ev"] is not None and abs(state["ev"] - ev) > 0.0011:
+            continue
+        matches.append(state)
+    if len(matches) != 1 or not matches[0]["components"]:
+        return None
+    items = sorted(matches[0]["components"], reverse=True)
+    return ", ".join(f"{name} ({wt*100:.1f}%)" for i,(wt,name) in enumerate(items[:2]) if i==0 or wt>=0.1)
 
 
 def _rfind_plain(text: str, marker: str) -> int:
@@ -359,123 +343,148 @@ def _rfind_plain_mm(mm, needle: bytes, corrected: bytes, enc: str = "utf-8") -> 
         end = i
 
 
+_ABS_TITLE = "ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE"
+
+
+def _uv_tables(text, encoding=None):
+    """Decode individual ordinary electric dipole tables without merging calculations.
+
+    For mmap, only decode the nearby assignments and table rows. A row count or
+    byte cap would cut off high-state calculations. Skip unrelated data in C.
+    """
+    from core.absorption import Absorption
+    needle = _ABS_TITLE.encode(encoding) if encoding else _ABS_TITLE
+    eol = "\n".encode(encoding) if encoding else "\n"
+    width = len(eol)
+    def chunk(a,b):
+        return text[a:b].decode(encoding,errors="replace") if encoding else text[a:b]
+
+    tables = []
+    start = 0
+    while (pos := text.find(needle,start))>=0:
+        start = pos+len(needle)
+        prefix = chunk(max(0,pos-80*width),pos).rsplit("\n",1)[-1]
+        if "CORRECTED" in prefix or prefix[-1:].isalpha():
+            continue
+        decoder = Absorption()
+        decoder.feed(_ABS_TITLE,_ABS_TITLE,1)
+        rowpos = text.find(eol,start)
+        heads = 0
+        while rowpos>=0:
+            rowpos += width
+            end = text.find(eol,rowpos)
+            line = chunk(rowpos,end if end>=0 else len(text))
+            if _ABS_TITLE in line:
+                break
+            decoder.feed(line,line.upper(),1)
+            if decoder.pending is None:
+                break
+            if not decoder.pending["rows"]:
+                heads += 1
+                if heads>18:
+                    break
+            rowpos = end
+        decoder.finish()
+        if not decoder.tables:
+            continue
+        before = chunk(max(0,pos-160_000*width),pos)
+        assignments = _tddft_state_transitions(before,len(before))
+        rows = []
+        for raw in decoder.tables[0]["rows"]:
+            it = raw["initial"]
+            state = raw["state"]
+            a,b = raw["initial_spin"], raw["final_spin"]
+            transition = f"{it}-{a} -> {state}-{b}" if a and b else f"{it} -> {state}"
+            entry = dict(transition=transition, energy_ev=raw["energy_ev"],
+                         energy_cm=raw["wavenumber_cm"],wavelength_nm=raw["wavelength_nm"],
+                         fosc=raw["fosc"],inconsistent=raw["inconsistent"])
+            entry.update(initial=it, initial_spin=a, state=state, final_spin=b, table=len(tables)+1)
+            if not it and (desc:=_dominant(assignments.get(state,()),b,raw["energy_ev"])):
+                entry["dominant"]=desc
+            rows.append(entry)
+        tables.append({"table":len(tables)+1, "rows":rows})
+    return tables
+
+
 def _uvvis_from_text(text: str) -> list[dict]:
-    i = _rfind_plain(text, "ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS")
-    if i < 0:
+    tables = _uv_tables(text)
+    return tables[-1]["rows"] if tables else []
+
+
+def _electric_cd_offset(source,encoding=None):
+    scope = Scope(source, encoding)
+    limit = len(source)
+    title = "CD SPECTRUM"
+    while (index := scope.last(title, limit)) >= 0:
+        prefix = scope.read(max(0, index - 100 * scope.width), index).rsplit("\n", 1)[-1].strip()
+        line = scope.read(index, index + 120 * scope.width).splitlines()[0].strip()
+        if not prefix and (
+            line == title or line.startswith("CD SPECTRUM VIA TRANSITION ELECTRIC DIPOLE")
+        ):
+            return index
+        limit = index
+    return -1
+
+
+def _ecd_from_text(text: str, uv_tables=None):
+    """Join one ordinary CD table to its own absorption table, never SOC rows."""
+    from core.absorption import Absorption, transition_key
+    from collections import defaultdict
+
+    # ORCA 5 prints the length-gauge table simply as "CD SPECTRUM".
+    # An adjacent velocity-gauge, SOC or vibrational table is a separate observable.
+    i=_electric_cd_offset(text)
+    if i<0:
         return []
-    dom_by_state = _tddft_state_transitions(text, i)
-    end = min(len(text), i + 60_000)
-    for marker in ("ABSORPTION SPECTRUM VIA TRANSITION VELOCITY",
-                   "CD SPECTRUM", "SOC CORRECTED", "Timings"):
-        k = text.find(marker, i + 10)
-        if k != -1:
-            end = min(end, k)
-    out: list[dict] = []
-    for line in text[i:end].splitlines():
-        if "->" in line:
-            m = re.match(r"^\s*(\S+)\s*->\s*(\S+)\s+(.+)$", line)
-            if not m:
-                continue
-            nums = re.findall(r"[-+]?\d+(?:\.\d*)?(?:[EeDd][-+]?\d+)?", m.group(3))
-            if len(nums) < 4:
-                continue
-            try:
-                ev, cm, wl, fosc = (float(x.replace("D", "E").replace("d", "e"))
-                                    for x in nums[:4])
-            except ValueError:
-                continue
-            trans = f"{m.group(1)} -> {m.group(2)}"
-            entry = {"transition": trans, "energy_ev": ev, "energy_cm": cm,
-                     "wavelength_nm": wl, "fosc": fosc}
-            st = _state_from_transition(trans)
-            if st is not None and st in dom_by_state:
-                entry["dominant"] = dom_by_state[st]
-            out.append(entry)
+    last_uv = _rfind_plain(text, _ABS_TITLE)
+    if last_uv > i:
+        return []
+    tables = uv_tables if uv_tables is not None else _uv_tables(text)
+    table = tables[-1]["table"] if tables else 0
+    lookup = defaultdict(list)
+    if (
+        tables
+        and last_uv >= 0
+        and not any(
+            m in text[last_uv:i]
+            for m in ("CARTESIAN COORDINATES (ANGSTROEM)", "GEOMETRY OPTIMIZATION CYCLE", "JOB NUMBER")
+        )
+    ):
+        for uv in tables[-1]["rows"]:
+            lookup[transition_key(uv)].append(uv)
+
+    decoder = Absorption()
+    decoder.feed(_ABS_TITLE, _ABS_TITLE, 1)
+    has_r = False
+    for n, line in enumerate(text[i:].splitlines()[1:]):
+        if not decoder.pending["rows"]:
+            if n > 18 or "SPECTRUM" in line.upper():
+                break
+            has_r |= bool(re.search(r"\bR(?:\b|\()|ROT(?:ATORY|ATIONAL)\s+STRENGTH", line, re.I))
+        # For CD the first value after the unit columns is the signed rotatory
+        # strength. Use the same unit and transition decoder as absorption.
+        decoder.has_strength = True
+        decoder.feed(line, line.upper(), 1)
+        if decoder.pending is None:
+            break
+    decoder.finish()
+    if not decoder.tables or not has_r:
+        return []
+    out = []
+    for raw in decoder.tables[0]["rows"]:
+        if raw["fosc"] is None:
             continue
-        m = re.match(r"^\s*(\d+)\s+([-+\d.]+)\s+([-+\d.]+)\s+(.+)$", line)
-        if not m:
-            continue
-        try:
-            cm = float(m.group(2).replace("D", "E"))
-            wl = float(m.group(3).replace("D", "E"))
-        except ValueError:
-            continue
-        rest = m.group(4)
-        fosc = None
-        if "spin forbidden" not in rest:
-            fm = re.match(r"\s*([-+\d.]+)", rest)
-            if fm:
-                fosc = float(fm.group(1).replace("D", "E"))
-        trans = f"0 -> {m.group(1)}"
-        entry = {"transition": trans,
-                 "energy_ev": cm / 8065.544, "energy_cm": cm,
-                 "wavelength_nm": wl, "fosc": fosc}
-        st = _state_from_transition(trans)
-        if st is not None and st in dom_by_state:
-            entry["dominant"] = dom_by_state[st]
+        entry = {
+            k: raw[k]
+            for k in ("initial", "initial_spin", "state", "final_spin", "energy_ev", "wavelength_nm")
+        }
+        entry.update(table=table, rot_strength=raw["fosc"], fosc=None)
+        key = transition_key(entry)
+        candidates = lookup[key]
+        if len(candidates) == 1 and abs(candidates[0]["energy_ev"] - entry["energy_ev"]) < 0.0011:
+            entry["fosc"] = candidates[0]["fosc"]
+            entry["transition"] = candidates[0]["transition"]
         out.append(entry)
-    return out
-
-
-def _state_from_transition(transition: str) -> int | None:
-    if not transition:
-        return None
-    rhs = transition.split("->")[-1].strip()
-    m = re.match(r"(\d+)", rhs)
-    return int(m.group(1)) if m else None
-
-
-def _ecd_from_text(text: str) -> list[dict]:
-    out: list[dict] = []
-    i = _rfind_plain(text, "CD SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS")
-    trans_fmt = i >= 0
-    if i < 0:
-        i = _rfind_plain(text, "CD SPECTRUM")
-    if i < 0:
-        return []
-    end = min(len(text), i + 120_000)
-    for marker in ("CD SPECTRUM VIA TRANSITION VELOCITY",
-                   "Total run time", "ORCA-CIS/TD-DFT FINISHED"):
-        k = text.find(marker, i + 1)
-        if k != -1:
-            end = min(end, k)
-
-    fosc_by_state: dict[int, float] = {}
-    for u in _uvvis_from_text(text):
-        s = _state_from_transition(u.get("transition", ""))
-        if s is not None and u.get("fosc") is not None:
-            fosc_by_state.setdefault(s, u["fosc"])
-
-    for line in text[i:end].splitlines():
-        if trans_fmt:
-            m = re.match(
-                r"^\s*(\S+)\s*->\s*(\S+)\s+([-+\d.]+)\s+([-+\d.]+)\s+"
-                r"([-+\d.]+)\s+([-+\d.]+)", line)
-            if not m:
-                continue
-            state = _state_from_transition(m.group(2))
-            try:
-                energy_ev = float(m.group(3).replace("D", "E"))
-                wavelength_nm = float(m.group(5).replace("D", "E"))
-                rot = float(m.group(6).replace("D", "E"))
-            except ValueError:
-                continue
-        else:
-            m = re.match(r"^\s*(\d+)\s+([-+\d.]+)\s+([-+\d.]+)\s+([-+\d.]+)", line)
-            if not m:
-                continue
-            state = int(m.group(1))
-            try:
-                cm = float(m.group(2).replace("D", "E"))
-                wavelength_nm = float(m.group(3).replace("D", "E"))
-                rot = float(m.group(4).replace("D", "E"))
-            except ValueError:
-                continue
-            energy_ev = cm / 8065.544
-        out.append({"state": state, "energy_ev": energy_ev,
-                    "wavelength_nm": wavelength_nm,
-                    "fosc": fosc_by_state.get(state) if state is not None else None,
-                    "rot_strength": rot})
     return out
 
 
@@ -496,9 +505,10 @@ def _frequency_rows(block: str) -> list[tuple[int, float]]:
     return rows
 
 
-def _ir_rows(block: str) -> dict[int, tuple[float, float]]:
+def _ir_rows(block: str) -> dict[int, tuple[float, float | None, float | None]]:
     rows = {}
     column = 3
+    is_t2 = False
     for line in block.splitlines():
         header = line.lower().split()
         if header and header[0] == "mode":
@@ -507,6 +517,7 @@ def _ir_rows(block: str) -> dict[int, tuple[float, float]]:
                 column = header.index("int")
             elif "t**2" in header:
                 column = header.index("t**2")
+                is_t2 = True
             continue
         m = _IR_ROW.match(line)
         if not m:
@@ -515,13 +526,14 @@ def _ir_rows(block: str) -> dict[int, tuple[float, float]]:
             continue
         fields = m[2].upper().replace("D", "E").split()
         try:
-            rows[int(m[1])] = (float(fields[0]), float(fields[column - 1]))
+            raw=float(fields[column-1])
+            rows[int(m[1])] = (float(fields[0]),None if is_t2 else raw,raw if is_t2 else None)
         except (IndexError, ValueError):
             continue
     return rows
 
 
-def _vibration_result(source, n_atoms: int, encoding: str | None = None):
+def _vibration_result(source, n_atoms: int, encoding: str | None = None, *, provenance=None, geometry=None, energy=None):
     """Select one frequency report for both plain text and mapped ORCA output.
 
     An optimization may recompute its Hessian several times. All mode numbers
@@ -553,17 +565,30 @@ def _vibration_result(source, n_atoms: int, encoding: str | None = None):
 
     stop = len(source)
     start = heading("VIBRATIONAL FREQUENCIES", 0, stop)
+    latest=start
+    marked=set()
+    incomplete = False
     rows = []
     while start >= 0:
         checkpoint()
-        rows = _frequency_rows(read(start, min(stop, start + width * max(60_000, n_atoms * 240))))
+        report = read(start, min(stop, start + width * max(60_000, n_atoms * 240)))
+        rows = _frequency_rows(report)
+        marked = {
+            int(m[1])
+            for line in report.splitlines()
+            if "imaginary mode" in line.lower() and (m := _FREQ_ROW.match(line))
+        }
         # A live output may end halfway through a zero-based 3N table.
         short = rows and rows[0][0] == 0 and len(rows) < n_atoms * 3
         if rows and (not short or any(source.find(token(m), start, stop) >= 0
                                      for m in ("NORMAL MODES", "IR SPECTRUM", "THERMOCHEMISTRY"))):
             break
+        incomplete=True
         previous = heading("VIBRATIONAL FREQUENCIES", 0, start)
         if previous < 0:
+            if provenance is not None:
+                provenance["vibration_pending"]=True
+                return [],[],[],[],[]
             break
         start, stop = previous, start
 
@@ -602,8 +627,19 @@ def _vibration_result(source, n_atoms: int, encoding: str | None = None):
         if abs(freq) < 1e-3:
             kind = "translation" if zeros < 3 else "rotation"
             zeros += 1
-        freqs.append({"mode": mode, "freq": freq, "intensity": ir.get(mode, (None, None))[1],
-                      "imaginary": freq < -1e-3, "kind": kind})
+        signal = ir.get(mode)
+        if signal and abs(signal[0] - freq) > 0.1:
+            signal = None
+        freqs.append(
+            {
+                "mode": mode,
+                "freq": freq,
+                "intensity": signal[1] if signal else None,
+                "ir_t2": signal[2] if signal else None,
+                **classify(freq, mode in marked if marked else None),
+                "kind": kind,
+            }
+        )
 
     normal = section("NORMAL MODES", 50_000_000, "IR SPECTRUM", "RAMAN SPECTRUM",
                      "VCD SPECTRUM", "THERMOCHEMISTRY") if n_atoms else ""
@@ -613,7 +649,44 @@ def _vibration_result(source, n_atoms: int, encoding: str | None = None):
     vcd = parse_vcd(section("VCD SPECTRUM CALCULATION", 40_000) or section("VCD SPECTRUM", 40_000))
     thermo = (parse_thermochemistry_mmap(source, encoding, start, stop) if encoding
               else parse_thermochemistry(source[start:stop]))
-    return freqs, _assemble_normal_modes(freqs, vectors, n_atoms), raman, vcd, thermo
+    if thermo:
+        # ORCA reports its scale immediately before the vibrational heading.
+        scale_segment = read(max(0, start - 2400 * width), min(stop, start + 350 * width))
+        matches = list(
+            re.finditer(r"(?i)Scaling factor for frequencies\s*=\s*([0-9.]+)([^\r\n]*)", scale_segment)
+        )
+        for row in thermo:
+            row["frequency_scale"] = float(matches[-1][1]) if matches else None
+            row["frequency_scale_applied"] = (
+                ("already applied" in matches[-1][2].lower()) if matches else None
+            )
+    modes = _assemble_normal_modes(freqs, vectors, n_atoms)
+    if provenance is not None and latest >= 0:
+        scope = Scope(source, encoding)
+
+        def read_atoms(position, limit, bohr):
+            block = _frame_text(source, position, limit, encoding)
+            return _parse_geometry_block(block, bohr)
+
+        source_info, old_atoms = scope.report(
+            start, stop, {"geometry": geometry, "energy": energy}, read_atoms
+        )
+        origin = provenance["vibration_source"]
+        origin.update(source_info)
+        if incomplete:
+            provenance["vibration_pending"] = True
+        if not source_info["same_geometry"]:
+            provenance["previous_vibration"] = dict(
+                geometry=old_atoms,
+                frequencies=freqs,
+                normal_modes=modes,
+                raman=raman,
+                vcd=vcd,
+                thermochemistry=thermo,
+                source=source_info,
+            )
+            return [], [], [], [], []
+    return freqs,modes,raman,vcd,thermo
 
 
 def _normal_modes_from_text(text: str, n_atoms: int) -> dict[int, list[list[float]]]:
@@ -706,13 +779,39 @@ def _charges_from_text(text: str) -> dict:
         i = text.rfind(marker)
         if i < 0:
             continue
-        for line in text[i:i+4_000_000].splitlines()[1:]:
-            m = re.match(r"^\s*(\d+)\s+([A-Za-z]{1,2})\s*:\s*([-+\d.]+)", line)
+        header = text[i : text.find("\n", i)]
+        spin_column = "SPIN POPULATION" in header.upper()
+        row_pattern = re.compile(
+            r"^\s*(\d+)\s+([A-Za-z]{1,2})\s*:\s*([-+.\dEeDd]+)(?:\s+([-+.\dEeDd]+))?\s*$"
+        )
+        from io import StringIO
+
+        stream = StringIO(text)
+        stream.seek(i)
+        next(stream, None)
+        for offset, line in enumerate(stream):
+            m = row_pattern.match(line)
             if m:
-                out[key].append({"index": int(m.group(1)), "element": m.group(2),
-                                 "charge": float(m.group(3)), "decimals":len(m.group(3).partition(".")[2])})
-            elif out[key] and (not line.strip() or line.strip().startswith("Sum of atomic charges")
-                               or line.strip().startswith("---")):
+                if int(m[1]) != len(out[key]) or spin_column and not m[4]:
+                    out[key] = []
+                    break
+                row = dict(
+                    index=int(m[1]),
+                    element=m[2].capitalize(),
+                    charge=float(m[3].replace("D", "E")),
+                    decimals=len(m[3].partition(".")[2]),
+                )
+                if spin_column:
+                    row["spin"] = float(m[4].replace("D", "E"))
+                out[key].append(row)
+            elif out[key]:
+                total = re.match(r"(?i)^\s*sum of atomic charges\s*:\s*([-+.\d]+)", line)
+                if total and abs(sum(c["charge"] for c in out[key]) - float(total[1])) > max(
+                    1.0e-4, len(out[key]) * 1.0e-6
+                ):
+                    out[key] = []
+                break
+            elif offset>8:
                 break
     i = text.rfind("MBIS ANALYSIS")
     if i >= 0:
@@ -743,6 +842,41 @@ def _charges_from_text(text: str) -> dict:
         if rows:
             out["chelpg"]=rows
     return out
+
+
+def _checked_populations(charges, atoms, charge):
+    """Do not let a partial, displaced or differently ordered table color the molecule."""
+    rejected = {}
+    for key, rows in charges.items():
+        if not rows or not atoms:
+            continue
+        indexed = sorted(rows, key=lambda r: r.get("index", -1))
+        base = indexed[0].get("index") if key == "nbo" else 0
+        valid = (
+            base in (0, 1)
+            and len(indexed) == len(atoms)
+            and all(
+                row.get("index") == i + base and row.get("element", "").capitalize() == a["symbol"]
+                for i, (row, a) in enumerate(zip(indexed, atoms))
+            )
+        )
+        if valid and charge is not None and key not in ("nbo",):
+            tolerance = max(0.02, sum(0.5 * 10 ** (-r.get("decimals", 5)) for r in indexed))
+            valid = abs(sum(r["charge"] for r in indexed) - charge) <= tolerance
+        if not valid:
+            rejected[key] = len(rows)
+            charges[key] = []
+        else:
+            charges[key] = indexed
+    spin = []
+    for key in ("mbis", "mulliken", "loewdin", "hirshfeld"):
+        rows = charges.get(key)
+        if rows and all(r.get("spin") is not None for r in rows):
+            spin = [
+                dict(index=r["index"], element=r["element"], spin=r["spin"], scheme=key) for r in rows
+            ]
+            break
+    return spin,rejected
 
 
 def _bond_orders_from_text(text: str) -> list:
@@ -998,8 +1132,9 @@ def _frames_from_mmap(mm, enc: str) -> list[dict]:
         if atoms:
             frames.append({"atoms": atoms})
             parsed_positions.append(pos)
-    _mark_cycle_frames(frames, parsed_positions,
-                       _find_all(mm, "GEOMETRY OPTIMIZATION CYCLE".encode(enc)))
+    starts = _find_all(mm, "GEOMETRY OPTIMIZATION CYCLE".encode(enc))
+    _mark_cycle_frames(frames, parsed_positions, starts,
+                       _find_all(mm, "FINAL ENERGY EVALUATION".encode(enc)) if starts else ())
     return frames
 
 
@@ -1058,6 +1193,8 @@ def _job_metadata(jobs, echo, read_head):
         charge = int(q[1]) if q else info["charge"] if info["charge"] is not None else charge
         mult = int(m[1]) if m else info["multiplicity"] or mult
         info.update(charge=charge, multiplicity=mult)
+        if info["task"] in (None,"sp") and "nmr" in job["contains"]:
+            info["task"] = "nmr"
         job.update(charge=charge, multiplicity=mult, route=info["route"], task=info["task"])
     return info
 
@@ -1067,6 +1204,8 @@ def _parse_text(text: str, encoding: str, path: Path,
     checkpoint()
     if progress:
         progress(25, "嗅探 ORCA 版本与基本元信息")
+    run_start, run_number = Scope(text).last_run()
+    text = text[run_start:]
     head = text[:65536]
     major = sniff_version(head)
     mver = re.search(r"Program Version\s+(\S+)", head)
@@ -1074,11 +1213,14 @@ def _parse_text(text: str, encoding: str, path: Path,
 
     jobs = split_jobs(text)
     input_echo = _input_echo_from_text(text[:200_000])
+    emission = read_esd(Scope(text), jobs, input_echo, path)
     if jobs:
         meta = _job_metadata(jobs, input_echo, lambda j: text[j["offset"]:j["offset"]+min(j["length"],200_000)])
         text = text[jobs[-1]["offset"]:]
     else:
         meta = _meta_from_head(text[:200_000])
+    origin = Scope(text).metadata(run_number,run_start+(jobs[-1]["offset"] if jobs else 0),
+                                  jobs[-1]["job"] if jobs else 1)
     energies = re.findall(rule.energy_re, text)
     final_energy = float(energies[-1]) if energies else None
 
@@ -1100,11 +1242,16 @@ def _parse_text(text: str, encoding: str, path: Path,
         # NEB-TS 等无标准 CARTESIAN COORDINATES 块时优先取 SADDLE POINT，否则末帧
         saddle = [f for f in frames if f.get("label") == "SADDLE POINT"]
         atoms = (saddle[-1] if saddle else frames[-1])["atoms"]
-    freqs, modes, raman, vcd, thermo = _vibration_result(text, len(atoms))
+    vibration_meta={"vibration_source":{"run":run_number,"job":origin["job"]}}
+    freqs, modes, raman, vcd, thermo = _vibration_result(text, len(atoms),provenance=vibration_meta,
+                                                          geometry=atoms,energy=final_energy)
     charges = _charges_from_text(text)
     nbo = _nbo_from_text(text)
     if nbo["charges"] and not charges.get("nbo"):
         charges["nbo"] = nbo["charges"]
+    spin_pop,invalid_charges = _checked_populations(charges,atoms,meta.get("charge"))
+    if "nbo" in invalid_charges:
+        nbo["charges"]=[]
     mayer = _bond_orders_from_text(text)
     bo_extra = parse_bond_orders_extra(text)
     bond_orders_by_type = {"mayer": mayer, "loewdin": bo_extra["loewdin"], "wiberg": bo_extra["wiberg"]}
@@ -1115,25 +1262,29 @@ def _parse_text(text: str, encoding: str, path: Path,
     memory = _memory_from_text(text)
     res = parse_compute_resources(text)
     xas, xps = parse_xas_xps(text)
-    is_md, md_steps, md_frames = parse_md_out(text, path)
-    if md_frames and len(md_frames) > len(frames):
+    is_md, md_steps, md_frames = parse_md_out(
+        text, path, elements=[a["symbol"] for a in atoms], job=origin["job"]
+    )
+    if md_frames:
         frames = md_frames
+        if not atoms:
+            atoms=frames[-1]["atoms"]
     if is_md and final_energy is None and md_steps:
-        for st in reversed(md_steps):
-            if st.get("e_tot_eh") is not None:
-                final_energy = st["e_tot_eh"]
-                break
+        final_energy=md_steps[-1].get("e_tot_eh")
+    md_complete = bool(is_md and ("FINISHED MD RUN" in text.upper() or Scope(text).normal()))
     irc_points = parse_irc_summary(text)
 
-    nmr = _nmr_from_text(text)
-    uvvis = _uvvis_from_text(text)
+    nmr,nmr_2d,nmr_status = read_nmr(text)
+    uvvis_tables = _uv_tables(text)
+    uvvis = uvvis_tables[-1]["rows"] if uvvis_tables else []
     epr = _epr_from_text(text)
 
     if not (meta["is_ts"] or meta["is_irc"] or meta["is_scan"] or meta["is_neb"] or is_md):
         if any(f.get("opt_cycle") is not None for f in frames) or _OPT_CYCLE_BODY_RE.search(text):
             meta["is_opt"] = True
 
-    states = parse_states(text)
+    states = parse_states(text, include_emission=False)
+    states.update(emission)
     inferred_task = meta["task"]
     if inferred_task == "sp" and meta["is_opt"]:
         inferred_task = "opt"
@@ -1144,6 +1295,8 @@ def _parse_text(text: str, encoding: str, path: Path,
             inferred_task = "phosphorescence"
         elif states.get("casscf") and not inferred_task:
             inferred_task = "casscf"
+    if inferred_task in ("sp",None) and (nmr or nmr_2d) and not meta["is_opt"]:
+        inferred_task = "nmr"
     if not inferred_task:
         if is_md:
             inferred_task = "md"
@@ -1159,7 +1312,7 @@ def _parse_text(text: str, encoding: str, path: Path,
             inferred_task = "opt"
         elif freqs:
             inferred_task = "freq"
-        elif nmr:
+        elif nmr or nmr_2d:
             inferred_task = "nmr"
         elif uvvis:
             inferred_task = "tddft"
@@ -1173,6 +1326,7 @@ def _parse_text(text: str, encoding: str, path: Path,
         "source_path": str(path),
         "source_file": path.name,
         "file_kind": "orca_out",
+        "origin": origin, **vibration_meta,
         "encoding": encoding,
         "opt_curve": curve_for_output(text, path, meta, freqs, version=mver[1] if mver else None),
         "orca_version": mver.group(1) if mver else None,
@@ -1180,14 +1334,15 @@ def _parse_text(text: str, encoding: str, path: Path,
         "final_energy": final_energy,
         "n_energy_lines": len(energies),
         "converged": "THE OPTIMIZATION HAS CONVERGED" in text or "HURRAY" in text,
-        "terminated_normally": "ORCA TERMINATED NORMALLY" in text,
+        "terminated_normally": Scope(text).normal(),
         "n_atoms": len(atoms),
         "geometry": atoms,
         "charge": meta["charge"],
         "multiplicity": meta["multiplicity"],
         "route": meta["route"],
         "input_echo": input_echo,
-        "task": "md" if is_md else inferred_task,
+        "task": "md" if is_md else {"ABS":"esd_abs", "FLUOR":"fluorescence", "PHOSP":"phosphorescence"}.get(
+            states.get("esd", {}).get("kind"), inferred_task),
         "is_opt": meta["is_opt"],
         "is_ts": meta["is_ts"],
         "is_irc": meta["is_irc"],
@@ -1197,21 +1352,23 @@ def _parse_text(text: str, encoding: str, path: Path,
         "frames": frames,
         "irc_points": irc_points,
         "md_steps": md_steps,
+        "md_complete":md_complete,
         "nmr": nmr,
-        "nmr_2d": parse_nmr_2d(text),
+        "nmr_2d": nmr_2d,
+        "nmr_status": nmr_status,
         "frequencies": freqs,
         "normal_modes": modes,
         "raman": raman,
         "uvvis": uvvis,
-        "ecd": _ecd_from_text(text),
+        "uvvis_tables": uvvis_tables if len(uvvis_tables)>1 else [],
+        "ecd": _ecd_from_text(text,uvvis_tables),
         "vcd": vcd,
-        "fluorescence": parse_fluorescence(text),
         "xas": xas,
         "xps": xps,
         "dipole": _dipole_from_text(text),
         "charges": charges,
-        "spin_population": [{"index": c["index"], "element": c["element"], "spin": c["spin"]}
-                            for c in charges["mbis"]],
+        "spin_population": spin_pop,
+        "incomplete_charges": invalid_charges,
         "bond_orders": mayer,
         "bond_orders_by_type": bond_orders_by_type,
         "nbo": nbo,
@@ -1269,6 +1426,11 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
         checkpoint()
         if progress:
             progress(20, "大文件 mmap 扫描头部与版本")
+        mm = _JobWindow(mm, 0, len(mm))
+        run_start, run_number = Scope(mm, search_enc).last_run()
+        if run_start:
+            mm = _JobWindow(mm.source, run_start, len(mm) - run_start)
+            enc = search_enc
         head = mm[:W(65536)].decode(enc, errors="replace")
         major = sniff_version(head)
         mver = re.search(r"Program Version\s+(\S+)", head)
@@ -1280,15 +1442,16 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
             return _parse_text(text, report_enc, path, progress)
 
         input_echo = _input_echo_from_text(mm[:W(200_000)].decode(enc, errors="replace"))
-        mm = _JobWindow(mm, 0, len(mm))
         jobs = _mapped_jobs(mm, search_enc, cw)
+        emission = read_esd(Scope(mm, search_enc), jobs, input_echo, path)
         if jobs:
             def job_head(j):
                 pos = W(j["offset"])
                 return mm[pos:pos + W(min(j["length"], 200_000))].decode(search_enc, errors="replace")
             meta = _job_metadata(jobs, input_echo, job_head)
             start = W(jobs[-1]["offset"])
-            mm = _JobWindow(mm.source, start, len(mm)-start)
+            mm = _JobWindow(mm.source, mm.start+start, len(mm)-start)
+        origin=Scope(mm,search_enc).metadata(run_number,mm.start,jobs[-1]["job"] if jobs else 1)
         ep = mm.rfind(eb(marker))
         final_energy = None
         if ep != -1:
@@ -1309,7 +1472,7 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
 
         converged = (mm.find(eb("THE OPTIMIZATION HAS CONVERGED")) != -1
                      or mm.find(eb("HURRAY")) != -1)
-        terminated = mm.find(eb("ORCA TERMINATED NORMALLY")) != -1
+        terminated = Scope(mm,search_enc).normal()
 
         head200 = mm[:W(200_000)].decode(enc, errors="replace")
         if not jobs:
@@ -1329,48 +1492,36 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
             if p != -1:
                 charges[key] = _charges_from_text(mm[p:p + chg_win].decode(search_enc, errors="replace"))[key]
         mbis = mm.rfind(eb("MBIS ANALYSIS"))
-        spin_pop = []
         if mbis != -1:
             charges["mbis"] = _charges_from_text(mm[mbis:mbis + chg_win].decode(search_enc, errors="replace"))["mbis"]
-            spin_pop = [{"index": c["index"], "element": c["element"], "spin": c["spin"]} for c in charges["mbis"]]
         hir = mm.rfind(eb("HIRSHFELD ANALYSIS"))
         if hir != -1:
-            charges["hirshfeld"] = parse_hirshfeld(mm[hir:hir + cw * max(40_000, chg_win)].decode(search_enc, errors="replace"))
+            end = mm.find(eb("TOTAL"), hir)
+            size = max(W(40_000), chg_win)
+            if end >= 0:
+                size = max(size, end - hir + W(140))
+            charges["hirshfeld"] = parse_hirshfeld(mm[hir:hir+size].decode(search_enc,errors="replace"))
 
         chelpg = max(mm.rfind(eb("CHELPG Charges")),mm.rfind(eb("CHELPG CHARGES")))
         if chelpg >= 0:
             charges["chelpg"] = _charges_from_text(mm[chelpg:chelpg+chg_win].decode(search_enc,errors="replace")).get("chelpg",[])
-        freqs, normal_modes, raman, vcd, thermo = _vibration_result(mm, n_at, search_enc)
+        vibration_meta={"vibration_source":{"run":run_number,"job":origin["job"]}}
+        freqs, normal_modes, raman, vcd, thermo = _vibration_result(mm, n_at, search_enc, provenance=vibration_meta,
+                                                                    geometry=atoms,energy=final_energy)
 
-        nmr = []
-        p = mm.rfind(eb("CHEMICAL SHIELDING SUMMARY"))
-        if p != -1:
-            nmr = _nmr_from_text(mm[p:p + cw * max(16_000, n_at * 180)].decode(search_enc, errors="replace"))
-        if not nmr:
-            p = mm.rfind(eb("CHEMICAL SHIFTS"))
-            if p != -1:
-                nmr = _nmr_from_text(mm[p:p + cw * max(80_000, n_at * 400)].decode(search_enc, errors="replace"))
-        nmr_2d = []
-        p = mm.rfind(eb("SUMMARY OF ISOTROPIC COUPLING CONSTANTS"))
-        if p == -1:
-            p = mm.rfind(eb("NMR SPIN-SPIN COUPLING CONSTANTS"))
-        if p != -1:
-            nmr_2d = parse_nmr_2d(mm[p:p + W(80_000)].decode(search_enc, errors="replace"))
-        uvvis = []
-        p_abs = _rfind_plain_mm(mm, eb("ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS"), eb("CORRECTED"), search_enc)
-        if p_abs != -1:
-            uv_start = max(0, p_abs - W(160_000))
-            uvvis = _uvvis_from_text(mm[uv_start:p_abs + W(80_000)].decode(search_enc, errors="replace"))
+        nmr,nmr_2d,nmr_status = read_nmr(mm,search_enc)
+        uvvis_tables = _uv_tables(mm,search_enc)
+        uvvis = uvvis_tables[-1]["rows"] if uvvis_tables else []
+        p_abs = _rfind_plain_mm(mm, eb(_ABS_TITLE), eb("CORRECTED"), search_enc)
         ecd = []
-        cd = _rfind_plain_mm(mm, eb("CD SPECTRUM"), eb("CORRECTED"), search_enc)
+        cd = _electric_cd_offset(mm,search_enc)
         if cd != -1:
-            s0 = p_abs if (p_abs != -1 and p_abs < cd and cd - p_abs < 500_000) else cd
-            ecd = _ecd_from_text(mm[s0:min(len(mm), cd + W(120_000))].decode(search_enc, errors="replace"))
-        fluor = []
-        p = mm.rfind(eb("FLUORESCENCE SPECTRUM"))
-        if p != -1:
-            fluor = parse_fluorescence(mm[p:p + W(60_000)].decode(search_enc, errors="replace"))
-
+            s0 = p_abs if (p_abs != -1 and p_abs < cd) else cd
+            if p_abs <= cd:
+                end = mm.find(eb("CD SPECTRUM VIA TRANSITION VELOCITY"), cd)
+                if end < 0:
+                    end = min(len(mm), cd + W(max(120_000, len(uvvis) * 256)))
+                ecd = _ecd_from_text(mm[s0:end].decode(search_enc,errors="replace"),uvvis_tables)
         # XAS / XPS 大文件窗口解析
         xas: list[dict] = []
         xps: list[dict] = []
@@ -1387,37 +1538,16 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
         if len(xas_parts) > 1:
             xas, xps = parse_xas_xps("\n".join(xas_parts))
 
-        # 大文件 AIMD 识别与轨迹/热力学步提取
-        is_md = False
-        md_steps: list[dict] = []
-        head_u = head200.upper()
-        md_loop_pos = mm.find(eb("Starting MD loop for"))
-        md_step_hits = (
-            _find_all(mm, eb("AB INITIO MOLECULAR DYNAMICS STEP"))
-            if ("AB INITIO MOLECULAR DYNAMICS" in head_u or "ORCA MOLECULAR DYNAMICS" in head_u or "%MD" in head_u[:100_000])
-            else []
+        is_md, md_steps, md_frames = parse_md_out(
+            mm, path, encoding=search_enc, elements=[a["symbol"] for a in atoms], job=origin["job"]
         )
-        if (
-            "AB INITIO MOLECULAR DYNAMICS" in head_u
-            or "ORCA MOLECULAR DYNAMICS" in head_u
-            or "%MD" in head_u[:100_000]
-            or md_loop_pos != -1
-        ):
-            md_chunks = [head200[:120_000]]
-            if md_loop_pos != -1:
-                md_chunks.append(mm[md_loop_pos:min(len(mm), md_loop_pos + W(2_000_000))].decode(search_enc, errors="replace"))
-            elif md_step_hits:
-                for pos_s in md_step_hits[:5000]:
-                    checkpoint()
-                    md_chunks.append(mm[pos_s:min(len(mm), pos_s + W(1200))].decode(search_enc, errors="replace"))
-            is_md, md_steps, md_frames = parse_md_out("\n".join(md_chunks), path)
-            if md_frames and len(md_frames) > len(frames):
-                frames = md_frames
-            if is_md and final_energy is None and md_steps:
-                for st_m in reversed(md_steps):
-                    if st_m.get("e_tot_eh") is not None:
-                        final_energy = st_m["e_tot_eh"]
-                        break
+        if md_frames:
+            frames = md_frames
+            if not atoms:
+                atoms = frames[-1]["atoms"]
+        if is_md and final_energy is None and md_steps:
+            final_energy = md_steps[-1].get("e_tot_eh")
+        md_complete=bool(is_md and (mm.rfind(eb("Finished MD run"))>=0 or terminated))
 
         dipole = None
         dip = mm.rfind(eb("Total Dipole Moment"))
@@ -1444,6 +1574,9 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
             if nbo["charges"]:
                 charges["nbo"] = nbo["charges"]
 
+        spin_pop,invalid_charges=_checked_populations(charges,atoms,meta.get("charge"))
+        if "nbo" in invalid_charges:
+            nbo["charges"]=[]
         pol = None
         p = mm.rfind(eb("STATIC POLARIZABILITY TENSOR"))
         if p == -1:
@@ -1497,6 +1630,7 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
             )
 
         states, _ = _states_from_mmap(mm, enc, search_enc, cw)
+        states.update(emission)
 
         if not (meta["is_ts"] or meta["is_irc"] or meta["is_scan"] or meta["is_neb"] or is_md):
             if any(f.get("opt_cycle") is not None for f in frames) or mm.find(eb("GEOMETRY OPTIMIZATION CYCLE ")) != -1:
@@ -1512,6 +1646,8 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
                 inferred_task = "phosphorescence"
             elif states.get("casscf") and not inferred_task:
                 inferred_task = "casscf"
+        if inferred_task in ("sp",None) and (nmr or nmr_2d) and not meta["is_opt"]:
+            inferred_task = "nmr"
         if not inferred_task:
             if is_md:
                 inferred_task = "md"
@@ -1527,7 +1663,7 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
                 inferred_task = "opt"
             elif freqs:
                 inferred_task = "freq"
-            elif nmr:
+            elif nmr or nmr_2d:
                 inferred_task = "nmr"
             elif uvvis:
                 inferred_task = "tddft"
@@ -1544,6 +1680,7 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
         "source_path": str(path),
         "source_file": path.name,
         "file_kind": "orca_out",
+        "origin": origin, **vibration_meta,
         "opt_curve": curve,
         "encoding": report_enc,
         "orca_version": mver.group(1) if mver else None,
@@ -1558,7 +1695,8 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
         "multiplicity": meta["multiplicity"],
         "route": meta["route"],
         "input_echo": input_echo,
-        "task": "md" if is_md else inferred_task,
+        "task": "md" if is_md else {"ABS":"esd_abs", "FLUOR":"fluorescence", "PHOSP":"phosphorescence"}.get(
+            states.get("esd", {}).get("kind"), inferred_task),
         "is_opt": meta["is_opt"],
         "is_ts": meta["is_ts"],
         "is_irc": meta["is_irc"],
@@ -1568,20 +1706,23 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
         "frames": frames,
         "irc_points": irc_pts,
         "md_steps": md_steps,
+        "md_complete":md_complete,
         "nmr": nmr,
         "nmr_2d": nmr_2d,
+        "nmr_status": nmr_status,
         "frequencies": freqs,
         "normal_modes": normal_modes,
         "raman": raman,
         "uvvis": uvvis,
+        "uvvis_tables": uvvis_tables if len(uvvis_tables)>1 else [],
         "ecd": ecd,
         "vcd": vcd,
-        "fluorescence": fluor,
         "xas": xas,
         "xps": xps,
         "dipole": dipole,
         "charges": charges,
         "spin_population": spin_pop,
+        "incomplete_charges": invalid_charges,
         "bond_orders": mayer,
         "bond_orders_by_type": {"mayer": mayer, "loewdin": bo_extra["loewdin"], "wiberg": bo_extra["wiberg"]},
         "nbo": nbo,
@@ -1628,7 +1769,15 @@ def _states_from_mmap(mm, enc: str, search_enc: str, cw: int) -> tuple[dict, lis
         nl = eb("\n")
         line_start = mm.rfind(nl, 0, p)
         ls = line_start + len(nl) if line_start != -1 else p
-        parts.append(dec(ls - 4000 * cw, ls))
+        last_occ = mm.rfind(eb("N(occ)"), 0, ls)
+        previous = mm.rfind(eb("CASSCF RESULTS"), 0, ls)
+        if last_occ > previous:
+            left = max(previous + len(eb("CASSCF RESULTS")) if previous >= 0 else 0, ls - 4_000 * cw)
+            for label in ("Number of active electrons", "Number of active orbitals"):
+                loc = mm.rfind(eb(label), 0, last_occ)
+                if previous < loc < left:
+                    parts.append(dec(loc, min(left, loc + 120 * cw)))
+            parts.append(dec(min(left,last_occ),ls))
         parts.append(dec(ls, p + 400_000 * cw))
     for mk in ("NEVPT2 Results", "NEVPT2 RESULTS"):
         p = mm.rfind(eb(mk))
@@ -1640,18 +1789,7 @@ def _states_from_mmap(mm, enc: str, search_enc: str, cw: int) -> tuple[dict, lis
         p = mm.rfind(eb("SPIN ORBIT CORRECTED ABSORPTION SPECTRUM"))
     if p != -1:
         parts.append(dec(p, p + 80_000 * cw))
-    states = parse_states("\n".join(parts)) if parts else parse_states("")
-    # Read ESD once. Nearby SOC and CASSCF windows can repeat the same rate.
-    from .orca_states import parse_phosphorescence
-    header = mm.find(eb("PHOSPHORESCENCE"))
-    if header != -1:
-        esd = dec(header, header + 200_000 * cw)
-    else:
-        # 6.1.1 prints lowercase rates without an uppercase heading.
-        esd = "\n".join(dec(pos, pos + 120 * cw).splitlines()[0]
-                        for pos in _find_all(mm, eb("phosphorescence rate constant"))[:100])
-    states["phosphorescence"] = parse_phosphorescence(esd)
-
+    states = parse_states("\n".join(parts), include_emission=False)
     return states, []
 
 
@@ -1665,10 +1803,14 @@ def _mapped_jobs(mm, search_enc, cw):
     jobs: list[dict] = []
     marks = []
     for pos in _find_all(mm, eb("JOB NUMBER")):
-        w0 = max(0, pos - 80 * cw)
-        m = JOB_MARKER_RE.search(dec(w0, pos + 80 * cw))
+        ep = mm.find(eb("\n"),pos,min(len(mm),pos+512*cw))
+        if ep<0:
+            ep = min(len(mm),pos+512*cw)
+        sep = mm.rfind(eb("\n"),max(0,pos-512*cw),pos)
+        w0 = sep+cw if sep>=0 else max(0,pos-512*cw)
+        m = JOB_MARKER_RE.fullmatch(dec(w0,ep).removeprefix("\ufeff"))
         if m:
-            marks.append((w0 + m.start() * cw, int(m.group(1))))   # 与 split_jobs 一致：从分隔线首个 $ 起算
+            marks.append((w0,int(m[1])))
     if marks:
         from .orca_states import JOB_FLAGS
         e_pos = _find_all(mm, eb("FINAL SINGLE POINT ENERGY"))
@@ -1680,7 +1822,7 @@ def _mapped_jobs(mm, search_enc, cw):
             if inside:
                 mm_e = re.search(r"FINAL SINGLE POINT ENERGY\s+([-+]?\d+\.\d+)", dec(inside[-1], inside[-1] + 120 * cw))
                 fe = float(mm_e.group(1)) if mm_e else None
-            flags = [key for key, pat in JOB_FLAGS if mm.find(eb(pat), start, end) != -1]
+            flags = list(dict.fromkeys(key for key,pat in JOB_FLAGS if mm.find(eb(pat),start,end)!=-1))
             jobs.append({"job": num, "offset": start // cw, "length": (end - start) // cw,
                          "final_energy": fe, "n_energies": len(inside), "contains": flags})
     return jobs
@@ -1715,11 +1857,29 @@ def quick_peek_orca_out(path: str | Path) -> dict | None:
     atoms: list[dict] = []
     final_energy: float | None = None
     with open(p, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-        head = mm[:min(len(mm), W(65536))].decode(enc, errors="replace")
+        mm = _JobWindow(mm, 0, len(mm))
+        run_start, run_number = Scope(mm, search_enc).last_run()
+        if run_start:
+            mm = _JobWindow(mm.source, run_start, len(mm) - run_start)
+            enc = search_enc
+        head = mm[: min(len(mm), W(65536))].decode(enc, errors="replace")
         major = sniff_version(head)
         mver = re.search(r"Program Version\s+(\S+)", head)
         rule = rule_for(major)
         meta = _meta_from_head(head)
+        if mm.rfind(eb("JOB NUMBER")) >= 0:
+            jobs = _mapped_jobs(mm, search_enc, cw)
+            if jobs:
+
+                def job_head(j):
+                    left = W(j["offset"])
+                    return mm[left : left + W(min(200_000, j["length"]))].decode(
+                        search_enc, errors="replace"
+                    )
+
+                meta = _job_metadata(jobs, _input_echo_from_text(head), job_head)
+                start = W(jobs[-1]["offset"])
+                mm = _JobWindow(mm.source,mm.start+start,len(mm)-start)
         if not (meta["is_ts"] or meta["is_irc"] or meta["is_scan"] or meta["is_neb"]):
             if mm.find(eb("GEOMETRY OPTIMIZATION CYCLE ")) != -1:
                 meta["is_opt"] = True
@@ -1783,7 +1943,7 @@ def quick_peek_orca_out(path: str | Path) -> dict | None:
         "is_irc": meta["is_irc"],
         "is_scan": meta["is_scan"],
         "is_neb": meta["is_neb"],
-        "_quick_preview": True,
+        "_quick_preview": True,"run":run_number,
     }
 
 

@@ -79,6 +79,11 @@ _DEFAULTS = {
     "export_transparent": False,
     "export_ssaa": True,
     "export_dir": "",
+    "show_inp_save_preview": True,
+    "save_direct_when_named": True,
+    "save_folder_priority": ["current", "recent", "fixed"],
+    "fixed_input_directory": "",
+    "last_input_directory": "",
     "cache_limit_mb": 20480,       # 20 GB
 }
 

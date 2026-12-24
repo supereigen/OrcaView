@@ -205,6 +205,62 @@ class BuilderTests(unittest.TestCase):
 
 
 class DialogTests(unittest.TestCase):
+    def test_two_way_preview_and_advanced_visibility(self):
+        from PySide6.QtCore import QPoint
+        app = _get_app()
+        d = build_dialog(None, dict(STRUCT))
+        self.addCleanup(d.close)
+        d.resize(1080,680)
+        d._tabs.set_current("method", emit=True)
+        d.show()
+        app.processEvents()
+        viewport = d._stack.widget(1).viewport()
+        box = d.chk_adv_method
+        self.assertLessEqual(box.mapTo(viewport, QPoint()).y()+box.height(), viewport.height())
+        raw = "! PBE0 def2-TZVP Opt Freq\n%pal nprocs 12 end\n%maxcore 3000\n# keep this"
+        d.summary_edit.setPlainText(raw)
+        d._btn_to_form.click()
+        self.assertFalse(d._btn_to_form.isEnabled())
+        self.assertEqual(d.nprocs_spin.value(),12)
+        self.assertEqual(d.maxcore_spin.value(),3000)
+        self.assertEqual(d.collect_settings()["method"],"PBE0")
+        self.assertEqual(d.collect_settings()["basis"],"def2-TZVP")
+        self.assertEqual(d.summary_edit.toPlainText(),raw)
+        d.nprocs_spin.setValue(6)
+        self.assertIn("nprocs 6",d.summary_edit.toPlainText())
+        self.assertIn("# keep this",d._final_text())
+        self.assertEqual(d._final_text().count("* xyz"),1)
+        d._btn_resync.click()
+        self.assertFalse(d._summary_user_edited)
+        d.maxcore_spin.setValue(4096)
+        self.assertIn("4096",d.summary_edit.toPlainText())
+        self.assertNotIn("# keep this",d._final_text())
+
+    def test_preview_import_is_atomic_and_retains_serial_geometry(self):
+        _get_app()
+        d = build_dialog(None, dict(STRUCT))
+        self.addCleanup(d.close)
+        before = d.collect_settings()
+        bad = "! HF\n%pal nprocs -3 end\n"
+        d.summary_edit.setPlainText(bad)
+        self.assertFalse(d._sync_preview_to_form())
+        self.assertEqual(d.collect_settings(),before)
+        self.assertEqual(d.summary_edit.toPlainText(),bad)
+        raw = ("! B3LYP def2-SVP\n* xyz -1 2\nO 0 0 0\nH 0 0 1\nH 0 1 0\n*\n"
+               "$new_job\n! PBE0 def2-TZVP\n%maxcore 3200\n# retained")
+        d.summary_edit.setPlainText(raw)
+        self.assertTrue(d._sync_preview_to_form())
+        self.assertEqual(d.job_selector.count(),2)
+        self.assertEqual(d.charge_spin.value(),-1)
+        d.job_selector.setCurrentIndex(1)
+        self.assertEqual(d.maxcore_spin.value(),3200)
+        d.maxcore_spin.setValue(3800)
+        saved = d._final_text()
+        self.assertIn("# retained",saved)
+        self.assertIn("3800",saved)
+        self.assertEqual(saved.count("* xyz"),1)
+        self.assertIn("H 0 1 0",saved)
+
     def test_restored_resource_patch_is_local(self):
         _get_app()
         head = "! B3LYP def2-SVP Opt NumFreq\n%scf\n  TolE 1e-9\n  TolRMSP 1e-8\nend\n"

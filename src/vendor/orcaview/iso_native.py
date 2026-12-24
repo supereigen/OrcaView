@@ -435,6 +435,9 @@ _MONO_SLOT: dict[int, dict[tuple[int, int, int], int]] = {
         (0, 2, 1): 6, (1, 0, 2): 7, (0, 1, 2): 8,
         (1, 1, 1): 9,
     },
+    4: {tuple(label.count(axis) for axis in "xyz"): i for i, label in enumerate((
+        "xxxx", "yyyy", "zzzz", "xxxy", "xxxz", "yyyx", "yyyz", "zzzx", "zzzy",
+        "xxyy", "xxzz", "yyzz", "xxyz", "yyxz", "zzxy"))},
 }
 
 
@@ -444,7 +447,8 @@ def _pack_shell_tasks(shell_tasks: list, n_mos: int = 1):
     sh_center = np.empty((n_sh, 3), dtype=np.float64)
     sh_bbox = np.empty((n_sh, 6), dtype=np.int32)
     sh_prim_off = np.empty(n_sh + 1, dtype=np.int32)
-    sh_poly10 = np.zeros((n_sh, n_mos, 10), dtype=np.float32)
+    stride = 15 if any(t[0] == 4 for t in shell_tasks) else 10
+    sh_poly = np.zeros((n_sh, n_mos, stride), dtype=np.float32)
 
     prim_alpha_list: list[float] = []
     prim_cl_list: list[float] = []
@@ -464,12 +468,12 @@ def _pack_shell_tasks(shell_tasks: list, n_mos: int = 1):
             for _ci, terms, c_row in active_comps:
                 cc = float(c_row[0])
                 for (a, b, c, k) in terms:
-                    sh_poly10[s_idx, 0, slots[(a, b, c)]] += np.float32(cc * k)
+                    sh_poly[s_idx, 0, slots[(a, b, c)]] += np.float32(cc * k)
         else:
             for _ci, terms, c_row in active_comps:
                 cv = np.asarray(c_row, dtype=np.float32).reshape(n_mos)
                 for (a, b, c, k) in terms:
-                    sh_poly10[s_idx, :, slots[(a, b, c)]] += cv * np.float32(k)
+                    sh_poly[s_idx, :, slots[(a, b, c)]] += cv * np.float32(k)
         for alpha_f, c_l_f, px0, px1, py0, py1, pz0, pz1 in prims:
             prim_alpha_list.append(float(alpha_f))
             prim_cl_list.append(float(c_l_f))
@@ -479,7 +483,7 @@ def _pack_shell_tasks(shell_tasks: list, n_mos: int = 1):
     prim_alpha = np.ascontiguousarray(prim_alpha_list, dtype=np.float32)
     prim_cl = np.ascontiguousarray(prim_cl_list, dtype=np.float32)
     prim_bbox = np.ascontiguousarray(prim_bbox_list, dtype=np.int32).reshape(-1, 6)
-    return sh_l, sh_center, sh_bbox, sh_prim_off, sh_poly10, prim_alpha, prim_cl, prim_bbox
+    return sh_l, sh_center, sh_bbox, sh_prim_off, sh_poly, prim_alpha, prim_cl, prim_bbox
 
 
 def eval_mo_grid_native(
@@ -500,10 +504,12 @@ def eval_mo_grid_native(
         out.fill(0.0)
         return out
 
+    if version() < 106 and any(t[0] == 4 for t in shell_tasks):
+        return None
     packed = _pack_shell_tasks(shell_tasks, n_mos=1)
     if packed is None:
         return None
-    sh_l, sh_center, sh_bbox, sh_prim_off, sh_poly10, prim_alpha, prim_cl, prim_bbox = packed
+    sh_l, sh_center, sh_bbox, sh_prim_off, sh_poly, prim_alpha, prim_cl, prim_bbox = packed
     ax_x = np.ascontiguousarray(axes_f64[0], dtype=np.float64).reshape(-1)
     ax_y = np.ascontiguousarray(axes_f64[1], dtype=np.float64).reshape(-1)
     ax_z = np.ascontiguousarray(axes_f64[2], dtype=np.float64).reshape(-1)
@@ -520,7 +526,7 @@ def eval_mo_grid_native(
         sh_center.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         sh_bbox.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
         sh_prim_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        sh_poly10.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        sh_poly.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         prim_alpha.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         prim_cl.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         prim_bbox.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
@@ -549,10 +555,12 @@ def eval_mo_grid_batch_native(
         out.fill(0.0)
         return out
 
+    if version() < 106 and any(t[0] == 4 for t in shell_tasks):
+        return None
     packed = _pack_shell_tasks(shell_tasks, n_mos=n_mos)
     if packed is None:
         return None
-    sh_l, sh_center, sh_bbox, sh_prim_off, sh_poly10, prim_alpha, prim_cl, prim_bbox = packed
+    sh_l, sh_center, sh_bbox, sh_prim_off, sh_poly, prim_alpha, prim_cl, prim_bbox = packed
     ax_x = np.ascontiguousarray(axes_f64[0], dtype=np.float64).reshape(-1)
     ax_y = np.ascontiguousarray(axes_f64[1], dtype=np.float64).reshape(-1)
     ax_z = np.ascontiguousarray(axes_f64[2], dtype=np.float64).reshape(-1)
@@ -569,7 +577,7 @@ def eval_mo_grid_batch_native(
         sh_center.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         sh_bbox.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
         sh_prim_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        sh_poly10.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        sh_poly.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         prim_alpha.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         prim_cl.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         prim_bbox.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
@@ -601,7 +609,10 @@ def eval_mo_grad_points_native(
     sh_center = np.empty((n_sh, 3), dtype=np.float64)
     sh_rcut2 = np.empty(n_sh, dtype=np.float64)
     sh_prim_off = np.empty(n_sh + 1, dtype=np.int32)
-    sh_poly10 = np.zeros((n_sh, 10), dtype=np.float64)
+    stride = 15 if any(t[0] == 4 for t in active_shells) else 10
+    if stride == 15 and version() < 106:
+        return None
+    sh_poly = np.zeros((n_sh, stride), dtype=np.float64)
     prim_alpha_list: list[float] = []
     prim_cl_list: list[float] = []
     off = 0
@@ -617,7 +628,7 @@ def eval_mo_grad_points_native(
         slots = _MONO_SLOT[l_val]
         for cc, terms in comp_list:
             for (a, b, c, k) in terms:
-                sh_poly10[s_idx, slots[(a, b, c)]] += float(cc) * float(k)
+                sh_poly[s_idx, slots[(a, b, c)]] += float(cc) * float(k)
         for a_f, c_l in prims:
             prim_alpha_list.append(float(a_f))
             prim_cl_list.append(float(c_l))
@@ -635,7 +646,7 @@ def eval_mo_grad_points_native(
         sh_center.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         sh_rcut2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         sh_prim_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        sh_poly10.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        sh_poly.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         prim_alpha.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         prim_cl.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         int(n_threads or 0),
@@ -697,3 +708,16 @@ def ambient_exposure_native(
         out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
     )
     return out if rc == 0 else None
+
+
+def _molden_vector(raw, result):
+    lib = _load_dll()
+    if not lib or not hasattr(lib, "ov_molden_vector"):
+        return None
+    reader = lib.ov_molden_vector
+    return reader(ctypes.c_char_p(raw), ctypes.c_size_t(len(raw)), ctypes.c_int(len(result)),
+                  ctypes.c_void_p(result.ctypes.data))
+
+
+from core.molden_records import install_reader as _install_reader
+_install_reader(_molden_vector)

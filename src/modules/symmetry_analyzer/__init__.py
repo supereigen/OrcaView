@@ -139,7 +139,12 @@ def _projection(groups, rel, ops, tolerance, *, permutations_out=None):
     for op, match in zip(ops[1:], matches):
         if np.abs(projected @ op.T - projected[match]).max() > numerical_error:
             return None
-    if has_collisions(projected):
+    # Detection is invariant to length scale. A short original distance on
+    # an already symmetric input is not a new coincidence. Never permit a
+    # projection to introduce a clash, and always reject coincident points.
+    if has_collisions(projected) and (
+        np.max(np.abs(projected - rel)) > numerical_error or has_collisions(projected, numerical_error)
+    ):
         return None
     if permutations_out is not None:
         permutations_out.extend([np.arange(len(rel)), *matches])
@@ -434,14 +439,36 @@ def _detect_point_group(symbols: list[str], coords: np.ndarray,
     best_count = 1
     best = result("C1", normal, long_axis, rel)
     for axis in axes:
-        # 轴外同种元素的数目限制旋转阶数。额外支持七至十二元环。
+        # Off-axis orbits of a proper n-fold rotation contain n atoms.
+        # Use divisors instead of scanning every order up to an arbitrary cap.
         radial = np.linalg.norm(np.cross(rel, axis), axis=1)
-        max_order = min(12, max(np.count_nonzero(radial[ix] > tolerance_floor) for ix in groups))
-        for order in range(max(2, max_order), 1, -1):
+        counts = [int(np.count_nonzero(radial[ix] > tolerance_floor)) for ix in groups]
+        candidates = set(range(2, min(12, max(counts)) + 1))
+        # Include divisors of the largest off-axis population too, so small
+        # displacements of an axial atom in a different group remain harmless.
+        population = max(counts)
+        for divisor in range(1, math.isqrt(population) + 1):
+            if population % divisor == 0:
+                candidates.update((divisor, population // divisor))
+        for order in sorted((v for v in candidates if v > 1), reverse=True):
             if 4 * order <= best_count:
                 break
-            if _match_operation(groups, rel, _rot_matrix(axis, math.tau / order), 2 * tolerance_floor) is None:
+            perm = _match_operation(
+                groups, rel, _rot_matrix(axis, math.tau / order), 2 * tolerance_floor
+            )
+            if perm is None:
                 continue
+            if order > 12:
+                # Small angles can map all atoms back onto themselves at loose
+                # tolerance. Require a full orbit before constructing the group.
+                start = int(radial.argmax())
+                orbit = {start}
+                cur = int(perm[start])
+                while cur not in orbit and len(orbit) < order:
+                    orbit.add(cur)
+                    cur = int(perm[cur])
+                if len(orbit) != order or cur != start:
+                    continue
             for pg, secondary in _axial_groups(groups, rel, axis, order, 2 * tolerance_floor):
                 count = len(_group_operations(pg, axis, secondary))
                 if count <= best_count:

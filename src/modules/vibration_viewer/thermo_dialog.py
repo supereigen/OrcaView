@@ -15,6 +15,7 @@ from dataclasses import replace
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
+    QScrollArea, QSizePolicy,
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QPushButton,
     QSpinBox, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
@@ -39,6 +40,7 @@ LOWFREQ_CHOICES: list[tuple[str, str]] = [
     ("raise", "提升至截止频率"),
     ("grimme", "准 RRHO（熵插值）"),
     ("grimme_hg", "准 RRHO（熵与内能插值）"),
+    ("molecular", "qRRHO · ORCA"),
 ]
 
 
@@ -55,7 +57,9 @@ def _table(headers: list[str]) -> QTableWidget:
     t.setEditTriggers(QAbstractItemView.NoEditTriggers)
     t.setSelectionBehavior(QAbstractItemView.SelectRows)
     t.setAlternatingRowColors(True)
-    t.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+    t.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+    t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+    t.horizontalHeader().setStretchLastSection(True)
     t.verticalHeader().setDefaultSectionSize(24)
     t.setStyleSheet(
         f"QTableWidget {{ border:1px solid {T.LINE}; font-size:12px; gridline-color:{T.BORDER_SUBTLE};"
@@ -77,7 +81,8 @@ class ThermoDialog(QDialog):
         self.setWindowTitle(tr("频率校正与热力学分析"))
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
         self.setModal(False)
-        self.resize(940, 600)
+        area = self.screen().availableGeometry()
+        self.resize(min(980, max(460,area.width()-36)),min(644,max(340, area.height()-70)))
         self._symbols: list[str] = []
         self._coords = []
         self._frequencies: list[dict] = []
@@ -88,6 +93,9 @@ class ThermoDialog(QDialog):
         self._build()
         from core.i18n import attach_retranslator
         attach_retranslator(self)
+        for combo in (self.cmb_preset,self.cmb_state,self.cmb_low):
+            combo.currentTextChanged.connect(combo.setToolTip)
+        self._fit_forms()
 
     # ------------------------------------------------------------ UI
     def _spin(self, lo, hi, val, dec, step, suffix="") -> QDoubleSpinBox:
@@ -131,12 +139,12 @@ class ThermoDialog(QDialog):
         self.spin_freq.setToolTip(tr("谐振频率乘以该因子后用于振动热力学与光谱"))
         self.spin_freq.valueChanged.connect(self._on_freq_value)
         fs.addRow(tr("频率校正因子"), self.spin_freq)
-        zrow = QHBoxLayout()
+        zrow = QVBoxLayout()
         self.spin_zpe = self._spin(0.5, 1.5, 1.0, 4, 0.001)
         self.spin_zpe.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
         self.spin_zpe.setKeyboardTracking(False)
         self.spin_zpe.setEnabled(False)
-        self.chk_zpe_same = QCheckBox(tr("与频率相同"))
+        self.chk_zpe_same = QCheckBox(tr("沿用频率因子"))
         self.chk_zpe_same.setChecked(True)
         self.chk_zpe_same.toggled.connect(self._on_zpe_same)
         zrow.addWidget(self.spin_zpe, 1)
@@ -166,7 +174,9 @@ class ThermoDialog(QDialog):
         fl.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.cmb_low = QComboBox()
         for key, label in LOWFREQ_CHOICES:
-            self.cmb_low.addItem(tr(label), key)
+            short = {"grimme":tr("准 RRHO · 熵"),"grimme_hg":tr("准 RRHO · 熵和内能")}
+            self.cmb_low.addItem(short.get(key,tr(label)),key)
+            self.cmb_low.setItemData(self.cmb_low.count()-1,tr(label),Qt.ToolTipRole)
         self.cmb_low.setCurrentIndex(2)
         self.cmb_low.setToolTip(tr("低频振动模式的熵与内能处理方式"))
         self.cmb_low.currentIndexChanged.connect(self.recompute)
@@ -198,7 +208,13 @@ class ThermoDialog(QDialog):
         self.btn_defaults.clicked.connect(self.reset_defaults)
         lv.addWidget(self.btn_defaults)
         lv.addStretch(1)
-        split.addWidget(left)
+        self._forms = (fs, fc, fl, fm)
+        self._form_scroll = QScrollArea()
+        self._form_scroll.setWidgetResizable(True)
+        self._form_scroll.setFrameShape(QFrame.NoFrame)
+        self._form_scroll.setWidget(left)
+        self._form_scroll.setMinimumSize(216, 145)
+        split.addWidget(self._form_scroll)
 
         # ---- 结果
         right = QWidget()
@@ -225,10 +241,17 @@ class ThermoDialog(QDialog):
         self.lbl_error.setStyleSheet(f"color:{WARN}; font-size:11.5px;")
         self.lbl_error.hide()
         rv.addWidget(self.lbl_error)
-        split.addWidget(right)
+        self._results_scroll = QScrollArea()
+        self._results_scroll.setWidgetResizable(True)
+        self._results_scroll.setFrameShape(QFrame.NoFrame)
+        self._results_scroll.setWidget(right)
+        self._results_scroll.setMinimumSize(180, 145)
+        split.addWidget(self._results_scroll)
+        self._split = split
+        split.setChildrenCollapsible(False)
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
-        split.setSizes([330, 600])
+        split.setSizes([386, 590])
 
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
@@ -264,6 +287,9 @@ class ThermoDialog(QDialog):
         row.addWidget(self.scan_from)
         row.addWidget(QLabel(tr("终止")))
         row.addWidget(self.scan_to)
+        row.addStretch(1)
+        v.addLayout(row)
+        row=QHBoxLayout()
         row.addWidget(QLabel(tr("步长")))
         row.addWidget(self.scan_step)
         self.btn_scan = QPushButton(tr("计算"))
@@ -296,6 +322,12 @@ class ThermoDialog(QDialog):
             self.spin_t.setValue(float(reference["temperature_k"]))
         if reference and reference.get("pressure_atm"):
             self.spin_p.setValue(float(reference["pressure_atm"]))
+        if reference and reference.get("qrrho") is not None:
+            self.cmb_low.setCurrentIndex(4 if reference["qrrho"] else 0)
+            self.spin_cut.setValue(reference.get("qrrho_reference_cm") or 100.0)
+        else:
+            self.cmb_low.setCurrentIndex(2)
+            self.spin_cut.setValue(100.)
         if freq_scale is not None:
             self._apply_scale(freq_scale)
         self._defaults = (int(symmetry_number or 1), max(1, int(multiplicity or 1)),
@@ -314,9 +346,39 @@ class ThermoDialog(QDialog):
             self.cmb_preset.setItemData(i, tr(cite) if cite else None, Qt.ToolTipRole)
         self.cmb_preset.setItemText(len(COMMON_SCALE_FACTORS), tr("自定义"))
 
+    def _fit_forms(self):
+        from display.ui_kit import align_field_labels
+
+        labels = []
+        for form in self._forms:
+            form.setHorizontalSpacing(8)
+            form.setVerticalSpacing(8)
+            form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+            for i in range(form.rowCount()):
+                item = form.itemAt(i, QFormLayout.LabelRole)
+                if item and isinstance(item.widget(), QLabel):
+                    labels.append(item.widget())
+        align_field_labels(labels, floor=96, limit=122)
+        for combo in (self.cmb_preset, self.cmb_state, self.cmb_low):
+            combo.setMinimumContentsLength(8)
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumWidth(115)
+            combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            combo.view().setMinimumWidth(
+                max(
+                    combo.fontMetrics().horizontalAdvance(combo.itemText(i))
+                    for i in range(combo.count())
+                )
+                + 44
+            )
+            combo.setToolTip(combo.currentText())
+        form_width = min(383, max(315, self._form_scroll.widget().minimumSizeHint().width() + 16))
+        self._split.setSizes([form_width, max(200, self.width() - form_width - 32)])
+
     def on_language_changed(self) -> None:
         """语言切换：按新语言重填预设、结果表与说明（静态控件由 attach_retranslator 统一重译）。"""
         self._label_presets()
+        self._fit_forms()
         self.recompute()
 
     def has_context(self) -> bool:
@@ -358,8 +420,9 @@ class ThermoDialog(QDialog):
         self.spin_p.setValue(p)
         self.cmb_state.setCurrentIndex(0)
         self.spin_c.setValue(1.0)
-        self.cmb_low.setCurrentIndex(2)
-        self.spin_cut.setValue(100.0)
+        ref = self._reference or {}
+        self.cmb_low.setCurrentIndex(4 if ref.get("qrrho") else 0 if ref.get("qrrho") is False else 2)
+        self.spin_cut.setValue(ref.get("qrrho_reference_cm") or 100.)
         self.spin_imag.setValue(0.0)
         self.spin_sigma.setValue(sigma)
         self.spin_mult.setValue(mult)
@@ -377,6 +440,8 @@ class ThermoDialog(QDialog):
             zpe_scale=None if self.chk_zpe_same.isChecked() else self.spin_zpe.value(),
             lowfreq=self.cmb_low.currentData(),
             lowfreq_cutoff=self.spin_cut.value(),
+            minimum_frequency=((self._reference or {}).get("cutoff_cm") or 0.0)
+                if self.cmb_low.currentData()=="molecular" else 0.0,
             imag_as_real_below=self.spin_imag.value(),
             symmetry_number=self.spin_sigma.value(),
             spin_multiplicity=self.spin_mult.value(),
@@ -461,7 +526,8 @@ class ThermoDialog(QDialog):
                (tr("　振动熵"), res.s_vib), (tr("　电子熵"), res.s_elec),
                (tr("定容热容 Cv"), cv_total)]
         t = self.tbl_summary
-        t.setRowCount(len(rows) + len(ent))
+        t.setHorizontalHeaderLabels([tr("项目"),"kcal/mol", "kJ/mol", "Eh"])
+        t.setRowCount(len(rows) + len(ent) + 1)
         r = 0
         for label, val, kind in rows:
             t.setItem(r, 0, _item(label, Qt.AlignLeft | Qt.AlignVCenter))
@@ -477,10 +543,19 @@ class ThermoDialog(QDialog):
                 t.setItem(r, 2, _item(f"{val * _EH_KJ:.3f}"))
                 t.setItem(r, 3, _item(f"{val:.8f}"))
             r += 1
+        for c, text in enumerate((tr("熵与热容"), "cal/(mol·K)", "J/(mol·K)", "")):
+            it = _item(text, Qt.AlignLeft | Qt.AlignVCenter if not c else Qt.AlignCenter)
+            font = it.font()
+            font.setBold(True)
+            it.setFont(font)
+            t.setItem(r, c, it)
+        r += 1
         for label, val in ent:
             t.setItem(r, 0, _item(label, Qt.AlignLeft | Qt.AlignVCenter))
-            t.setItem(r, 1, _item(f"{val / 4.184:.3f} cal/(mol·K)"))
-            t.setItem(r, 2, _item(f"{val:.3f} J/(mol·K)"))
+            t.setItem(r, 1, _item(f"{val / 4.184:.3f}"))
+            t.setItem(r, 2, _item(f"{val:.3f}"))
+            t.item(r, 1).setToolTip("cal/(mol·K)")
+            t.item(r,2).setToolTip("J/(mol·K)")
             t.setItem(r, 3, _item(""))
             r += 1
 
@@ -512,10 +587,13 @@ class ThermoDialog(QDialog):
                             color=WARN, count=res.n_ignored_imag))
         ref = self._reference or {}
         g_ref = ref.get("gibbs_corr_eh")
-        if g_ref is not None:
+        if ref.get("temperature_k") and abs(res.settings.temperature-ref["temperature_k"])>0.005:
+            parts.append(tr("原始温度 {t:.2f} K", t=ref["temperature_k"]))
+        elif g_ref is not None:
             diff = (res.g_corr_eh - g_ref) * _EH_KCAL
-            parts.append(tr("输出文件 G 校正 {reference:.3f} kcal/mol（差值 {difference:+.3f}）",
-                            reference=g_ref * _EH_KCAL, difference=diff))
+            delta = f"{diff:+.2g}" if 0 < abs(diff) < .0005 else f"{diff:+.3f}"
+            parts.append(tr("输出 G 校正 {reference:.3f} kcal/mol · Δ {delta}",reference=g_ref*_EH_KCAL,delta=delta))
+        parts.insert(0,f"{res.settings.temperature:.2f} K")
         self.lbl_info.setText(" · ".join(parts))
 
     def run_scan(self):

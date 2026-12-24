@@ -124,7 +124,7 @@ _EN_CATALOG = {
     "保留当前模式的偏移。设为零可移除此项。": "Apply the selected mode’s offset. Set it to zero to remove it.",
     "使用已设定偏移的结构，忽略临时预览。": "Use applied offsets and discard the temporary preview.",
     "此方法需要专用输入块，暂不支持直接运行。": "This method requires a dedicated input block. Direct execution is unavailable.",
-    "泛函实现": "DFT implementation",
+    "泛函实现": "DFT engine",
     "{n} 原子 · {ne} 电子": "{n} atoms · {ne} electrons",
     "应用当前几何调整。关闭面板将取消未应用的预览。": "Apply the current geometry. Closing cancels the preview.",
     " → {el}（沿键延伸）": " → {el} (extend bond)",
@@ -179,7 +179,7 @@ _EN_CATALOG = {
     "正在计算光照与阴影…": "Computing light and shadows…",
     "正在渲染图像…": "Rendering image…",
     "位移矢量": "Displacement vectors",
-    "电荷布局": "Charge distribution",
+    "电荷布居": "Charge populations",
     "显示当前简正模式中各原子的位移矢量，随振动动画同步变化。": "Show each atom’s displacement vector for the current normal mode during playback.",
     "剪切\tCtrl+X": "Cut\tCtrl+X",
     "请先选择要剪切的原子。": "Select atoms to cut first.",
@@ -1826,7 +1826,7 @@ def option_text(label: str) -> str:
 def retranslate_tree(root) -> None:
     """按当前语言重设 root 及其全部子控件的静态文本（标签、按钮、复选框、分组框、页签、
     表头、下拉项、提示与窗口标题）。带格式化参数的动态文本由各控件自行刷新。"""
-    from PySide6.QtCore import QSignalBlocker
+    from PySide6.QtCore import QSignalBlocker,Qt
     from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QComboBox, QGroupBox,
                                    QLabel, QLineEdit, QPlainTextEdit, QTabBar, QTableWidget,
                                    QTabWidget, QTextEdit, QWidget)
@@ -1873,11 +1873,14 @@ def retranslate_tree(root) -> None:
                 _apply(w.specialValueText, w.setSpecialValueText)
                 if hasattr(w, "suffix"):
                     _apply(w.suffix, w.setSuffix)
-            if isinstance(w, QComboBox) and not w.isEditable():
+            if isinstance(w, QComboBox) and not w.isEditable() and not w.property("literalText"):
                 # Changing visible choices must not run handlers for input generation.
                 with QSignalBlocker(w):
                     for i in range(w.count()):
                         _apply(lambda i=i: w.itemText(i), lambda t, i=i: w.setItemText(i, t), ("item", i))
+                        if isinstance(w.itemData(i, Qt.ToolTipRole), str):
+                            _apply(lambda i=i,w=w: w.itemData(i, Qt.ToolTipRole),
+                                   lambda t,i=i,w=w: w.setItemData(i,t,Qt.ToolTipRole),("tip",i))
             if isinstance(w, QTableWidget):
                 for c in range(w.columnCount()):
                     it = w.horizontalHeaderItem(c)

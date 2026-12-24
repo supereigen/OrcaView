@@ -78,6 +78,7 @@ class EMPropertiesWidget(QWidget):
         top_bar.setSpacing(6)
         self.lbl_title = QLabel(tr("电磁与磁共振性质"))
         self.lbl_title.setStyleSheet(f"font-size: 9.5pt; font-weight: 700; color: {T.TEXT};")
+        self.lbl_title.setWordWrap(True)
         top_bar.addWidget(self.lbl_title, 1)
         self.btn_export = QPushButton(tr("导出 CSV/TXT…"))
         self.btn_export.clicked.connect(self._export_table)
@@ -85,6 +86,8 @@ class EMPropertiesWidget(QWidget):
         lay.addLayout(top_bar)
 
         self.tabs = QTabWidget()
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.ElideRight)
         lay.addWidget(self.tabs, 1)
 
         # 1. 极化率页
@@ -118,7 +121,10 @@ class EMPropertiesWidget(QWidget):
         self.tbl_hfc.verticalHeader().setVisible(False)
         self.tbl_hfc.setSelectionBehavior(QTableWidget.SelectRows)
         self.tbl_hfc.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.tbl_hfc.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        for label in (self.lbl_pol, self.lbl_mag, self.lbl_g):
+            label.setWordWrap(True)
+        self.tbl_hfc.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.tbl_hfc.setHorizontalScrollMode(self.tbl_hfc.ScrollMode.ScrollPerPixel)
         self.tbl_hfc.cellClicked.connect(self._on_hfc_clicked)
         el.addWidget(self.tbl_hfc, 1)
 
@@ -132,6 +138,9 @@ class EMPropertiesWidget(QWidget):
         self.chk_pin.setToolTip(tr("切换分析页时保留超精细耦合着色与三维标注"))
         self.chk_pin.setStyleSheet(f"font-size: 10.5px; color: {T.TEXT_MUTED};")
         hfc_bar.addWidget(self.chk_pin)
+        hfc_bar.addStretch(1)
+        el.addLayout(hfc_bar)
+        hfc_bar=QHBoxLayout()
         self.btn_color_hfc = QPushButton(tr("按 A_iso 着色"))
         self.btn_color_hfc.clicked.connect(lambda: self.color_requested.emit(list(self._hfc_rows)))
         hfc_bar.addWidget(self.btn_color_hfc)
@@ -162,7 +171,8 @@ class EMPropertiesWidget(QWidget):
         self.lbl_missing = QLabel(tr("生成未计算项输入文件"))
         self.lbl_missing.setStyleSheet(f"color: {T.TEXT_2}; font-size: 8.5pt; font-weight: 600; background: transparent; border: none;")
         mv.addWidget(self.lbl_missing)
-        mbtn_row = QHBoxLayout()
+        from PySide6.QtWidgets import QGridLayout
+        mbtn_row = QGridLayout()
         mbtn_row.setContentsMargins(0, 0, 0, 0)
         mbtn_row.setSpacing(6)
         self._missing_btns: dict[str, QPushButton] = {}
@@ -177,8 +187,8 @@ class EMPropertiesWidget(QWidget):
             )
             btn.clicked.connect(lambda _c=False, ek=k: self.calc_input_requested.emit(f"em:{ek}"))
             self._missing_btns[k] = btn
-            mbtn_row.addWidget(btn)
-        mbtn_row.addStretch(1)
+            i=len(self._missing_btns)-1
+            mbtn_row.addWidget(btn,i//2,i%2)
         mv.addLayout(mbtn_row)
         self.missing_card.hide()
         self.btn_missing = self.missing_card

@@ -10,6 +10,7 @@ import re
 import numpy as np
 
 from core.elements import ELEMENTS
+from core.orca_coordinates import element, fields, ghost, replace_xyz, scale
 from .keyword_parameters import BLOCK_KEYS, FLAGS, inline_parameters, parameter_lines
 from .data import METHODS, OPT_PRESET_THRESHOLDS, method_is_composite
 
@@ -21,7 +22,7 @@ _METHOD_NAMES = {name.upper(): name for name, _ in METHODS}
 
 def atomic_number(symbol: str) -> int:
     """元素符号 -> 原子序数（查不到按 0 计，供电子数统计兜底）。"""
-    return int(ELEMENTS.get(str(symbol).strip().capitalize(), {}).get("z", 0))
+    return 0 if ghost(symbol) else int(ELEMENTS.get(element(symbol), {}).get("z", 0))
 
 
 def n_electrons(symbols, charge) -> int:
@@ -45,10 +46,54 @@ def parity_ok(symbols, charge, mult) -> bool:
     ne = n_electrons(symbols, c)
     if ne < 0:
         return False
-    return (m - 1) % 2 == ne % 2
+    return m - 1 <= ne and (ne - (m - 1)) % 2 == 0
+
+
+def active_electrons(labels, charge, basis, custom=None):
+    """Count explicit electrons when ECP cores are known, excluding ghost centres."""
+    from .mixed_basis import resolve, materialize, ecp_info
+
+    symbols = [element(s) for s in labels]
+    resolved = resolve(custom or [], symbols, primary=basis)
+    ne = n_electrons(labels, charge)
+    for label, (el, orbital, ecp, _) in zip(labels, materialize(resolved, symbols, basis)):
+        if ghost(label):
+            continue
+        _, core = ecp_info(orbital, el, ecp)
+        if core is not None:
+            ne -= core
+    return ne
+
+
+def possible_spin(labels, charge, mult, basis, custom=None):
+    ne = active_electrons(labels, charge, basis, custom)
+    return ne, 1 <= mult <= ne + 1 and (ne - (mult - 1)) % 2 == 0
 
 
 # ---------------------------------------------------------------- `!` 关键字行
+
+
+def validate_centers(text):
+    """Validate the literal file that will be run, including manually edited XYZ."""
+    from core.orca_coordinates import HEADER, inline
+    from core.i18n import tr
+    from .memory import parse_inp_to_jobs
+
+    for n, section in enumerate(_JOB_BOUNDARY.split(text)[::2], 1):
+        head = HEADER.search(section)
+        if head is None or head[1].lower() != "xyz":
+            continue
+        centers = inline(section, head)
+        cfg = parse_inp_to_jobs(section)[0]
+        ne, ok = possible_spin(
+            [c.label for c in centers],
+            int(head[2]),
+            int(head[3]),
+            cfg.get("basis") or "",
+            cfg.get("custom_basis"),
+        )
+        if not ok:
+            raise ValueError(tr("第 {n} 步 · {ne} 个电子不允许多重度 {m}。",n=n,ne=ne,m=head[3]))
 
 
 def build_bang_line(s: dict) -> str:
@@ -522,6 +567,8 @@ def build_percent_blocks(s: dict, n_atoms: int = 0) -> list[str]:
         if s.get("excited_extra"):
             lines.append(s["excited_extra"])
         blocks.append("\n".join(lines+["end"]))
+    elif s.get("tddft_block"):
+        blocks.append("%tddft\n  " + s["tddft_block"] + "\nend")
     elif s.get("task") in ("tddft", "optci"):
         nr = s.get("nroots") or 1
         tda_flag = "true" if s.get("tda") else "false"
@@ -536,6 +583,8 @@ def build_percent_blocks(s: dict, n_atoms: int = 0) -> list[str]:
         maxdim = s.get("tddft_maxdim")
         if maxdim not in (None, "") and int(maxdim) > 0:
             td_lines.append(f"  MaxDim {int(maxdim)}")
+        if s.get("tddft_extra"):
+            td_lines.extend("  "+line.strip() for line in s["tddft_extra"].splitlines() if line.strip())
         td_lines.append("end")
         blocks.append("\n".join(td_lines))
 
@@ -571,8 +620,24 @@ def build_percent_blocks(s: dict, n_atoms: int = 0) -> list[str]:
 
     extra_blocks = (s.get("extra_blocks") or "").strip()
     if extra_blocks:
-        blocks.append(extra_blocks)
-
+        # Merge advanced TD settings into the existing block. ORCA accepts
+        # a single definition; inserting a second one can shadow IRoot.
+        td = next((i for i, b in enumerate(blocks) if b.lower().startswith("%tddft")), None)
+        if td is not None:
+            def merge(m):
+                current = blocks[td].rsplit("\n", 1)[0]
+                for item in m[1].strip().splitlines():
+                    if item.strip() and item.strip().lower() not in current.lower():
+                        current += "\n  " + item.strip()
+                blocks[td] = current + "\nend"
+                return ""
+            extra_blocks = re.sub(r"(?ims)^[ \t]*%tddft\b(.*?)^[ \t]*end\b[ \t]*$", merge, extra_blocks).strip()
+        if extra_blocks:
+            blocks.append(extra_blocks)
+    if re.search(r"(?i)\bESD\(PHOSP\)", str(s.get("extra_keywords", ""))):
+        for i, block in enumerate(blocks):
+            if block.lower().startswith("%tddft") and not re.search(r"(?i)\bdosoc\b", block):
+                blocks[i] = block.rsplit("\n", 1)[0] + "\n  DoSOC true\nend"
     return blocks
 
 
@@ -675,13 +740,19 @@ def build_geometry(s: dict, structure: dict) -> list[str]:
     _, atom_basis = _split_custom_basis_entries(s.get("custom_basis") or [],s.get("basis",""),symbols)
 
     if s.get("coord_mode") == "int":
+        from core.i18n import tr
+        if (structure.get("xyz_labels",symbols)!=symbols or any(structure.get("xyz_annotations",[]))):
+            raise ValueError(tr("片段、虚中心或同位素需要笛卡尔坐标。"))
         header = f"* int {charge} {mult}"
-        raw_body = zmatrix_lines(symbols, coords)
+        raw_body = zmatrix_lines(symbols, coords / scale(build_bang_line(s)))
     else:
         header = f"* xyz {charge} {mult}"
+        labels, annotations = fields(structure, symbols)
+        factor = scale(build_bang_line(s) + "\n" + (s.get("extra_blocks") or ""))
         raw_body = [
-            f"{sym:>3}  {row[0]:.8f}  {row[1]:.8f}  {row[2]:.8f}"
-            for sym, row in zip(structure.get("xyz_labels") or symbols, coords)
+            f"{sym:>3}  {row[0]/factor:.8f}  {row[1]/factor:.8f}  {row[2]/factor:.8f}"
+            + (" " + suffix if suffix else "")
+            for sym, row, suffix in zip(labels, coords, annotations, strict=True)
         ]
 
     body: list[str] = []
@@ -914,20 +985,14 @@ _COORD_HEADER = re.compile(r"(?im)^([ \t]*\*[ \t]*(?:xyzfile|xyz|int|gzmt)[ \t]+
 
 def with_current_coordinates(text, structure):
     """For a new calculation from an output use the visible structure once."""
-    pieces = _JOB_BOUNDARY.split(text)
-    block = re.search(r"(?ims)^([ \t]*\*[ \t]*xyz[ \t]+[+-]?\d+[ \t]+\d+[^\n]*\n)(.*?)(?=^[ \t]*\*)", pieces[0])
-    if not block:
+    from core.orca_coordinates import HEADER
+    header = HEADER.search(_JOB_BOUNDARY.split(text)[0])
+    if not header or header[1].lower() != "xyz":
         return text
-    xyz = structure.get("coords")
-    symbols = structure.get("symbols")
-    row = re.compile(r"(?im)^([ \t]*([a-z]{1,3})(?:\(\d+\))?[ \t]+)([-+.\dEeDd]+)[ \t]+([-+.\dEeDd]+)[ \t]+([-+.\dEeDd]+)")
-    lines = list(row.finditer(block[2]))
-    if len(lines) != len(symbols) or any(m[2].lower() != s.lower() for m,s in zip(lines,symbols)):
+    try:
+        return replace_xyz(text, structure["symbols"], structure["coords"])
+    except ValueError:
         return None
-    values = iter(xyz)
-    body = row.sub(lambda m: m[1] + "  ".join(f"{x:.8f}" for x in next(values)), block[2])
-    pieces[0] = pieces[0][:block.start(2)] + body + pieces[0][block.end(2):]
-    return "".join(pieces)
 
 
 def patch_restored(text, index, before, after, n_atoms):
@@ -943,7 +1008,12 @@ def patch_restored(text, index, before, after, n_atoms):
                            after.get("maxcore") if "maxcore" in changes else None)
     if changes & {"charge", "mult"}:
         part, count = _COORD_HEADER.subn(lambda m: f"{m[1]}{after['charge']} {after['mult']}", part)
-        if count != 1:
+        if not count and not before.get("_full_geometry"):
+            # The editor normally keeps coordinates separate. A serial job
+            # may have a placeholder instead of a literal * xyz section.
+            part = re.sub(r"(?im)^(# <<< GEOMETRY_JOB_\d+: \* (?:xyz|int) )[-+]?\d+ \d+",
+                          lambda m: f"{m[1]}{after['charge']} {after['mult']}", part)
+        elif count != 1:
             raise ValueError
     def tokens(cfg):
         return re.findall(r"(?:[^\s,()]|\([^()]*\))+", build_bang_line(cfg).lstrip("! "))
@@ -1033,5 +1103,19 @@ def patch_restored(text, index, before, after, n_atoms):
         header = _COORD_HEADER.search(part)
         at = header.start() if header else len(part)
         part = part[:at].rstrip() + "\n\n" + block + "\n\n" + part[at:]
+    # Switching between Bohr and angstroms must convert all three components
+    # of the original (possibly user-edited) geometry in the same transaction.
+    old_part = parts[2 * index]
+    if scale(old_part) != scale(part):
+        from core.orca_coordinates import HEADER, inline
+
+        header = HEADER.search(old_part)
+        if header and header[1].lower() == "xyz":
+            old_rows = inline(old_part, header)
+            part = replace_xyz(part, [c.symbol for c in old_rows], [c.xyz for c in old_rows])
+            if part is None:
+                raise ValueError
+        elif _COORD_HEADER.search(old_part):
+            raise ValueError
     parts[2 * index] = part
     return "".join(parts)

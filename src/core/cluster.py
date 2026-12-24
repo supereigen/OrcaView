@@ -203,6 +203,10 @@ def _exchange(args, data, *, limit=16 * 1024 * 1024, timeout=35):
         return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
+class _DependencyError(SSHError):
+    pass
+
+
 def execute(profile, program):
     profile.validate()
     try:
@@ -210,6 +214,10 @@ def execute(profile, program):
             proc = _exchange(_command(profile, identity, batch=True), program.encode("utf-8"))
     except (OSError, subprocess.SubprocessError):
         raise SSHError(tr("SSH 命令超时或无法连接。")) from None
+    if proc.returncode == 73 and "exit 73" in program:
+        raise _DependencyError(tr("集群上的 Hessian 文件缺失或不可读。"))
+    if proc.returncode == 74 and "exit 74" in program:
+        raise _DependencyError(tr("集群缺少 base64，请改用远程 Hessian 路径。"))
     if proc.returncode == 255:
         raise SSHError(_connection_error(proc.stderr))
     if proc.returncode:
@@ -233,12 +241,17 @@ def submitted_id(kind, response):
     raise SSHError(tr("未识别提交返回的作业号。"))
 
 
-def submit_input(cluster, text, filename):
+def submit_input(cluster, text, filename, *, dependencies=None, target=None):
     from core.orca_scheduler import resource_peaks
     from core.cluster_jobs import Job
     cluster.validate(submit=True)
     if not text.strip() or "\x00" in text or len(text.encode("utf-8")) > 16 * 1024 * 1024:
         raise SSHError(tr("请选择非空且不超过 16 MiB 的文本输入文件。"))
+    from core.esd import kind as esd_kind
+    attachments = ""
+    if esd_kind(text):
+        from core.esd_input import prepare
+        text, attachments = prepare(text, target or filename, dependencies or {})
     nonce = uuid.uuid4().hex
     stem = re.sub(r"[^a-zA-Z0-9_]+", "_", filename)[:20].strip("_")
     name = "ov_orca_" + (stem + "_" if stem else "") + nonce[:10]
@@ -253,6 +266,7 @@ mkdir -p -- {shlex.quote(base)}
 cd -- {shlex.quote(base)}
 mkdir {name}
 cd {name}
+{attachments}
 cat > job.inp <<'{delimiter}'
 {text.rstrip(chr(10))}
 {delimiter}
@@ -267,6 +281,8 @@ printf '%s\\n' 'OV_DIR_{nonce}' "$PWD"
         reply = execute(cluster.profile, program)
         directory, response = reply.split("OV_DIR_" + nonce + "\n", 1)[1].split("\n", 1)
         job_id = submitted_id(cluster.kind, response)
+    except _DependencyError:
+        raise
     except (SSHError, IndexError, ValueError) as exc:
         detail = str(exc) if isinstance(exc, SSHError) else ""
         raise SSHError(tr("提交未确认，请先在队列核对 {name}，避免重复提交。", name=name) + detail) from None

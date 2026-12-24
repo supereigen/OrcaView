@@ -62,6 +62,13 @@ def _fnum(tok: str) -> float:
     return float(tok.strip().replace("D", "E").replace("d", "e"))
 
 
+_LATE_ELEMENTS = "BK CF ES FM MD NO LR RF DB SG BH HS MT DS RG CN NH FL MC LV TS OG".split()
+
+
+class UnsupportedElement(ValueError):
+    """A recognized chemical identity must never fall through to bare coordinates."""
+
+
 def _norm_el(tok: str | None) -> str | None:
     if not tok:
         return None
@@ -70,10 +77,8 @@ def _norm_el(tok: str | None) -> str | None:
         return None
     if s.upper() in _ELM_UPPER:
         return _ELM_UPPER[s.upper()]
-    if len(s) >= 2 and s[:2].upper() in _ELM_UPPER:
-        return _ELM_UPPER[s[:2].upper()]
-    if s[0].upper() in _ELM_UPPER:
-        return _ELM_UPPER[s[0].upper()]
+    if s.upper() in _LATE_ELEMENTS:
+        raise UnsupportedElement(tr("暂不支持元素 {symbol}。",symbol=s.capitalize()))
     return None
 
 
@@ -82,12 +87,14 @@ def _el_from_z(z_val: int | float) -> str | None:
         z = int(round(float(z_val)))
     except (TypeError, ValueError):
         return None
+    if 97 <= z <=118:
+        raise UnsupportedElement(tr("暂不支持元素 {symbol}。",symbol=_LATE_ELEMENTS[z-97].capitalize()))
     return _Z_TO_SYMBOL.get(z)
 
 
 def _norm_bond_order(raw: int | float | str) -> int:
     s = str(raw).strip().upper()
-    if s in ("AR", "AM", "AROMATIC", "4"):
+    if s in ("AR", "AROMATIC", "4"):
         return 4
     if s in ("2", "DOUBLE", "DB"):
         return 2
@@ -407,15 +414,40 @@ def _parse_mol_block(block: str) -> tuple[list[dict], list[tuple[int, int, int]]
     atoms: list[dict] = []
     for ln in lines[4:4 + n_at]:
         parts = ln.split()
-        if len(parts) < 4:
+        if len(parts) < 4 or not (sym := _norm_el(parts[3])):
+            raise ValueError(tr("无效的原子或坐标「{token}」。", token=ln.strip()[:90]))
+        xyz = [_fnum(v) for v in parts[:3]]
+        code = int(parts[5]) if len(parts) > 5 and parts[5].lstrip("+-").isdigit() else 0
+        atom = {
+            "symbol": sym,
+            "x": xyz[0],
+            "y": xyz[1],
+            "z": xyz[2],
+            "formal_charge": {1: 3, 2: 2, 3: 1, 5: -1, 6: -2, 7: -3}.get(code, 0),
+        }
+        if code == 4:
+            atom["radical"] = 2
+        atoms.append(atom)
+    if len(atoms) != n_at:
+        raise ValueError(tr("原子数不一致"))
+    overrides = set()
+    for raw in lines[4 + n_at + n_bd :]:
+        tokens = raw.split()
+        if tokens[:2] == ["M", "END"]:
+            break
+        if len(tokens) < 3 or tokens[0] != "M" or tokens[1] not in ("CHG", "RAD"):
             continue
-        sym = _norm_el(parts[3])
-        if not sym:
-            continue
-        try:
-            atoms.append({"symbol": sym, "x": _fnum(parts[0]), "y": _fnum(parts[1]), "z": _fnum(parts[2])})
-        except ValueError:
-            continue
+        kind = "formal_charge" if tokens[1] == "CHG" else "radical"
+        if kind not in overrides:
+            for a in atoms:
+                a[kind] = 0
+            overrides.add(kind)
+        if len(tokens) != 3 + 2 * int(tokens[2]):
+            raise ValueError(tr("无效的原子或坐标「{token}」。", token=raw[:90]))
+        for idx, v in zip(tokens[3::2], tokens[4::2]):
+            if not 1 <= int(idx) <= n_at:
+                raise ValueError(tr("原子数不一致"))
+            atoms[int(idx)-1][kind]=int(v)
     bonds: list[tuple[int, int, int]] = []
     for ln in lines[4 + n_at:4 + n_at + n_bd]:
         if ln.startswith("M  "):
@@ -477,6 +509,8 @@ def _parse_mol_v3000(lines: list[str], title: str) -> tuple[list[dict], list[tup
                             "x": _fnum(parts[2]),
                             "y": _fnum(parts[3]),
                             "z": _fnum(parts[4]),
+                            "formal_charge": int(m[1]) if (m:=re.search(r"\bCHG=([+-]?\d+)",ln)) else 0,
+                            "radical": int(m[1]) if (m:=re.search(r"\bRAD=(\d+)",ln)) else 0,
                         })
                     except ValueError:
                         pass
@@ -501,13 +535,21 @@ def _parse_mol_or_sdf(text: str) -> dict:
             continue
         atoms, bonds, title = _parse_mol_block(blk)
         if atoms:
-            frames.append(_to_frame(atoms, title))
+            frame = _to_frame(atoms, title)
+            frame["charge"] = sum(a.get("formal_charge", 0) for a in atoms)
+            frame["bonds"] = bonds
+            radicals = [a["radical"] for a in atoms if a.get("radical")]
+            if len(radicals) == 1 and radicals[0] in (1, 2, 3):
+                frame["multiplicity"] = radicals[0]
+            frames.append(frame)
             if first_bonds is None and bonds:
                 first_bonds = bonds
             if not first_title:
                 first_title = title
     fmt = "sdf" if ("$$$$" in text or len(frames) > 1) else "mol"
-    return {"frames": frames, "bonds": first_bonds, "format": fmt, "title": first_title, "cell": None}
+    return {"frames":frames, "bonds":frames[-1]["bonds"] or None if frames else first_bonds, "format":fmt,
+            "title":first_title,"cell":None,
+            **({k:frames[-1][k] for k in ("charge","multiplicity") if k in frames[-1]} if frames else {})}
 
 
 # ---------------------------------------------------------------- Tripos MOL2
@@ -551,7 +593,7 @@ def _parse_mol2(text: str) -> dict:
                     sym = _alchemy_or_sybyl_el(parts[5]) or _norm_el(parts[1])
                     if sym:
                         id_to_idx[aid] = len(atoms)
-                        atoms.append({"symbol": sym, "x": x, "y": y, "z": z})
+                        atoms.append({"symbol": sym, "x": x, "y": y, "z": z,"atom_type":parts[5]})
             elif section == "BOND":
                 parts = s.split()
                 if len(parts) >= 4:
@@ -614,8 +656,21 @@ def _parse_pdb(text: str) -> dict:
             elem_col = raw[76:78].strip() if len(raw) >= 78 else ""
             sym = _norm_el(elem_col)
             if not sym:
-                aname = raw[12:16].strip().lstrip("0123456789")
-                sym = _norm_el(aname[:2]) or _norm_el(aname[:1])
+                atom_field = raw[12:16]
+                aname = atom_field.strip().lstrip("0123456789")
+                # One-letter elements start in column 14. In older records
+                # standard residue CA/CB/etc. are also carbon atom names.
+                if (
+                    atom_field[:1].isspace()
+                    or atom_field[:1].isdigit()
+                    or rec == "ATOM"
+                    and aname in {"CA", "CB", "CD", "CE", "CG", "CZ", "NE", "ND", "OG", "SG"}
+                ):
+                    sym = _norm_el(aname[:1])
+                else:
+                    sym = _norm_el(aname[:2]) or _norm_el(aname[:1])
+            if not sym:
+                raise ValueError(tr("无法识别 PDB 原子「{name}」。",name=raw[12:16].strip()))
             if sym:
                 cur_id_map[serial] = len(cur_atoms)
                 cur_atoms.append({"symbol": sym, "x": x, "y": y, "z": z})
@@ -928,13 +983,16 @@ def _parse_gjf(text: str) -> dict:
     idx = 0
     # Skip Link0 (%...) and Route (#...)
     seen_route = False
+    route=""
     while idx < n:
         s = lines[idx].strip()
         if s.startswith("#"):
             seen_route = True
+            beginning=idx
             idx += 1
             while idx < n and lines[idx].strip():
                 idx += 1
+            route=" ".join(lines[beginning:idx])
             break
         idx += 1
     if not seen_route:
@@ -947,8 +1005,16 @@ def _parse_gjf(text: str) -> dict:
         idx += 1
     while idx < n and not lines[idx].strip():
         idx += 1
-    if idx < n:
-        idx += 1  # charge multiplicity row
+    from core.orca_coordinates import BOHR
+
+    units = re.search(r"(?i)\bunits\s*(?:=\s*)?\(?\s*(bohrs?|au|a\.u\.|angstroms?)", route)
+    factor = BOHR if units and units[1].lower().startswith(("bohr", "au", "a.")) else 1.0
+    if idx >= n or not (state := re.match(r"^\s*([+-]?\d+)[,\s]+(\d+)\b", lines[idx])):
+        raise ValueError(tr("请检查电荷与自旋多重度。"))
+    charge, mult = int(state[1]), int(state[2])
+    if mult < 1:
+        raise ValueError(tr("请检查电荷与自旋多重度。"))
+    idx += 1
 
     geom_lines: list[str] = []
     while idx < n and lines[idx].strip():
@@ -987,6 +1053,7 @@ def _parse_gjf(text: str) -> dict:
 
     atoms: list[dict] = []
     coords: list[np.ndarray] = []
+    cartesian=bool(geom_lines and len(geom_lines[0].replace(","," ").split())>=4)
     for raw in geom_lines:
         parts = raw.replace(",", " ").split()
         if not parts:
@@ -995,7 +1062,9 @@ def _parse_gjf(text: str) -> dict:
         if not sym:
             continue
         # 笛卡尔坐标：Sym x y z 或 Sym 0 x y z（PDB/freeze 标记列）
-        if len(parts) >= 4 and all(_FLOAT_RE.match(parts[k]) for k in (1, 2, 3)):
+        if cartesian and not (len(parts)>=4 and all(_FLOAT_RE.match(parts[k]) for k in (1,2,3))):
+            raise ValueError(tr("无效的原子或坐标「{token}」。",token=raw[:90]))
+        if cartesian:
             if len(parts) >= 5 and _FLOAT_RE.match(parts[4]) and parts[1] in ("0", "-1", "1"):
                 x, y, z = _fnum(parts[2]), _fnum(parts[3]), _fnum(parts[4])
             else:
@@ -1026,8 +1095,22 @@ def _parse_gjf(text: str) -> dict:
         coords.append(p)
         atoms.append({"symbol": sym, "x": float(p[0]), "y": float(p[1]), "z": float(p[2])})
 
-    frames = [_to_frame(atoms, title)] if atoms else []
-    return {"frames": frames, "bonds": None, "format": "gjf", "title": title, "cell": None}
+    if len(atoms) != len(geom_lines):
+        raise ValueError(tr("原子数不一致"))
+    if factor != 1.0:
+        for a in atoms:
+            for key in ("x", "y", "z"):
+                a[key] *= factor
+    frames = [dict(_to_frame(atoms, title), charge=charge, multiplicity=mult)] if atoms else []
+    return {
+        "frames": frames,
+        "bonds": None,
+        "format": "gjf",
+        "title": title,
+        "cell": None,
+        "charge": charge,
+        "multiplicity": mult,
+    }
 
 
 def _parse_gamess_inp(text: str) -> dict:

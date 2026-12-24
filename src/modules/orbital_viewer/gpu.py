@@ -21,7 +21,7 @@ inline int inside(__global const int* b, int i, int j, int k) {
     return i>=b[0] && i<b[1] && j>=b[2] && j<b[3] && k>=b[4] && k<b[5];
 }
 
-__kernel void gto(int offset, int ny, int nz, int ns, int nm,
+__kernel void gto(int offset, int ny, int nz, int ns, int nm, int stride,
     __global const float *ax, __global const float *ay, __global const float *az,
     __global const int *levels, __global const float *center,
     __global const int *limits, __global const int *start,
@@ -38,14 +38,19 @@ __kernel void gto(int offset, int ny, int nz, int ns, int nm,
             if (inside(boxes+6*q, i,j,k)) radial += gain[q] * exp(-alpha[q]*r2);
         }
         for (int m=0; m<nm; ++m) {
-            __global const float *c=coeff+10*(nm*s+m);
+            __global const float *c=coeff+stride*(nm*s+m);
             float v;
             switch (levels[s]) {
                 case 0: v=c[0]; break;
                 case 1: v=c[0]*x+c[1]*y+c[2]*z; break;
                 case 2: v=c[0]*x2+c[1]*y2+c[2]*z2+c[3]*x*y+c[4]*x*z+c[5]*y*z; break;
-                default: v=c[0]*x*x2+c[1]*y*y2+c[2]*z*z2+c[3]*x2*y+c[4]*x2*z+
-                    c[5]*x*y2+c[6]*y2*z+c[7]*x*z2+c[8]*y*z2+c[9]*x*y*z;
+                case 3: v=c[0]*x*x2+c[1]*y*y2+c[2]*z*z2+c[3]*x2*y+c[4]*x2*z+
+                    c[5]*x*y2+c[6]*y2*z+c[7]*x*z2+c[8]*y*z2+c[9]*x*y*z; break;
+                case 4: v=c[0]*x2*x2 + c[1]*y2*y2 + c[2]*z2*z2 + c[3]*x2*x*y +
+                    c[4]*x2*x*z + c[5]*y2*y*x + c[6]*y2*y*z + c[7]*z2*z*x +
+                    c[8]*z2*z*y + c[9]*x2*y2 + c[10]*x2*z2 + c[11]*y2*z2 +
+                    x*y*z*(c[12]*x + c[13]*y + c[14]*z); break;
+                default: v=0.f;
             }
             sums[m] += radial*v;
         }
@@ -145,7 +150,7 @@ def _run_grid(axes, tasks, shape, n_mo):
         checkpoint()
         dx = min(width, nx-start)
         out = np.zeros((n_mo, dx, ny, nz), np.float32)
-        device.run("gto", dx*ny*nz, [start, ny, nz, len(tasks), n_mo, *data], [out])
+        device.run("gto", dx*ny*nz, [start, ny, nz, len(tasks), n_mo, packed[4].shape[-1], *data], [out])
         if not np.isfinite(out).all():
             raise Unavailable("Non-finite orbital grid")
         result[:, start:start+dx] = out

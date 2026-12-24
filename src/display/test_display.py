@@ -285,7 +285,7 @@ class DisplayTests(unittest.TestCase):
             self.assertFalse(button.icon().isNull())
         self.assertEqual([w.toolTip() for w in buttons], [
             "基本信息", "保存结构 (Ctrl+S)", "分子编辑", "原子群", "点群与对称性",
-            "计算结果", "创建输入文件", "作业监控", "分子表面",
+            "计算结果", "创建输入文件", "计算监控", "分子表面",
         ])
 
         emitted = []

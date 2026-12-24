@@ -726,6 +726,24 @@ class PropertyGrid(QWidget):
         self._count = 0
 
 
+def align_field_labels(labels, *, floor=0, limit=176):
+    """Fit one logical column independently of field and group visibility."""
+    labels = list(labels)
+
+    def width(label):
+        return max(
+            (label.fontMetrics().horizontalAdvance(line) for line in label.text().splitlines()),
+            default=0,
+        )
+
+    common = min(limit, max([floor] + [width(label) + 8 for label in labels]))
+    for label in labels:
+        label.setWordWrap(width(label) > common - 2)
+        if label.minimumWidth() != common or label.maximumWidth() != common:
+            label.setFixedWidth(common)
+    return common
+
+
 class FormGrid(QWidget):
     """表单两列栅格（左标签 84px，右控件伸展且统一 30px 最小高度）。"""
 
@@ -734,7 +752,7 @@ class FormGrid(QWidget):
         self._label_width = label_width
         self._grid = QGridLayout(self)
         self._grid.setContentsMargins(0, 0, 0, 0)
-        self._grid.setHorizontalSpacing(T.SPACE_3)
+        self._grid.setHorizontalSpacing(8)
         self._grid.setVerticalSpacing(T.ITEM_GAP)
         self._grid.setColumnStretch(1, 1)
         self._count = 0
@@ -742,6 +760,7 @@ class FormGrid(QWidget):
     def add_row(self, label: str, widget: QWidget) -> None:
         lbl = QLabel(label, self)
         lbl.setFixedWidth(self._label_width)
+        lbl.setProperty("formCaption",True)
         lbl.setFont(make_font(T.FONT_BODY))
         lbl.setStyleSheet(f"color: {T.TEXT_2}; background: transparent; border: none;")
         lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)

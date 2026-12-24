@@ -76,6 +76,7 @@ class Atom:
     x: float
     y: float
     z: float
+    center: object | None = None
 
     @property
     def position(self) -> tuple[float, float, float]:

@@ -6,7 +6,7 @@ from vispy.scene import visuals
 from vendor.orcaview.colormap import ESP_COLORMAPS
 from vendor.orcaview.lighting import IndexedOrbitalVisual, SURFACE_STYLE_PRESETS, apply_glass_surface, apply_matcap, compute_orbital_ao, compute_surface_ao, create_depth_prepass_mesh, extract_wireframe_edges
 from core import settings
-from core.i18n import tr
+from core.i18n import option_text, tr
 from core.logs import swallowed
 from core.elements import lookup
 from modules.structure_viewer.geometry import atom_radius, icosphere
@@ -613,7 +613,7 @@ class SurfaceLayerMixin:
         verts = np.asarray(res["vertices"],dtype=np.float32)
         faces = res["faces"]
         strength=self._surface_light.get("ao", SURFACE_STYLE_PRESETS.get(self._surface_style,{}).get("ao_strength",0.))
-        if getattr(self._effects,"ssao",False):
+        if getattr(self._effects,"ssao",False) or self._surface_style == "raw":
             strength=0.
         ao=None
         if strength and res.get("vertex_normals") is not None and len(self.coords):
@@ -702,17 +702,15 @@ class SurfaceLayerMixin:
         visible = list(range(len(self.symbols)))
         if not kind or not visible:
             return
-        q_label = SURFACE_QUALITIES.get(quality, SURFACE_QUALITIES["medium"])["label"]
+        stage = tr("正在恢复静电势表面…") if restore_only else (
+            tr("正在计算静电势…") if kind == "esp" else tr("正在生成分子表面…"))
         if self.surface_status_changed:
-            if kind == "esp":
-                self.surface_status_changed(tr("正在计算静电势表面（ESP · {q}）…").format(q=q_label))
-            else:
-                self.surface_status_changed(tr("正在生成 {lbl} 表面（{q}）…").format(lbl=SURFACE_LABELS[kind], q=q_label))
+            quality_label = option_text(SURFACE_QUALITIES.get(quality, SURFACE_QUALITIES["medium"])["label"])
+            label = "ESP" if kind == "esp" else tr(SURFACE_LABELS[kind])
+            self.surface_status_changed(f"{label} · {quality_label}  {stage}")
 
         notify = getattr(self, "surface_progress", None)
         if notify:
-            stage = tr("正在恢复静电势表面…") if restore_only else (
-                tr("正在计算静电势…") if kind == "esp" else tr("正在生成分子表面…"))
             notify(generation, stage, 2)
 
         def send(pct, text):

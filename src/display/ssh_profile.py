@@ -321,6 +321,28 @@ class MonitorSourceDialog(QDialog):
         else:
             self._set_tab(0)
 
+    def set_local_jobs(self,scheduler):
+        """Optional read-only entry to the existing local job queue."""
+        jobs=list(scheduler.jobs)
+        self.local_job=None
+        row=QHBoxLayout()
+        choice=QComboBox(self.local)
+        choice.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        choice.setAccessibleName(tr("本机队列"))
+        for index,job in enumerate(jobs):
+            choice.addItem(job.inp_path.name+" · "+scheduler.status_text(job))
+            choice.setItemData(index,str(job.inp_path),Qt.ToolTipRole)
+        open_job=QPushButton(tr("监控队列作业"),self.local)
+        open_job.setAutoDefault(False)
+        def accept():
+            if 0<=choice.currentIndex()<len(jobs):
+                self.local_job=jobs[choice.currentIndex()]
+                self.accept()
+        open_job.clicked.connect(accept)
+        row.addWidget(choice,1)
+        row.addWidget(open_job)
+        self.local.layout().insertLayout(1,row)
+
     def _scheduler_visibility(self, *_):
         visible = self.tabs.currentIndex() == 2 or bool(self.job_id.text().strip())
         self.scheduler.setVisible(visible)

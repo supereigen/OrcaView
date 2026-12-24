@@ -404,7 +404,8 @@ def export(result, dest, progress=None):
             if not result.get("molden_calc"):
                 req = result["request"]
                 calc = inspect_input(req.molden, result["symbols"], result["coords"], req)
-                if calc.fingerprints != result["fingerprints"]:
+                if (calc.fingerprints != result["fingerprints"]
+                        or calc.basis_key != result.get("basis_key")):
                     raise ValueError(wave.message("changed"))
                 result = dict(result, molden_calc=calc)
             fill_grid(result, fill)

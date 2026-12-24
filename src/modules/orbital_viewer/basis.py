@@ -1,16 +1,7 @@
-# -*- coding: utf-8 -*-
-"""orbital_viewer.basis —— 高斯型基函数求值（球谐 s/p/d/f）。
-
-要点（为什么这样写）：
-- molden 里的系数作用在**已归一化**的原函数上；原函数归一化常数按角动量解析给出，
-  所以不需要算重叠矩阵，也不需要把收缩系数再归一化。
-- 球谐实函数写成「直角坐标多项式」：Z_lm(r) = r^l · Y_lm，这样求值只需乘加，
-  比三角函数快一个数量级。
-- 每个原函数只在 ``exp(-αr²) < 1e-8`` 的球内对网格有贡献，按包围盒切片求值，
-  大分子（上千原函数）也能在亚秒级出结果。
-"""
+"""Analytic MO evaluation. All backends consume the validated core Gaussian basis."""
 from __future__ import annotations
 
+from core.gaussian_basis import angular, evaluation_coords, inspect_basis
 from core.cancellation import checkpoint, capture_checkpoint
 
 import math
@@ -22,93 +13,18 @@ from vendor.orcaview.grid import GRID_QUALITY, Grid, make_grid
 from modules.orbital_viewer.molden import (BOHR_TO_ANG, Molden, MoldenError,
                                            Shell)
 
-_SQRT_PI = math.sqrt(math.pi)
-
-
-# ---------------------------------------------------------------------------
-# 归一化与球谐多项式
-# ---------------------------------------------------------------------------
-
-def _double_factorial(n: int) -> int:
-    """(n)!!；n<=0 时按 1 处理（0!! = (-1)!! = 1）。"""
-    out = 1
-    while n > 1:
-        out *= n
-        n -= 2
-    return out
-
-
 def conventional_scale(l: int) -> float:
-    """归一化球谐 Z_lm 与该角动量「惯例多项式」之间的比例常数 K_l。
-
-    ORCA 的 molden 把原函数归一化常数折进了 GTO 系数（实测：系数 = 标准系数 × N），
-    且 5D/7F 用的是（x²−y²)/2、xy 这类惯例多项式。它们与 Z_lm 只差一个常数：
-
-        P_conv = Z_lm / K_l,   K_l = √((2l+1)!!) / (2√π)
-
-    所以求值时用 Z_lm × K_l⁻¹，不再单独乘径向归一化（否则会双重归一化，
-    实测 MO 范数会偏大 1.09^2 / 8 倍不等）。
-    """
-    return math.sqrt(_double_factorial(2 * l + 1)) / (2.0 * _SQRT_PI)
+    return math.sqrt(math.prod(range(1, 2*l+2, 2))) / (2.0 * math.sqrt(math.pi))
 
 
-# 每个分量是 [(a, b, c, k), ...]，含义 k · x^a · y^b · z^c（相对原子坐标）
-_SPH: dict[int, list[list[tuple[int, int, int, float]]]] = {
-    0: [[(0, 0, 0, 1.0 / math.sqrt(4.0 * math.pi))]],
-    1: [
-        [(1, 0, 0, math.sqrt(3.0 / (4.0 * math.pi)))],   # px
-        [(0, 1, 0, math.sqrt(3.0 / (4.0 * math.pi)))],   # py
-        [(0, 0, 1, math.sqrt(3.0 / (4.0 * math.pi)))],   # pz
-    ],
-    2: [
-        # molden 5D 顺序：d0, d+1, d-1, d+2, d-2
-        [(0, 0, 2, 2.0 * math.sqrt(5.0 / (16.0 * math.pi))),
-         (2, 0, 0, -math.sqrt(5.0 / (16.0 * math.pi))),
-         (0, 2, 0, -math.sqrt(5.0 / (16.0 * math.pi)))],           # 3z²-r²
-        [(1, 0, 1, math.sqrt(15.0 / (4.0 * math.pi)))],            # xz
-        [(0, 1, 1, math.sqrt(15.0 / (4.0 * math.pi)))],            # yz
-        [(2, 0, 0, math.sqrt(15.0 / (16.0 * math.pi))),
-         (0, 2, 0, -math.sqrt(15.0 / (16.0 * math.pi)))],          # x²-y²
-        [(1, 1, 0, math.sqrt(15.0 / (4.0 * math.pi)))],            # xy
-    ],
-    3: [
-        # molden 7F 顺序：f0, f+1, f-1, f+2, f-2, f+3, f-3
-        [(0, 0, 3, 2.0 * math.sqrt(7.0 / (16.0 * math.pi))),
-         (2, 0, 1, -3.0 * math.sqrt(7.0 / (16.0 * math.pi))),
-         (0, 2, 1, -3.0 * math.sqrt(7.0 / (16.0 * math.pi)))],     # 5z³-3zr²
-        [(1, 0, 2, 4.0 * math.sqrt(21.0 / (32.0 * math.pi))),
-         (3, 0, 0, -math.sqrt(21.0 / (32.0 * math.pi))),
-         (1, 2, 0, -math.sqrt(21.0 / (32.0 * math.pi)))],          # x(5z²-r²)
-        [(0, 1, 2, 4.0 * math.sqrt(21.0 / (32.0 * math.pi))),
-         (0, 3, 0, -math.sqrt(21.0 / (32.0 * math.pi))),
-         (2, 1, 0, -math.sqrt(21.0 / (32.0 * math.pi)))],          # y(5z²-r²)
-        [(2, 0, 1, math.sqrt(105.0 / (16.0 * math.pi))),
-         (0, 2, 1, -math.sqrt(105.0 / (16.0 * math.pi)))],         # z(x²-y²)
-        [(1, 1, 1, math.sqrt(105.0 / (4.0 * math.pi)))],           # xyz
-        [(3, 0, 0, math.sqrt(35.0 / (32.0 * math.pi))),
-         (1, 2, 0, -3.0 * math.sqrt(35.0 / (32.0 * math.pi)))],    # x(x²-3y²)
-        [(2, 1, 0, 3.0 * math.sqrt(35.0 / (32.0 * math.pi))),
-         (0, 3, 0, -math.sqrt(35.0 / (32.0 * math.pi)))],          # y(3x²-y²)
-    ],
-}
+def _terms(powers, matrix, scale=1.):
+    return [[(*p, float(k)*scale) for p, k in zip(powers, row) if k] for row in matrix]
 
 
-def spherical_components(l: int) -> list[list[tuple[int, int, int, float]]]:
-    if l not in _SPH:
-        raise MoldenError(f"暂不支持角动量 l={l}（最高支持 f 壳）")
-    return _SPH[l]
+def spherical_components(l: int):
+    """Angular polynomials in standard Molden order (prior to file conventions)."""
+    return _terms(*angular(l, True, "standard"), conventional_scale(l))
 
-
-# ---------------------------------------------------------------------------
-# 网格
-# ---------------------------------------------------------------------------
-# Grid / GRID_QUALITY / make_grid 已抽到 vendor.orcaview.grid（多 viewer 共用），
-# 此处 re-export 保持既有 import 路径不变（viewer / surface / molden 仍从本模块 import）。
-
-
-# ---------------------------------------------------------------------------
-# 求值
-# ---------------------------------------------------------------------------
 
 def _primitive_rcut(alpha: float, amp: float, l: int, tol: float = 1e-7) -> float:
     """按解析尾界 B_p · r^l · exp(-alpha r^2) <= tol 估计原函数安全截断半径（Bohr）。"""
@@ -143,6 +59,8 @@ def _build_1d_powers(arr: np.ndarray, max_l: int) -> list[np.ndarray]:
         pows.append(arr * arr)
     if max_l >= 3:
         pows.append(pows[2] * arr)
+    if max_l >= 4:
+        pows.append(pows[2] * pows[2])
     return pows
 
 
@@ -195,27 +113,24 @@ class MOEvaluator:
 
     def __init__(self, molden: Molden):
         self.molden = molden
-        self._entries: list[tuple[Shell, list, int, float]] = []
-        bf = 0
-        for shell in molden.shells:
-            # s / p 壳球谐与笛卡尔完全等价，仅 l >= 2 的笛卡尔 6D/10F 不支持
-            if not shell.spherical and shell.l >= 2:
-                raise MoldenError(
-                    "暂不支持笛卡尔 6D/10F 基组（只有 ORCA 的球谐 5D/7F 才保证正确）")
-            if len(shell.exponents) != len(shell.coeffs):
-                raise MoldenError("基组原函数指数与系数数组长度不一致")
-            comps = spherical_components(shell.l)
-            inv_k = 1.0 / conventional_scale(shell.l)
-            self._entries.append((shell, comps, bf, inv_k))
-            bf += len(comps)
-        if bf != molden.nbf:
-            raise MoldenError(f"基函数计数不一致：{bf} != {molden.nbf}")
-        self.nbf = bf
-        # 高斯指数/归一化都以 Bohr 为单位，内部统一在 Bohr 里求值，
-        # 得到的就是原子单位波函数（isovalue 0.05 即为 0.05 a.u.）。
-        self._coords = molden.coords / BOHR_TO_ANG
+        self.nbf = molden.nbf
+        self._coords = evaluation_coords(molden) / BOHR_TO_ANG
+        self._basis = None
+        self._prepared_entries = None
 
-    # ------------------------------------------------------------ 网格求值
+    @property
+    def _entries(self):
+        if self._prepared_entries is None:
+            basis = inspect_basis(self.molden, self._coords).require()
+            entries, offset = [], 0
+            for sh, powers, matrix in basis.shells:
+                entries.append((sh, _terms(powers, matrix), offset, 1.))
+                offset += len(matrix)
+            if offset != self.nbf:
+                raise MoldenError("Invalid AO count")
+            self._basis = basis
+            self._prepared_entries = entries
+        return self._prepared_entries
 
     def _prepare_shell_tasks(self, coef_mat: np.ndarray, grid: Grid, tol: float = 1e-7):
         """为 1 条或多条轨道预筛有效壳层与原函数包围盒（coef_mat: shape (nbf, n_mo)）。"""

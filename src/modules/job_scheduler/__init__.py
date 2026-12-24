@@ -81,6 +81,9 @@ class JobSchedulerDialog(QDialog):
         self.spin_max_mem.valueChanged.connect(lambda v: (setattr(self.engine, "max_memory_mb", v), self._refresh_table()))
         r1.addWidget(self.spin_max_mem)
 
+        r1.addStretch(1)
+        lay.addLayout(r1)
+        r1=QHBoxLayout()
         r1.addWidget(QLabel(tr("刷新周期")))
         self.spin_interval = QSpinBox()
         self.spin_interval.setRange(1, 60)
@@ -93,7 +96,7 @@ class JobSchedulerDialog(QDialog):
 
         # 单任务覆写行
         r2 = QHBoxLayout()
-        self.cb_override = QCheckBox(tr("自定义覆盖新加任务的核数与内存"))
+        self.cb_override = QCheckBox(tr("覆盖新作业的资源设置"))
         self.cb_override.setToolTip(tr("不勾选时自动解析并沿用每个输入文件自带的核数与内存设置"))
         self.cb_override.setChecked(False)
         r2.addWidget(self.cb_override)
@@ -141,12 +144,16 @@ class JobSchedulerDialog(QDialog):
         self.cb_ext = QCheckBox(tr("计入外部计算进程"))
         self.cb_ext.setChecked(self.engine.count_external)
         self.cb_ext.toggled.connect(lambda on: setattr(self.engine, "count_external", bool(on)))
-        r3.addWidget(self.cb_ext)
+        resource_row=QHBoxLayout()
+        resource_row.addWidget(self.cb_ext)
         self.lbl_res = QLabel(tr("已用：0 核 / 0 MB"))
         self.lbl_res.setStyleSheet(f"font-weight: 600; color: {T.ACCENT_HOVER};")
         r3.addStretch(1)
-        r3.addWidget(self.lbl_res)
+        resource_row.addStretch(1)
+        self.lbl_res.setWordWrap(True)
+        resource_row.addWidget(self.lbl_res)
         lay.addLayout(r3)
+        lay.addLayout(resource_row)
 
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels([
@@ -157,6 +164,15 @@ class JobSchedulerDialog(QDialog):
         lay.addWidget(self.table, 1)
 
         self.engine.add_listener(self._refresh_table)
+        self._refresh_table()
+        from core.i18n import attach_retranslator
+
+        attach_retranslator(self)
+
+    def on_language_changed(self):
+        self.table.setHorizontalHeaderLabels(
+            [tr("输入文件"), tr("核数"), tr("单核内存 (MB)"), tr("总内存 (MB)"), tr("状态")]
+        )
         self._refresh_table()
 
     def _on_interval_changed(self, val: int) -> None:

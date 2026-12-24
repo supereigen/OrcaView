@@ -18,7 +18,7 @@ RAIL_GROUPS = (
     (("mol_info", "基本信息"), ("save", "保存结构 (Ctrl+S)")),
     (("editor", "分子编辑"), ("atom_groups", "原子群"), ("symmetry", "点群与对称性")),
     (("results", "计算结果"),),
-    (("job_submit", "创建输入文件"), ("job_runner", "作业监控")),
+    (("job_submit", "创建输入文件"), ("job_runner", "计算监控")),
     (("surfaces", tr("分子表面", _lang="zh_CN")),),
 )
 
@@ -31,13 +31,13 @@ PRIMARY_TOOLS = (
     ("symmetry", "点群", "识别点群，查看和调整分子对称性。"),
     ("results", "计算结果", "展开当前文件的分析入口。"),
     ("job_submit", "创建输入文件", "配置计算参数，生成 ORCA 输入文件。"),
-    ("job_runner", "作业监控", "选择已有作业并打开监控窗口。"),
+    ("job_runner", "计算监控", "打开或恢复监控。悬停可查看任务并固定到画布旁。"),
     ("surfaces", "分子表面", "显示分子表面或加载密度文件。"),
 )
 
 RESULT_TOOLS = (
     ("opt", "优化与反应路径"), ("vib", "振动频率"), ("spectra", "光谱"),
-    ("charges", "电荷布局"), ("bond_orders", "键级分析"), ("orbitals", "分子轨道"), ("surfaces", tr("分子表面", _lang="zh_CN")),
+    ("charges", "电荷布居"), ("bond_orders", "键级分析"), ("orbitals", "分子轨道"), ("surfaces", tr("分子表面", _lang="zh_CN")),
     ("thermo", "热化学"),
     ("md", "分子动力学"), ("em", "电磁性质"), ("compute", "计算详情"),
     ("input", "还原输入"),

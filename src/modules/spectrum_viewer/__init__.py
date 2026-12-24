@@ -31,14 +31,12 @@ ALL_SPECTRUM_TYPES: tuple[str, ...] = (
     "VCD",
     "NMR",
     "2D NMR",
+    tr("吸收（ESD）", _lang="zh_CN"),
     "荧光",
     "磷光",
     "XPS",
     "XAS",
 )
-
-_NMR_REF = {"H": 31.8, "C": 182.5, "N": 245.0, "F": 188.7,
-            "O": 283.0, "Si": 368.5, "P": 328.0, "B": 96.0}
 
 # 未计算谱种提示（不再输出命令行关键词教程，统一引导一键生成输入文件）
 SPEC_HINTS: dict[str, str] = {
@@ -47,7 +45,7 @@ SPEC_HINTS: dict[str, str] = {
 }
 
 
-def build_specs(data: dict) -> dict:
+def build_specs(data: dict, *, nmr_references=None) -> dict:
     """从中间 JSON 组装可绘制的谱集合。没有谱就返回空 dict。"""
     specs: dict[str, dict] = {}
 
@@ -62,35 +60,33 @@ def build_specs(data: dict) -> dict:
 
     raman = data.get("raman") or []
     if raman:
-        specs["Raman"] = {"peaks": [(r["freq"], r["activity"]) for r in raman],
+        specs["Raman"] = {"activity":True,"peaks": [(r["freq"], r["activity"]) for r in raman],
                           "ids": [int(r.get("mode", i)) for i, r in enumerate(raman)],
                           "id_kind": "mode", "vibrational": True,
                           "xlabel": tr("波数 (cm⁻¹)"), "fwhm": 20.0}
 
-    uv = data.get("uvvis") or []
-    if uv:
-        uv_rows = [u for u in uv if u.get("fosc") is not None]
-        if uv_rows:
-            specs["UV-Vis"] = {"peaks": [(u["wavelength_nm"], u["fosc"]) for u in uv_rows],
-                               "ids": [str(u.get("transition", i + 1)) for i, u in enumerate(uv_rows)],
-                               "id_kind": "state",
-                               "xlabel": tr("波长 (nm)"), "fwhm": 15.0}
+    from .optical import make_spec
+    tables = data.get("uvvis_tables") or [{"table":1,"rows":data.get("uvvis") or []}]
+    choices = [s for t in tables if (s:=make_spec(t["rows"],t["table"]))]
+    if choices:
+        specs["UV-Vis"] = choices[-1]
+        if len(choices)>1:
+            specs["UV-Vis"]["show_table"] = True
+            for candidate in choices[:-1]:
+                specs[f"UV-Vis · #{candidate['table']}"] = candidate
 
     ecd = data.get("ecd") or []
     if ecd:
         ecd_rows = [e for e in ecd if e.get("rot_strength") is not None]
         if ecd_rows:
             specs["ECD"] = {"peaks": [(e["wavelength_nm"], e["rot_strength"]) for e in ecd_rows],
-                            "ids": [str(e.get("state", i + 1)) for i, e in enumerate(ecd_rows)],
+                            "ids": [e.get("transition") or str(e.get("state", i + 1)) for i, e in enumerate(ecd_rows)],
                             "id_kind": "state",
                             "xlabel": tr("波长 (nm)"), "fwhm": 15.0, "signed": True}
 
-    soc = [u for u in (data.get("uvvis_soc") or []) if u.get("fosc") is not None]
+    soc = make_spec(data.get("uvvis_soc") or [],kind="UV-Vis (SOC)")
     if soc:
-        specs["UV-Vis（SOC）"] = {"peaks": [(u["wavelength_nm"], u["fosc"]) for u in soc],
-                                 "ids": [str(u.get("transition", i + 1)) for i, u in enumerate(soc)],
-                                 "id_kind": "state",
-                                 "xlabel": tr("波长 (nm)"), "fwhm": 15.0}
+        specs["UV-Vis（SOC）"] = soc
 
     vcd = data.get("vcd") or []
     if vcd:
@@ -99,67 +95,19 @@ def build_specs(data: dict) -> dict:
                         "id_kind": "mode", "vibrational": True,
                         "xlabel": tr("波数 (cm⁻¹)"), "fwhm": 12.0, "signed": True}
 
-    nmr = data.get("nmr") or []
-    shift_by_idx: dict[int, tuple[float, str]] = {}
-    if nmr:
-        nmr_peaks = []
-        nmr_ids = []
-        for idx_r, row in enumerate(nmr):
-            el = row.get("element", "")
-            iso = row.get("isotropic")
-            if iso is None:
-                continue
-            shift = _NMR_REF.get(el, 0.0) - float(iso) if el in _NMR_REF else float(iso)
-            nmr_peaks.append((shift, 1.0))
-            atom_idx = int(row.get("index", idx_r))
-            nmr_ids.append(atom_idx)
-            shift_by_idx[atom_idx] = (shift, el)
-        if nmr_peaks:
-            specs["NMR"] = {"peaks": nmr_peaks, "ids": nmr_ids, "id_kind": "atom",
-                            "xlabel": tr("化学位移 δ (ppm)"),
-                            "fwhm": 0.25, "invert_x": True, "nmr_2d": data.get("nmr_2d") or []}
-
-    nmr2d_raw = data.get("nmr_2d") or []
-    if nmr2d_raw:
-        cross_peaks: list[dict] = []
-        for item in nmr2d_raw:
-            if not isinstance(item, dict):
-                continue
-            f1 = item.get("f1_ppm", item.get("x_ppm", item.get("shift_i")))
-            f2 = item.get("f2_ppm", item.get("y_ppm", item.get("shift_j")))
-            j_val = item.get("j_hz", item.get("coupling_hz", item.get("intensity", 1.0)))
-            if (f1 is None or f2 is None) and shift_by_idx:
-                ai = item.get("atom_i", item.get("i"))
-                aj = item.get("atom_j", item.get("j"))
-                if ai in shift_by_idx and aj in shift_by_idx:
-                    f1 = shift_by_idx[ai][0]
-                    f2 = shift_by_idx[aj][0]
-            if f1 is not None and f2 is not None:
-                lbl = item.get("label") or f"J={float(j_val):.1f} Hz"
-                cross_peaks.append({
-                    "f1": float(f1), "f2": float(f2),
-                    "intensity": abs(float(j_val or 1.0)), "label": str(lbl),
-                })
-        if cross_peaks:
-            specs["2D NMR"] = {
-                "is_2d": True,
-                "cross_peaks": cross_peaks,
-                "peaks": [(p["f1"], p["intensity"]) for p in cross_peaks],
-                "xlabel": tr("F2 化学位移 δ (ppm)"),
-                "ylabel": tr("F1 化学位移 δ (ppm)"),
-                "invert_x": True,
-            }
+    from .nmr import nmr_specs
+    specs.update(nmr_specs(data,nmr_references))
 
     fluor = data.get("fluorescence") or []
     if fluor:
-        specs["荧光"] = {"peaks": [(f.get("wavelength_nm", f.get("energy_cm", 0.0)),
-                                    f.get("intensity", 0.0)) for f in fluor],
+        specs["荧光"] = {"fluorescence":True,"peaks": [(f.get("wavelength_nm") or 1.e7/f["energy_cm"],
+                                    f.get("intensity", 0.0)) for f in fluor if f.get("wavelength_nm") or (f.get("energy_cm") or 0)>0],
                          "xlabel": tr("发射波长 (nm)"), "fwhm": 18.0}
 
     phos = (data.get("phosphorescence") or {}).get("peaks") or []
     if phos:
-        specs["磷光"] = {"peaks": [(f.get("wavelength_nm", f.get("energy_cm", 0.0)),
-                                    f.get("intensity", 0.0)) for f in phos],
+        specs["磷光"] = {"peaks": [(f.get("wavelength_nm") or 1.e7/f["energy_cm"],
+                                    f.get("intensity", 0.0)) for f in phos if f.get("wavelength_nm") or (f.get("energy_cm") or 0)>0],
                          "xlabel": tr("发射波长 (nm)"), "fwhm": 18.0}
 
     xps = data.get("xps") or []
@@ -172,6 +120,8 @@ def build_specs(data: dict) -> dict:
         specs["XAS"] = {"peaks": [(x["energy_ev"], x.get("fosc", 1.0)) for x in xas],
                         "xlabel": tr("光子能量 (eV)"), "fwhm": 1.5}
 
+    from .sampled import attach
+    attach(specs, data)
     return specs
 
 

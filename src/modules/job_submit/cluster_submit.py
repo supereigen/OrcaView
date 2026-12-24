@@ -30,10 +30,11 @@ def _revision(path):
 
 class _Sending(QDialog):
     """Do not retry an ambiguous response or abandon the in-flight acknowledgement."""
-    def __init__(self, parent, config, inputs, revisions=None):
+    def __init__(self, parent, config, inputs, revisions=None, approved=None):
         super().__init__(parent)
         self.setWindowTitle(tr("提交到集群"))
         self.config, self.inputs = config, inputs
+        self.approved = approved or {}
         self.revisions=revisions if revisions is not None else {p:_revision(p) for p,content in inputs if content is None}
         self.version = parent.current_orca_version() if hasattr(parent, "current_orca_version") else None
         self.jobs = []
@@ -74,10 +75,15 @@ class _Sending(QDialog):
                     return None, path.name + " · " + tr("第 {n} 步 · 方法与基组", n=step) + "\n" + detail
                 if text is None and (not self.revisions.get(path) or self.revisions[path]!=_revision(path)):
                     raise SSHError(tr("输入文件已更改，请重新确认。"))
+                if path in self.approved:
+                    return submit_input(config, data, path.stem, target=path,
+                                        dependencies=self.approved[path]), ""
                 return submit_input(config, data, path.stem), ""
             except SSHError as exc:
                 return None, str(exc)
-            except (ValueError, OSError):
+            except ValueError as exc:
+                return None, str(exc)
+            except OSError:
                 return None, tr("输入文件读取失败，请检查路径和内容。")
 
         def ready(result, err):
@@ -147,7 +153,8 @@ class TargetMixin:
                 self.target_note.setVisible(not result)
             run_in_background(find_orca_exe,on_done=ready)
             return False
-        elif not find_orca_exe():
+        elif not (self._launch_progress.run(find_orca_exe) if getattr(self,"_launch_progress",None)
+                  else find_orca_exe()):
             error = tr("未找到本机 ORCA，请在计算设置中指定程序位置。")
         detail = f"{cluster.kind} · {cluster.profile.host} · {cluster.workdir}" if self.uses_ssh else ""
         self.target_note.setStyleSheet(f"color: {T.DANGER if error else T.TEXT_2};")
@@ -242,7 +249,7 @@ class TargetMixin:
         if not self._validate_all_jobs():
             return
         path, _ = QFileDialog.getSaveFileName(self, tr("保存 ORCA 输入"),
-                                             self.structure.get("suggested_input", "job.inp"), "ORCA (*.inp)")
+                                             self._suggested_input(), "ORCA (*.inp)")
         if not path:
             return
         target = Path(path if path.lower().endswith(".inp") else path + ".inp")
@@ -254,6 +261,7 @@ class TargetMixin:
         if not result.ok:
             QMessageBox.warning(self, tr("写入失败"), result.message)
             return
+        self._input_written(target)
         self._persist_job_memory(extra_paths=[str(target)])
         self._append_pending([target])
 
@@ -296,20 +304,43 @@ class TargetMixin:
             QMessageBox.warning(self, tr("无法启动计算"), str(exc))
             return
         revisions={p:_revision(p) for p,content in inputs if content is None}
+        from core.esd_input import dependencies
+        approved = {}
+        descriptions = []
+        try:
+            for path, content in inputs:
+                if content is None and path.stat().st_size > 16 * 1024**2:
+                    raise ValueError(tr("请选择非空且不超过 16 MiB 的文本输入文件。"))
+                refs, _ = dependencies(content if content is not None else textio.read_text(path)[0],
+                                       path, remote=True)
+                if refs:
+                    approved[path] = refs
+                    for raw, item in refs.items():
+                        descriptions.append((tr("上传 Hessian") + "  " + str(item[0])) if item else
+                                            (tr("核对远程文件") + "  " + raw))
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, tr("无法启动计算"), str(exc))
+            return
         confirm = QMessageBox(self)
         confirm.setTextFormat(Qt.TextFormat.PlainText)
         confirm.setWindowTitle(tr("确认提交"))
         confirm.setText(tr("提交 {n} 份输入到 {host} 的 {system} 队列？",
                            n=len(inputs), host=config.profile.host, system=config.kind))
-        confirm.setInformativeText(config.workdir + "\n" + tr(
-            "只上传输入和脚本。外部依赖文件请预先放到远程，并使用远程绝对路径。可能产生计算费用。"))
+        details = "\n".join(descriptions)
+        if descriptions:
+            notice = tr("确认提交并按清单处理 Hessian？可能产生计算费用。")
+            notice += "\n" + (details if len(descriptions)<=4 else
+                              tr("共 {n} 项，请核对详情中的文件清单。", n=len(descriptions)))
+        else:
+            notice = tr("只上传输入和脚本。外部依赖文件请预先放到远程，并使用远程绝对路径。可能产生计算费用。")
+        confirm.setInformativeText(config.workdir + "\n" + notice)
         confirm.setDetailedText((config.submit + "\n" + config.script if batch else command + "\n" + script)
-                                + "\n" + "\n".join(path.name for path, _ in inputs))
+                                + "\n" + "\n".join(path.name for path, _ in inputs) + "\n" + details)
         confirm.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
         confirm.setDefaultButton(QMessageBox.Cancel)
         if confirm.exec() != QMessageBox.Yes:
             return
-        sending = _Sending(self, config, inputs, revisions)
+        sending = _Sending(self, config, inputs, revisions, approved)
         sending.exec()
         if batch:
             for _ in sending.jobs:

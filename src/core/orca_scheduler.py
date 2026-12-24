@@ -55,9 +55,9 @@ def resource_peaks(text: str) -> tuple[int, int, int]:
     for section in re.split(r"(?im)^[ \t]*\$new_job\b", text):
         if not section.strip():
             continue
-        counts = re.findall(r"(?i)%pal\b(?:(?!\bend\b)[\s\S])*?\bnprocs\s+(\d+)", section)
+        counts = re.findall(r"(?i)%[ \t]*pal\b(?:(?!\bend\b)[\s\S])*?\bnprocs(?:_world)?(?:\s*=\s*|\s+)(\d+)", section)
         counts += re.findall(r"(?im)^\s*![^\r\n]*?\bPAL(\d+)\b", section)
-        budgets = re.findall(r"(?i)%maxcore\s+(\d+)", section)
+        budgets = re.findall(r"(?i)%[ \t]*maxcore\s+(\d+)", section)
         if counts:
             cores = max(1, max(map(int, counts)))
         if budgets:
@@ -76,7 +76,7 @@ def patch_resources(section: str, cores=None, memory=None) -> str:
     """Patch only active numeric values. Never match across another input block."""
     additions = []
     if cores is not None:
-        pal = re.compile(r"(?im)^[ \t]*%pal\b")
+        pal = re.compile(r"(?im)^[ \t]*%[ \t]*pal\b")
         route = re.compile(r"(?i)(?<!\S)PAL\d+(?=\s|$)")
         lines = []
         for line in section.splitlines(keepends=True):
@@ -92,7 +92,7 @@ def patch_resources(section: str, cores=None, memory=None) -> str:
                 if not end or end[0].lower() != "end":
                     raise ValueError(tr("无法安全修改 %pal，请检查输入。"))
                 stop = start.end() + end.start()
-                positions = list(re.finditer(r"(?i)\bnprocs\s+(\d+)\b", masked[start.end():stop]))
+                positions = list(re.finditer(r"(?i)\bnprocs(?:_world)?(?:\s*=\s*|\s+)(\d+)\b", masked[start.end():stop]))
                 if not positions:
                     section = section[:stop] + f" nprocs {int(cores)} " + section[stop:]
                 for m in reversed(positions):
@@ -101,7 +101,7 @@ def patch_resources(section: str, cores=None, memory=None) -> str:
         else:
             additions.append(f"%pal nprocs {int(cores)} end")
     if memory is not None:
-        section, count = re.subn(r"(?im)^([ \t]*%maxcore\s+)\d+\b",
+        section, count = re.subn(r"(?im)^([ \t]*%[ \t]*maxcore\s+)\d+\b",
                                   lambda m: m[1] + str(int(memory)), section)
         if not count:
             additions.append(f"%maxcore {int(memory)}")
@@ -284,6 +284,8 @@ class DynamicJobScheduler:
                 break
             else:
                 raise FileExistsError(job.inp_path)
+        from .esd_input import prepare
+        prepare(patched if job.override_resources else textio.read_text(job.inp_path)[0], run_inp)
         job._active_run_inp = run_inp
         out_path = run_inp.with_suffix(".out")
         # Reserve the output before writing any resource copy. Other instances

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from html import escape
+import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
@@ -71,6 +72,12 @@ class RemoteMonitorMixin:
         job = feed.jobs.get(self._queue_job_id)
         if not job and self._queue_job_id:
             job = getattr(feed, "account", {}).get(self._queue_job_id)
+        if job and job.state!=getattr(self,"_last_scheduler_state",None):
+            self._last_scheduler_state = job.state
+            if job.state!="UNKNOWN" and not feed.warning:
+                self._last_received = time.time()
+            self._remote_output_stable = False
+            self._force_remote_snapshot = True
         self._scheduler_job = job
         if job:
             self._scheduler_label = job.id + " · " + job.description
@@ -80,10 +87,10 @@ class RemoteMonitorMixin:
             self._scheduler_label = tr("等待队列匹配") if feed.busy else tr("未匹配作业，请从队列选择或指定作业号")
         if feed.warning:
             self._scheduler_label += " · " + feed.warning
-        color = T.DANGER if job and job.state in FAILURES or feed.warning else T.TEXT
+        color = T.DANGER if job and job.state in FAILURES else T.TEXT_MUTED if feed.warning else T.TEXT
         self.remote_status.setStyleSheet(f"color: {color}; background: {T.SURFACE_ALT}; padding: 5px 16px;")
         self._remote_message(self._file_status)
-        self._update_header_footer(self._last_snap, self._last_res, False)
+        self._status_changed()
 
     def _remote_message(self, text):
         self._file_status = text
@@ -108,6 +115,7 @@ class RemoteMonitorMixin:
             self._timer.start(2500)
             self._tick()
         self._sync_buttons()
+        self._status_changed()
 
     def _remote_tick(self):
         remote, monitor = self.remote, self._monitor
@@ -118,6 +126,9 @@ class RemoteMonitorMixin:
         session = remote.transport
         self._reading = monitor
         force = getattr(self, "_force_remote_snapshot", False)
+        from core.cluster_jobs import FAILURES
+        job = getattr(self,"_scheduler_job",None)
+        finished = job and job.state in FAILURES|{"COMPLETED"}
 
         def read():
             try:
@@ -125,9 +136,12 @@ class RemoteMonitorMixin:
                 if self._closed or session.cancelled.is_set():
                     return None
                 changed = monitor.read_new(cancelled=lambda: self._closed or session.cancelled.is_set())
-                changed = changed or force
-                snap = monitor.snapshot(include_details=False) if changed or not self._has_rendered_snap else None
-                return status, more, changed, snap
+                stable = not changed and not more and bool(monitor.offset)
+                final = stable and (finished or monitor.terminal_tail)
+                snap = monitor.snapshot(include_details=False,finalize=final)
+                refresh = changed or force or snap is not self._last_snap or (
+                    stable!=getattr(self,"_remote_output_stable",False))
+                return status, more, refresh, (snap,stable)
             except SSHConfigurationError as exc:
                 return str(exc), False, None, False
             except SSHError as exc:
@@ -151,6 +165,9 @@ class RemoteMonitorMixin:
                 return
             status, more, changed, snap = result or (tr("连接失败，请检查配置。"), False, False, False)
             if snap is False:
+                self._remote_output_stable = False
+                self._transport_issue = "disconnected"
+                self._status_changed()
                 if changed is None:
                     self._toggle_remote()
                     self._remote_message(status)
@@ -161,7 +178,10 @@ class RemoteMonitorMixin:
                     self._remote_message(status + " " + tr("{n} 秒后重试", n=wait))
                     self._timer.start(wait * 1000)
                 return
+            self._transport_issue = ""
+            self._remote_read_succeeded = True
             if snap is not None:
+                snap,self._remote_output_stable = snap
                 self._force_remote_snapshot = False
                 self._render_snapshot(changed, snap)
             elif self._live_sync_pending and self._last_snap:
@@ -172,6 +192,6 @@ class RemoteMonitorMixin:
                 self._remote_message(status)
                 self._timer.start(2500)
                 if more:
-                    QTimer.singleShot(0, self._remote_tick)
+                    QTimer.singleShot(0,self,self._remote_tick)
 
         run_in_background(read, on_done=ready, ssh=True)

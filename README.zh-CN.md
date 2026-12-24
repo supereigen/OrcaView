@@ -11,7 +11,7 @@
 **所算即所见**<br>
 <sub>面向 ORCA 2.0–7.0 的结果可视化、分子编辑与作业监控</sub>
 
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
 &nbsp;
 <a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-linux64-setup.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Linux-334155?style=for-the-badge&logo=linux&logoColor=white"></a>
 &nbsp;
@@ -56,7 +56,7 @@
 </table>
 
 > [!NOTE]
-> **[OrcaView v1.1.4](https://github.com/supereigen/OrcaView/releases/tag/v1.1.4)** 是最新的全平台正式版（Windows / Linux / Android）。欢迎在 [Issues](https://github.com/supereigen/OrcaView/issues) 反馈问题或建议。
+> **[OrcaView v1.1.5](https://github.com/supereigen/OrcaView/releases/tag/v1.1.5)** 是最新的 Windows 正式版。欢迎在 [Issues](https://github.com/supereigen/OrcaView/issues) 反馈问题或建议。
 
 ## 功能
 
@@ -75,7 +75,7 @@
 <table>
 <tr>
 <td width="50%"><img src="assets/screenshots/vibration.png" alt="丙酮羰基伸缩振动的位移矢量"><br><sub><b>简正振动</b> · 振动动画与原子位移矢量显示</sub></td>
-<td width="50%"><img src="assets/screenshots/charges.png" alt="原子电荷着色"><br><sub><b>电荷布局</b> · 按电荷着色并标注数值，支持多种电荷方案</sub></td>
+<td width="50%"><img src="assets/screenshots/charges.png" alt="原子电荷着色"><br><sub><b>电荷布居</b> · 按电荷着色并标注数值，支持多种电荷方案</sub></td>
 </tr>
 </table>
 
@@ -83,7 +83,8 @@
 <p align="center"><sub><b>红外光谱</b> · 点击谱峰查看对应的振动模式，可按置信度筛选归属或叠加实验谱</sub></p>
 
 - **红外分析**　可在模拟透过率与吸光度之间切换。程序根据简正模式位移、局部结构和波数范围给出初步归属。匹配分数用于筛选候选，请结合动画复核。
-- **光谱**　IR、Raman、UV-Vis、ECD、VCD、NMR、荧光、XPS、XAS，可设置展宽并导出矢量图。
+- **光谱**　侧栏可预览 Raman、UV–Vis、ECD、VCD、NMR、XPS 和 XAS，双击打开完整谱图，调整展宽或导出矢量图。红外谱从振动页打开。
+- **ORCA ESD**　从输出文件读取荧光、磷光速率及内嵌峰表。配套的 `.spectrum` 文件可显示吸收和发射连续谱，并按文件内容提供 FC、HT 分量。
 - **热力学**　可在指定温度与压力下重新计算热力学量，支持准 RRHO 校正。
 - **电子结构**　Mulliken、Löwdin、Hirshfeld、MBIS、NBO 等电荷与键级分析，以及 EPR、溶剂化、CASSCF 等结果。
 
@@ -119,8 +120,8 @@
 
 | 平台 | 安装包 | 大小 | 安装方式 |
 | :-- | :-- | :-: | :-- |
-| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-setup.exe) | 53.5 MiB | 安装向导，**推荐** |
-| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-portable.zip) | 49.6 MiB | 免安装，解压即用 |
+| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-win64-setup.exe) | 54.3 MiB | 安装向导，**推荐** |
+| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-win64-portable.zip) | 50.0 MiB | 免安装，解压即用 |
 | Linux | [`linux64-setup.tar.gz`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-linux64-setup.tar.gz) | 69.0 MiB | x86_64，含三套原生加速库 |
 | Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-android.apk) | 11.3 MiB | Android 8.0+，离线查看、编辑与超算 SSH 监控（不含本地计算） |
 
@@ -130,7 +131,7 @@ tar -xzf ORCA-View-v1.1.4-linux64-setup.tar.gz
 cd ORCA-View-v1.1.4-linux64-setup && ./setup.sh
 ```
 
-> **Windows v1.1.4 · Linux v1.1.4 · Android v1.1.4**　其他版本见 [Releases](https://github.com/supereigen/OrcaView/releases)。
+> **Windows v1.1.5 · Linux v1.1.4 · Android v1.1.4**　其他版本见 [Releases](https://github.com/supereigen/OrcaView/releases)。
 
 <details>
 <summary>系统要求</summary>
@@ -185,7 +186,7 @@ cd ORCA-View-v1.1.4-linux64-setup && ./setup.sh
 | 6.x | 6.0.0 – 6.1.1 |
 | 7.x | 7.0.0 |
 
-`.out` `.log` `.inp` `.gbw` `.molden` `.cube` `.hess` `.opt` `.trj`
+`.out` `.log` `.inp` `.gbw` `.molden` `.cube` `.hess` `.spectrum` `.spectrum.rootN` `.opt` `.trj`
 
 **3D 坐标 / 结构文件**　`.xyz` `.pdb` `.cif` `.mol` `.sdf` · SMILES · CDXML · CDX
 

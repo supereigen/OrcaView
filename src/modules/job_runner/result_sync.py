@@ -52,8 +52,13 @@ class ResultSyncMixin:
         *,
         target_step: int | None = None,
         live_banner: bool = False,
+        background: bool = False,
     ) -> bool | None:
         """将主窗口中的同名文档替换为磁盘上最新的输出文件（未打开时直接打开）。"""
+        if background:
+            if self._on_background_sync is None:
+                return False
+            return self._on_background_sync(self.output_path, target_step)
         if self._on_sync_result is None or not os.path.isfile(self.output_path):
             return False
         self._linked_to_main = True

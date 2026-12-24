@@ -11,7 +11,7 @@
 **Explore your ORCA calculations in 3D**<br>
 <sub>Visualize results, edit molecules, and monitor jobs for ORCA 2.0–7.0.</sub>
 
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
 &nbsp;
 <a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-linux64-setup.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/Download-Linux-334155?style=for-the-badge&logo=linux&logoColor=white"></a>
 &nbsp;
@@ -56,7 +56,7 @@
 </table>
 
 > [!NOTE]
-> **[OrcaView v1.1.4](https://github.com/supereigen/OrcaView/releases/tag/v1.1.4)** is the latest release across Windows, Linux, and Android. Report bugs or suggest features in [GitHub Issues](https://github.com/supereigen/OrcaView/issues).
+> **[OrcaView v1.1.5](https://github.com/supereigen/OrcaView/releases/tag/v1.1.5)** is the latest Windows release. Report bugs or suggest features in [GitHub Issues](https://github.com/supereigen/OrcaView/issues).
 
 ## Features
 
@@ -73,7 +73,7 @@
 <table>
 <tr>
 <td width="50%"><img src="assets/screenshots/vibration.en.png" alt="Displacement vectors for a carbonyl stretching mode in acetone"><br><sub><b>Normal modes</b> · Animate vibrations and inspect atomic displacement vectors.</sub></td>
-<td width="50%"><img src="assets/screenshots/charges.en.png" alt="Mulliken charges on the atoms of acetone"><br><sub><b>Charge distribution</b> · Compare charge schemes using atom colors and numerical labels.</sub></td>
+<td width="50%"><img src="assets/screenshots/charges.en.png" alt="Mulliken charges on the atoms of acetone"><br><sub><b>Charge populations</b> · Compare charge schemes using atom colors and numerical labels.</sub></td>
 </tr>
 </table>
 
@@ -81,7 +81,8 @@
 <p align="center"><sub><b>IR assignments</b> · Select a peak to inspect its normal mode, adjust the confidence threshold, or overlay an experimental spectrum.</sub></p>
 
 - **IR analysis** — View simulated transmittance or absorbance. Preliminary assignments use normal-mode displacements, local geometry, and wavenumber ranges. Use the score to filter candidates and verify each assignment against the animation.
-- **Spectra** — Plot IR, Raman, UV–Vis, ECD, VCD, NMR, fluorescence, XPS, and XAS spectra. Adjust line broadening and export vector graphics.
+- **Spectra** — Preview Raman, UV–Vis, ECD, VCD, NMR, XPS and XAS in the sidebar. Double-click to open the full plot, adjust line broadening or export vector graphics. Open IR from Vibrations.
+- **ORCA ESD** — Inspect fluorescence and phosphorescence rates and embedded peaks in the output. Open matching `.spectrum` files for sampled absorption and emission curves, including FC and HT components when available.
 - **Thermochemistry** — Recalculate thermodynamic quantities at a chosen temperature and pressure, including quasi-RRHO corrections.
 - **Electronic structure** — Inspect Mulliken, Löwdin, Hirshfeld, MBIS, and NBO analyses, bond orders, EPR parameters, solvation results, and CASSCF data.
 
@@ -119,8 +120,8 @@
 
 | Platform | Package | Size | Installation |
 | :-- | :-- | --: | :-- |
-| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-setup.exe) | 53.5 MiB | **Recommended.** Run the installer for guided setup. |
-| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-win64-portable.zip) | 49.6 MiB | Extract the entire archive and run `ORCA-View.exe`. |
+| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-win64-setup.exe) | 54.3 MiB | **Recommended.** Run the installer for guided setup. |
+| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-win64-portable.zip) | 50.0 MiB | Extract the entire archive and run `ORCA-View.exe`. |
 | Linux | [`linux64-setup.tar.gz`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-linux64-setup.tar.gz) | 69.0 MiB | x86-64, with native libraries for force fields, isosurfaces, and ray tracing. |
 | Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-android.apk) | 11.3 MiB | Android 8.0 or later. View and edit structures offline, or monitor cluster jobs over SSH. |
 
@@ -131,7 +132,7 @@ tar -xzf ORCA-View-v1.1.4-linux64-setup.tar.gz
 cd ORCA-View-v1.1.4-linux64-setup && ./setup.sh
 ```
 
-> **Windows v1.1.4 · Linux v1.1.4 · Android v1.1.4** · [All releases](https://github.com/supereigen/OrcaView/releases)
+> **Windows v1.1.5 · Linux v1.1.4 · Android v1.1.4** · [All releases](https://github.com/supereigen/OrcaView/releases)
 
 <details>
 <summary>System requirements</summary>
@@ -186,7 +187,7 @@ OrcaView reads UTF-8 and UTF-16 output from **ORCA 2.0–7.0**. Regression tests
 | 6.x | 6.0.0 – 6.1.1 |
 | 7.x | 7.0.0 |
 
-**Calculation files** · `.out` `.log` `.inp` `.gbw` `.molden` `.cube` `.hess` `.opt` `.trj`
+**Calculation files** · `.out` `.log` `.inp` `.gbw` `.molden` `.cube` `.hess` `.spectrum` `.spectrum.rootN` `.opt` `.trj`
 
 **Molecular structures** · `.xyz` `.pdb` `.cif` `.mol` `.sdf` · SMILES · CDXML · CDX
 

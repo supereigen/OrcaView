@@ -130,49 +130,25 @@ def parse_molden_meta(path: str | Path) -> dict:
     atoms: list[dict] = []
     orbitals_meta: list[dict] = []
 
-    am = re.search(r"\[Atoms\]\s*(AU|Angs)?", text, re.I)
-    if am:
-        unit = (am.group(1) or "Angs").upper()
-        factor = BOHR_TO_ANGSTROM if unit == "AU" else 1.0
-        for line in text[am.end():].splitlines():
-            s = line.strip()
-            if s.startswith("["):
-                break
-            parts = s.split()
-            if len(parts) >= 6 and parts[0].capitalize() in ELEMENTS:
-                try:
-                    x, y, z = (float(parts[k].replace("D", "E")) * factor for k in (3, 4, 5))
-                    atoms.append({"symbol": parts[0].capitalize(), "x": x, "y": y, "z": z})
-                except ValueError:
-                    continue
-
-    mm = re.search(r"\[MO\]", text, re.I)
-    if mm:
-        cur: dict | None = None
-        for line in text[mm.end():].splitlines():
-            s = line.strip()
-            if s.startswith("["):
-                break
-            if s.startswith("Sym="):
-                if cur is not None:
-                    orbitals_meta.append(cur)
-                cur = {"index": len(orbitals_meta), "sym": s.split("=", 1)[1].strip(),
-                       "energy": 0.0, "spin": "Alpha", "occup": 0.0}
-            elif cur is not None and s.startswith("Ene="):
-                try:
-                    cur["energy"] = float(s.split("=", 1)[1].strip().replace("D", "E"))
-                except ValueError:
-                    pass
-            elif cur is not None and s.startswith("Spin="):
-                cur["spin"] = s.split("=", 1)[1].strip()
-            elif cur is not None and s.startswith("Occup="):
-                try:
-                    cur["occup"] = float(s.split("=", 1)[1].strip().replace("D", "E"))
-                except ValueError:
-                    pass
-        if cur is not None:
-            orbitals_meta.append(cur)
-
+    from core.molden_records import read_atoms, metadata
+    if re.search(r"\[atoms\]", text, re.I):
+        atoms = [dict(symbol=a.symbol, x=a.x, y=a.y, z=a.z) for a in read_atoms(text)]
+    cur = None
+    for mm in re.finditer(r"(?im)^\s*\[mo\]", text):
+        end = text.find("[", mm.end())
+        for raw in text[mm.end():end if end >= 0 else None].splitlines():
+            if "=" not in raw:
+                continue
+            field, value = metadata(raw)
+            key = "occup" if field == "occupation" else field
+            if cur is None or key in cur:
+                cur = {"index": len(orbitals_meta)}
+                orbitals_meta.append(cur)
+            cur[key] = value
+        cur = None
+    for mo in orbitals_meta:
+        for k, v in (("sym", ""), ("energy", 0.), ("occup", 0.), ("spin", "Alpha")):
+            mo.setdefault(k, v)
     return {
         "schema_version": 2,
         "source_path": str(p),

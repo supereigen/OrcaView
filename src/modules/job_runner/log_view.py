@@ -212,13 +212,20 @@ class LogViewMixin:
                 self._search_active=False
                 if self._closed or not isValid(self):
                     return
+                if self._managed and (not self._presented or self._active_tab!="log"):
+                    self._display_dirty=True
+                    self._log_last_len=-1
+                    return
                 if not stale() and result and not err:
+                    prior=self._log_view.verticalScrollBar().value()
                     self._log_index=result
                     self._log_rendered_mode,self._log_rendered_query=mode,query
                     self._log_appended_chars=0
                     self._log_view.setPlainText(result.text())
                     if self._chk_autoscroll.isChecked():
                         self._scroll_log_bottom()
+                    else:
+                        self._log_view.verticalScrollBar().setValue(prior)
                 if err:
                     self._log_index=None
                     self._log_last_len=-1

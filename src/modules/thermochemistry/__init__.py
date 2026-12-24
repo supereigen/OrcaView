@@ -89,7 +89,8 @@ class ThermochemistryWidget(QWidget):
 
     detailed_thermo_requested = Signal()
 
-    def __init__(self, doc: dict | None = None, parent=None):
+    def __init__(self, doc: dict | None = None, parent=None, *, recompute=None):
+        self._recompute=recompute
         super().__init__(parent)
         self._doc: dict = {}
         self._detailed_available: bool = False
@@ -128,7 +129,7 @@ class ThermochemistryWidget(QWidget):
         ctrl.addWidget(self.combo_pair, 1)
 
         lbl_t = QLabel(tr("温度 T (K)"))
-        lbl_t.setToolTip(tr("在原温度 T0 附近按 G(T) ≈ H(T0) − T·S(T0) 线性近似估算"))
+        lbl_t.setToolTip(tr("按当前温度从频率和几何重新计算。"))
         ctrl.addWidget(lbl_t)
         self.spin_temp = QDoubleSpinBox()
         self.spin_temp.setRange(1.0, 5000.0)
@@ -180,7 +181,8 @@ class ThermochemistryWidget(QWidget):
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels([tr("物理量"), tr("数值 (Eh/原始)"), tr("换算 (kcal/mol)")])
         self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.setHorizontalScrollMode(self.table.ScrollMode.ScrollPerPixel)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         lay.addWidget(self.table, 1)
 
@@ -226,6 +228,7 @@ class ThermochemistryWidget(QWidget):
     def set_freq_scale(self, scale: float) -> None:
         self._freq_scale = float(scale)
         self._refresh_summary_card()
+        self._render_rows()
 
     def on_language_changed(self) -> None:
         self._refresh_summary_card()
@@ -243,6 +246,8 @@ class ThermochemistryWidget(QWidget):
         pair = self.combo_pair.itemData(idx) if idx >= 0 else None
         if pair:
             self._doc["composite_thermochemistry"] = pair
+            if pair.get("temperature_k"):
+                self.spin_temp.setValue(pair["temperature_k"])
         else:
             self._doc.pop("composite_thermochemistry", None)
         self._render_rows()
@@ -298,9 +303,43 @@ class ThermochemistryWidget(QWidget):
         rows: list[list[str]] = []
         comp = self._doc.get("composite_thermochemistry")
         target_t = float(self.spin_temp.value())
-        freqs = self._doc.get("frequencies") or []
-        use_qrrho = self.chk_qrrho.isChecked() and getattr(self, "_has_real_freqs", False)
+        source=comp or self._doc
+        ref=comp.get("reference",comp) if comp else (self._doc.get("thermochemistry") or [{}])[-1]
+        model=ref.get("qrrho")
         cutoff_cm = float(self.spin_cutoff.value())
+        if (model is True and not self.chk_qrrho.isChecked()) or (
+            model is not True and getattr(self, "_fixed_quasi", False)
+        ):
+            from PySide6.QtCore import QSignalBlocker
+
+            with QSignalBlocker(self.chk_qrrho):
+                self.chk_qrrho.setChecked(model is True)
+        self._fixed_quasi = model is True
+        use_qrrho = self.chk_qrrho.isChecked() and not self._fixed_quasi
+        if self._fixed_quasi and ref.get("qrrho_reference_cm") is not None:
+            from PySide6.QtCore import QSignalBlocker
+
+            with QSignalBlocker(self.spin_cutoff):
+                self.spin_cutoff.setValue(ref["qrrho_reference_cm"])
+        self.chk_qrrho.setEnabled(model is not True)
+        self.spin_cutoff.setEnabled(use_qrrho)
+        self.chk_qrrho.setText(tr("已应用 ORCA qRRHO") if model is True else tr("重算 qRRHO"))
+        self.chk_qrrho.setToolTip(
+            tr("输出已含 qRRHO。可在详细窗口更换模型。")
+            if model is True
+            else tr("按当前温度从频率和几何重新计算。")
+        )
+        self._qrrho_bar.setVisible(bool(source.get("frequencies")))
+        if ref.get("temperature_k") is not None:
+            model_label = "ORCA qRRHO" if model else "RRHO" if model is False else tr("未注明")
+            rows.append([tr("原始模型"), model_label, "—"])
+            for label, key, unit in (
+                (tr("频率缩放"), "frequency_scale", ""),
+                (tr("低频截断"), "cutoff_cm", "cm⁻¹"),
+                (tr("qRRHO 参考频率"), "qrrho_reference_cm", "cm⁻¹"),
+            ):
+                if ref.get(key) is not None:
+                    rows.append([label,f"{ref[key]:g} {unit}".strip(),"—"])
 
         if comp:
             self.lbl_banner.setText(tr("热力学组合"))
@@ -324,25 +363,17 @@ class ThermochemistryWidget(QWidget):
             h_comp = comp.get("composite_enthalpy_eh")
             s_j = comp.get("entropy_j_mol_k")
             orig_t = comp.get("temperature_k")
-            if g_comp is not None and h_comp is not None and s_j is not None and orig_t is not None and abs(target_t - float(orig_t)) > 0.05:
-                g_recalc = float(h_comp) - target_t * float(s_j) / J_PER_MOL_PER_EH
-                _add_eh(tr("G({t:.2f} K) 线性近似", t=target_t), g_recalc)
-            if use_qrrho and g_comp is not None and s_j is not None:
-                ds_q, _n_m = compute_qrrho_delta_s(freqs, target_t, cutoff_cm)
-                g_q = float(g_comp) - target_t * ds_q / J_PER_MOL_PER_EH
-                _add_eh(tr("qRRHO 修正 G (ν₀={cut:.0f})", cut=cutoff_cm), g_q)
-                rows.append([tr("qRRHO 修正熵 S (ΔS {ds:+.2f})", ds=ds_q), f"{float(s_j) + ds_q:.3f} J/(mol·K)", "—"])
             _add_eh(tr("组合吉布斯自由能 G_comp"), g_comp)
             _add_eh(tr("组合焓 H_comp"), h_comp)
             _add_eh(tr("组合内能 U_comp"), comp.get("composite_u_eh"))
             _add_eh(tr("组合零点能 E_ZPE_comp"), comp.get("composite_zpe_eh"))
-            _add_eh(tr("高精度电子能 E_high"), comp.get("e_high_eh"))
-            _add_eh(tr("低精度电子能 E_low"), comp.get("e_low_eh"))
-            _add_eh(tr("自由能热校正 G_corr (低级)"), comp.get("gibbs_corr_eh"))
-            _add_eh(tr("焓热校正 H_corr (低级)"), comp.get("enthalpy_corr_eh"))
-            _add_eh(tr("零点能 ZPE (低级)"), comp.get("zpe_eh"))
+            _add_eh(tr("单点电子能"), comp.get("e_high_eh"))
+            _add_eh(tr("频率计算电子能"), comp.get("e_low_eh"))
+            _add_eh(tr("自由能校正 G_corr"), comp.get("gibbs_corr_eh"))
+            _add_eh(tr("焓校正 H_corr"), comp.get("enthalpy_corr_eh"))
+            _add_eh(tr("零点能 ZPE"), comp.get("zpe_eh"))
             if s_j is not None:
-                rows.append([tr("总熵 S (低级)"), f"{s_j:.3f} J/(mol·K)", "—"])
+                rows.append([tr("总熵 S"), f"{s_j:.3f} J/(mol·K)", "—"])
             if orig_t is not None:
                 rows.append([tr("原始计算温度 T0"), f"{orig_t:.2f} K", "—"])
         else:
@@ -367,29 +398,56 @@ class ThermochemistryWidget(QWidget):
                 _add(tr("热内能 U"), t.get("inner_energy_eh"))
                 _add(tr("总焓 H"), t.get("enthalpy_eh"))
                 _add(tr("吉布斯自由能 G"), t.get("gibbs_eh"))
-                if (t.get("enthalpy_eh") is not None and t.get("entropy_j_mol_k") is not None
-                        and t.get("temperature_k") is not None and abs(target_t - float(t["temperature_k"])) > 0.05):
-                    g_re = float(t["enthalpy_eh"]) - target_t * float(t["entropy_j_mol_k"]) / J_PER_MOL_PER_EH
-                    _add(tr("G({t:.2f} K) 线性近似", t=target_t), g_re)
-                if use_qrrho and t.get("gibbs_eh") is not None and t.get("entropy_j_mol_k") is not None:
-                    ref_t_q = float(t.get("temperature_k") or target_t)
-                    ds_q, _n_m = compute_qrrho_delta_s(freqs, ref_t_q, cutoff_cm)
-                    g_q = float(t["gibbs_eh"]) - ref_t_q * ds_q / J_PER_MOL_PER_EH
-                    _add(tr("qRRHO 修正 G (ν₀={cut:.0f})", cut=cutoff_cm), g_q)
-                    rows.append([
-                        tr("qRRHO 修正熵 S (ΔS {ds:+.2f})", ds=ds_q),
-                        f"{float(t['entropy_j_mol_k']) + ds_q:.3f} J/(mol·K)",
-                        "—",
-                    ])
                 _add(tr("自由能校正 G - E(el)"), t.get("gibbs_corr_eh"))
                 _add(tr("总熵 S"), t.get("entropy_j_mol_k"), "J/(mol·K)", False)
 
+        if comp:
+            if comp.get("pressure_atm") is not None:
+                rows.append([tr("压力 P"), f"{comp['pressure_atm']:g} atm", "—"])
+            rows.append(
+                [
+                    tr("介质 · 热校正 / 单点"),
+                    " → ".join(str(comp.get(k) or "—") for k in ("low_medium", "high_medium")),
+                    "—",
+                ]
+            )
+        changed = bool(ref.get("temperature_k") and abs(target_t - ref["temperature_k"]) > 0.005)
+        if changed or use_qrrho or abs(self._freq_scale - 1) > 1e-6:
+            values = None
+            if self._recompute:
+                try:
+                    values = self._recompute(
+                        source, ref, target_t, cutoff_cm, quasi=use_qrrho, scale=self._freq_scale
+                    )
+                except (ArithmeticError, ValueError, TypeError):
+                    values = None
+            if values:
+                name = "qRRHO" if use_qrrho or model else "RRHO"
+                for key in ("g", "h"):
+                    v = values[key]
+                    rows.append(
+                        [
+                            f"{name} · {key.upper()} ({target_t:.2f} K)",
+                            f"{v:.8f} Eh",
+                            f"{v * KCAL_PER_EH:.3f}",
+                        ]
+                    )
+                rows.append([f"{name} · S ({target_t:.2f} K)", f"{values['s']:.3f} J/(mol·K)", "—"])
+            else:
+                rows.append(
+                    [tr("qRRHO 重算") if use_qrrho else tr("温度重算"), tr("缺少重算所需数据"), "—"]
+                )
+        if ref.get("temperature_k") is not None:
+            for values in rows:
+                if ("Eh" in values[1] or "J/(mol" in values[1]) and " K)" not in values[0]:
+                    values[0] += f" ({ref['temperature_k']:.2f} K)"
         self._rows_cache = rows
         self.table.setRowCount(len(rows))
         for i, r in enumerate(rows):
             for c, txt in enumerate(r):
                 it = QTableWidgetItem(txt)
                 it.setTextAlignment(Qt.AlignCenter if c > 0 else Qt.AlignLeft | Qt.AlignVCenter)
+                it.setToolTip(txt)
                 self.table.setItem(i, c, it)
         self.btn_export.setEnabled(bool(rows))
         self.btn_copy.setEnabled(bool(rows))
@@ -404,7 +462,7 @@ class ThermochemistryWidget(QWidget):
 
     def _manual_pair(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, tr("选择高精度单点输出文件"), "", tr("ORCA 输出 (*.out *.log);;所有文件 (*)"))
+            self, tr("选择单点输出文件"), "", tr("ORCA 输出 (*.out *.log);;所有文件 (*)"))
         if not path:
             return
         from core.tasks import run_in_background
@@ -415,7 +473,7 @@ class ThermochemistryWidget(QWidget):
 
         def pair():
             other = parsing.parse_file(path, write_json=False, summary_only=True)
-            return parsing.detect_composite_pairs([snap, other], single_point_only=True)
+            return parsing.detect_composite_pairs([snap, other], single_point_only=True, explicit=True)
 
         def finished(pairs, err):
             from shiboken6 import isValid
@@ -426,7 +484,7 @@ class ThermochemistryWidget(QWidget):
                 self.set_document(original)
             else:
                 from PySide6.QtWidgets import QMessageBox
-                QMessageBox.warning(self, tr("组合计算"), str(err) if err else tr("未找到结构匹配的单点计算。"))
+                QMessageBox.warning(self, tr("组合计算"), str(err) if err else tr("请选择正常结束、构型和电子态一致的单点输出。"))
 
         run_in_background(pair, on_done=finished)
 
@@ -448,5 +506,5 @@ class ThermochemistryWidget(QWidget):
             QMessageBox.warning(self, translate("导出失败"), result.message)
 
 
-def build_widget(doc: dict | None = None, parent=None) -> ThermochemistryWidget:
-    return ThermochemistryWidget(doc, parent=parent)
+def build_widget(doc: dict | None = None, parent=None, *, recompute=None) -> ThermochemistryWidget:
+    return ThermochemistryWidget(doc, parent=parent,recompute=recompute)

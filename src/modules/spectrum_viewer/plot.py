@@ -21,15 +21,24 @@ def broaden(peaks: list[tuple[float, float]], xmin: float, xmax: float,
     if not peaks or fwhm <= 0:
         return np.zeros(n), np.zeros(n)
     xs = np.linspace(xmin, xmax, n, dtype=np.float64)
-    ys = np.zeros(n, dtype=np.float64)
+    return xs,evaluate(peaks,xs,fwhm,shape)
+
+
+def evaluate(peaks, xs, fwhm, shape, *, area=False):
+    """Evaluate line profiles at arbitrary coordinates, optionally at unit integral."""
+    xs = np.asarray(xs,dtype=float)
+    ys = np.zeros_like(xs)
     nz_peaks = [(float(x0), float(a)) for x0, a in peaks if a != 0.0]
     if not nz_peaks:
-        return xs, ys
+        return ys
     pts = np.asarray(nz_peaks, dtype=np.float64)
     x0_all = pts[:, 0]
     a_all = pts[:, 1]
     fwhm_f = float(fwhm)
-    chunk = 256
+    if area:
+        factor = (2.0*math.sqrt(math.log(2.)/math.pi) if shape=="gaussian" else 2.0/math.pi)
+        a_all = a_all * (factor/fwhm_f)
+    chunk = min(256,max(1,524288//max(1,len(xs))))
     if shape == "gaussian":
         inv_w2 = -4.0 * math.log(2.0) / (fwhm_f * fwhm_f)
         for s0 in range(0, len(x0_all), chunk):
@@ -42,7 +51,7 @@ def broaden(peaks: list[tuple[float, float]], xmin: float, xmax: float,
             s1 = min(len(x0_all), s0 + chunk)
             dx = xs[None, :] - x0_all[s0:s1, None]
             ys += np.sum((a_all[s0:s1, None] * g2_sq) / (dx * dx + g2_sq), axis=0)
-    return xs, ys
+    return ys
 
 
 def autoscale(peaks: list[tuple[float, float]], pad: float = 0.06,

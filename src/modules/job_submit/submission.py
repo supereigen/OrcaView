@@ -1,9 +1,10 @@
 """Materialize and persist validated job chains."""
+
 from __future__ import annotations
 
 import copy
 import re
-from .builder import build_geometry, build_multi_job_input, parity_ok, split_post_geometry_blocks
+from .builder import build_geometry, build_multi_job_input, possible_spin, split_post_geometry_blocks
 from .data import method_is_composite
 from .memory import save_file_job_memory
 from .templates import render_raw_template, strip_geometry_from_inp
@@ -11,14 +12,28 @@ from modules.job_submit.form_rules import _GEOM_PLACEHOLDER_RE
 
 
 class SubmissionMixin:
+    def _suggested_input(self):
+        from core.save_locations import suggest
+
+        return str(
+            suggest(
+                self.structure.get("suggested_input") or "job.inp",
+                None if self.structure.get("transient_source") else self.structure.get("source_path"),
+            )
+        )
+
+    def _input_written(self, path):
+        from core.save_locations import remember
+
+        remember(path)
+        self.inputSaved.emit(str(path))
+
     def _final_text(self) -> str:
         self._sync_active_job()
         if self._verbatim_input and self._summary_user_edited:
             return self.summary_edit.toPlainText().rstrip("\n") + "\n"
         if self._active_raw_template is not None and self._summary_user_edited:
-            return render_raw_template(
-                self.summary_edit.toPlainText(), self._jobs[0], self.structure
-            )
+            return render_raw_template(self.summary_edit.toPlainText(), self._jobs[0], self.structure)
         if len(self._jobs) <= 1:
             summary = self.summary_edit.toPlainText().rstrip("\n")
             if re.search(r"(?im)^[ \t]*(?:\*[ \t]*(?:xyzfile|xyz|int|gzmt)\b|%coords\b)", summary):
@@ -26,15 +41,17 @@ class SubmissionMixin:
             if "# <<< TEMPLATE_GEOMETRY >>>" in summary:
                 return render_raw_template(summary, self._jobs[0], self.structure)
             geom = build_geometry(self._jobs[0], self.structure)
-            if re.search(r"(?im)^\s*%compound\b",summary):
-                return "\n".join(geom)+"\n\n"+summary.rstrip()+"\n"
+            if re.search(r"(?im)^\s*%compound\b", summary):
+                return "\n".join(geom) + "\n\n" + summary.rstrip() + "\n"
             pre_s, post_s = split_post_geometry_blocks(summary)
             assembled = pre_s + "\n\n" + "\n".join(geom)
             if post_s:
                 assembled += "\n\n" + post_s
             return assembled + "\n"
         if not self._summary_user_edited:
-            return build_multi_job_input(self._jobs, self.structure, compact=self.chk_compact.isChecked())
+            return build_multi_job_input(
+                self._jobs, self.structure, compact=self.chk_compact.isChecked()
+            )
         text = self.summary_edit.toPlainText()
         replaced = False
 
@@ -58,44 +75,71 @@ class SubmissionMixin:
     def _validate_all_jobs(self, *, check_basis=True) -> bool:
         from core.i18n import tr
         from PySide6.QtWidgets import QMessageBox
+
         if getattr(self, "_echo_conflict", False):
             from PySide6.QtWidgets import QMessageBox
             from core.i18n import tr
-            QMessageBox.warning(self, tr("请核对原文"), tr("无法无损同步。请手动编辑原文，或重新同步以按表单生成。"))
+
+            QMessageBox.warning(
+                self, tr("请核对原文"), tr("无法无损同步。请手动编辑原文，或重新同步以按表单生成。")
+            )
             return False
         self._sync_active_job()
+        version = self.current_orca_version()
+        if self._summary_user_edited and getattr(self, "_preview_checked", False):
+            if not self._check_manual_text():
+                return False
+            # Only relax the version floor the user has explicitly imported.
+            # Chemistry, required blocks and element coverage are still checked.
+            from .data import orca_version_tuple
+
+            version = max(
+                [version] + [d.required for d in self.summary_edit.issues if d.required],
+                key=orca_version_tuple,
+            )
         from .method_catalog import issue
+
         if check_basis:
             for idx, cfg in enumerate(self._jobs):
-                method = cfg.get("method","")
-                from .builder import n_electrons
-                electrons = n_electrons(self.structure["symbols"],cfg.get("charge",0))
-                reason = issue(method, self.current_orca_version(), dict(cfg,total_electrons=electrons))
-                if method=="WB97M(2)" and len(self._jobs)>1:
+                method = cfg.get("method", "")
+                from .builder import active_electrons
+
+                electrons = active_electrons(
+                    self.structure.get("xyz_labels") or self.structure["symbols"],
+                    cfg.get("charge", 0),
+                    cfg.get("basis") or "",
+                    cfg.get("custom_basis"),
+                )
+                reason = issue(method, version, dict(cfg, total_electrons=electrons))
+                if method == "WB97M(2)" and len(self._jobs) > 1:
                     reason = tr("请单独提交 ωB97M(2) 两步单点模板。")
                 if reason:
                     QMessageBox.warning(self, tr("计算方法"), reason)
                     self._tabs.set_current("method", emit=True)
                     return False
         from .mixed_basis import summary_error
+
         for idx, cfg in enumerate(self._jobs):
-            error = summary_error(cfg, self.structure, idx, self.current_orca_version())
+            error = summary_error(cfg, self.structure, idx, version)
             if error:
                 from PySide6.QtWidgets import QMessageBox
                 from core.i18n import tr
+
                 if idx != self._active_job_idx:
                     self._active_job_idx = idx
                     self._rebuild_job_selector()
                     self._load_job_into_controls(cfg)
                 self._tabs.set_current("method", emit=True)
-                QMessageBox.warning(self, tr("第 {n} 步 · 基组", n=idx+1), error)
+                QMessageBox.warning(self, tr("第 {n} 步 · 基组", n=idx + 1), error)
                 self.custom_button.setFocus()
                 return False
         if check_basis and self._summary_user_edited:
             from .basis_advice import input_issues
-            if problem := input_issues(self._final_text(), self.current_orca_version()):
+
+            if problem := input_issues(self._final_text(), version):
                 from PySide6.QtWidgets import QMessageBox
                 from core.i18n import tr
+
                 step, detail = problem
                 self._tabs.set_current("method", emit=True)
                 QMessageBox.warning(self, tr("第 {n} 步 · 方法与基组", n=step), detail)
@@ -104,15 +148,26 @@ class SubmissionMixin:
             check_basis = False
         for idx, cfg in enumerate(self._jobs):
             from .keyword_parameters import inline_parameters
+
             if not inline_parameters(cfg.get("extra_keywords") or "")[2]:
                 from PySide6.QtWidgets import QMessageBox
                 from core.i18n import tr
+
                 self._tabs.set_current("resources", emit=True)
-                QMessageBox.warning(self, tr("附加关键词"), tr("第 {n} 步的关键词参数无效，请检查各分量。", n=idx + 1))
+                QMessageBox.warning(
+                    self, tr("附加关键词"), tr("第 {n} 步的关键词参数无效，请检查各分量。", n=idx + 1)
+                )
                 return False
             q = int(cfg.get("charge") or 0)
             m = int(cfg.get("mult") or 1)
-            if not parity_ok(self.structure["symbols"], q, m):
+            _, possible = possible_spin(
+                self.structure.get("xyz_labels") or self.structure["symbols"],
+                q,
+                m,
+                cfg.get("basis") or "",
+                cfg.get("custom_basis"),
+            )
+            if not possible:
                 if idx != self._active_job_idx:
                     self._active_job_idx = idx
                     self._rebuild_job_selector()
@@ -122,18 +177,20 @@ class SubmissionMixin:
             basis = cfg.get("basis") or ""
             if check_basis and basis and not method_is_composite(str(cfg.get("method") or "")):
                 from .basis_advice import effective, explanation, issues
+
                 groups = effective(self.structure["symbols"], cfg.get("custom_basis"))
-                errors, _ = issues(basis, groups, self.current_orca_version())
+                errors, _ = issues(basis, groups, version)
                 if errors:
                     from PySide6.QtWidgets import QMessageBox
                     from core.i18n import tr
+
                     if idx != self._active_job_idx:
                         self._active_job_idx = idx
                         self._rebuild_job_selector()
                         self._load_job_into_controls(cfg)
                     self._tabs.set_current("method", emit=True)
                     self._validate_basis_covers()
-                    QMessageBox.warning(self, tr("第 {n} 步 · 基组", n=idx+1), explanation(errors))
+                    QMessageBox.warning(self, tr("第 {n} 步 · 基组", n=idx + 1), explanation(errors))
                     self.basis_combo.setFocus()
                     return False
         return True
@@ -151,7 +208,8 @@ class SubmissionMixin:
             "summary_user_edited": bool(self._summary_user_edited),
             "raw_summary": (
                 strip_geometry_from_inp(self.summary_edit.toPlainText())
-                if self._summary_user_edited else ""
+                if self._summary_user_edited
+                else ""
             ),
         }
 
@@ -164,9 +222,18 @@ class SubmissionMixin:
         targets: list[str] = []
         if self._memory_source_path:
             targets.append(self._memory_source_path)
-        for p in (extra_paths or ()):
+        for p in extra_paths or ():
             if p:
                 targets.append(p)
-        for p in targets:
-            save_file_job_memory(p, state, store_path=self._memory_store_path)
+        store = self._memory_store_path
+
+        def persist():
+            for p in dict.fromkeys(targets):
+                save_file_job_memory(p, state, store_path=store)
+
+        progress = getattr(self, "_launch_progress", None)
+        if progress:
+            progress.run(persist)
+        else:
+            persist()
         return state

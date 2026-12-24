@@ -130,32 +130,8 @@ def _parse_cartesian_block(block: str, bohr: bool = False) -> Structure:
 
 # ── .molden [Atoms] ───────────────────────────────────────────────────
 def read_molden_atoms(text: str) -> Structure:
-    """解析 .molden 的 [Atoms] 块。单位缺省 Å；AU/Bohr 自动换算。"""
-    m = re.search(r"\[Atoms\]\s*([^\n]*)", text, re.I)
-    if not m:
-        raise ValueError("molden 文件中没有 [Atoms] 块")
-    unit_line = m.group(1).strip().lower()
-    bohr = "bohr" in unit_line or unit_line == "au"
-    factor = BOHR_TO_ANGSTROM if bohr else 1.0
-
-    tail = text[m.end():]
-    tail = re.split(r"\[", tail, maxsplit=1)[0]  # 到下一个 [区块 为止
-    atoms: list[Atom] = []
-    for line in tail.splitlines():
-        parts = line.split()
-        if len(parts) < 4:
-            continue
-        if not _is_element_token(parts[0]):
-            continue
-        try:
-            x, y, z = (float(parts[-3].replace("D", "E").replace("d", "e")),
-                       float(parts[-2].replace("D", "E").replace("d", "e")),
-                       float(parts[-1].replace("D", "E").replace("d", "e")))
-        except ValueError:
-            continue
-        atoms.append(Atom(_norm_sym(parts[0]), x * factor, y * factor, z * factor))
-    if not atoms:
-        raise ValueError("molden [Atoms] 块中没有解析到原子")
+    from core.molden_records import read_atoms
+    atoms = [Atom(_norm_sym(a.symbol), a.x, a.y, a.z) for a in read_atoms(text)]
     return Structure(atoms)
 
 
@@ -168,6 +144,8 @@ _INP_XYZ_HEAD = re.compile(
 def read_orca_inp_meta(text: str) -> dict:
     """从 ORCA .inp 提取关键词路线、电荷与多重度（供顶栏与保存/作业提交复用）。"""
     routes: list[str] = []
+    from core.orca_coordinates import NEW_JOB
+    text = NEW_JOB.split(text, 1)[0]
     for raw in text.splitlines():
         ln = raw.split("#", 1)[0].strip()
         if ln.startswith("!"):
@@ -187,97 +165,11 @@ def read_orca_inp_meta(text: str) -> dict:
     }
 
 
-def read_orca_inp(text: str, base_dir: Path | None = None) -> Structure:
-    """解析 ORCA 输入文件（支持 `* xyz` 内联坐标块与 `* xyzfile` 外链 .xyz）。"""
-    m = _INP_XYZ_HEAD.search(text)
-    if not m:
-        raise ValueError("ORCA 输入文件中未找到 * xyz / * xyzfile 坐标块")
-    kind = m.group(1).lower()
-    if kind == "xyzfile":
-        ref = (m.group(4) or "").split("#", 1)[0].strip().strip('"').strip("'")
-        if not ref:
-            raise ValueError("* xyzfile 缺少外部坐标文件名")
-        p = Path(ref)
-        if not p.is_absolute() and base_dir is not None:
-            p = base_dir / p
-        if p.is_file():
-            return read_xyz(_read_text(p))
-        # 外链 .xyz 缺失时，尝试从同目录 output.out / *.out 补全坐标
-        if base_dir is not None:
-            candidates = [base_dir / "output.out"] + sorted(base_dir.glob("*.out"))
-            for cand in candidates:
-                if cand.is_file():
-                    try:
-                        return _read_orca_out_coords(cand)
-                    except Exception:  # noqa: BLE001
-                        continue
-        raise ValueError(f"未找到 * xyzfile 指定的坐标文件：{p}")
+def read_orca_inp(text: str, base_dir: Path | None = None, *, replacement=None) -> Structure:
+    from core.orca_coordinates import attach, read_centers
 
-    # 检查 `!` 路线行是否声明了 Bohrs
-    route_low = " ".join(
-        ln.split("#", 1)[0].lower() for ln in text.splitlines() if ln.lstrip().startswith("!")
-    )
-    bohr = bool(re.search(r"\bbohrs?\b", route_low))
-    factor = BOHR_TO_ANGSTROM if bohr else 1.0
-
-    atoms: list[Atom] = []
-    for raw in text[m.end():].splitlines():
-        ln = raw.split("#", 1)[0].strip()
-        if not ln:
-            continue
-        if ln.startswith("*"):
-            break
-        parts = ln.split()
-        if len(parts) < 4:
-            continue
-        sym_tok = re.sub(r"\(\d+\)$", "", parts[0].rstrip(":"))
-        if not _is_element_token(sym_tok):
-            continue
-        try:
-            x, y, z = (float(parts[i].replace("D", "E").replace("d", "e")) for i in (1, 2, 3))
-        except ValueError:
-            continue
-        atoms.append(Atom(_norm_sym(sym_tok), x * factor, y * factor, z * factor))
-    if not atoms:
-        raise ValueError("ORCA 输入文件 * xyz 块中没有解析到原子坐标")
-    return Structure(atoms)
-
-
-def _read_orca_out_coords(path: Path) -> Structure:
-    """从同目录 ORCA .out 提取最后一个笛卡尔坐标块（作为缺失 * xyzfile 的兜底）。"""
-    txt = _read_text(path)
-    pos = txt.rfind("CARTESIAN COORDINATES (ANGSTROEM)")
-    if pos < 0:
-        pos = txt.rfind("SADDLE POINT (ANGSTROEM)")
-    if pos < 0:
-        pos = txt.rfind("REACTANT (ANGSTROEM)")
-    if pos < 0:
-        raise ValueError("sibling .out has no cartesian coordinates")
-    atoms: list[Atom] = []
-    started = False
-    for raw in txt[pos:].splitlines()[1:]:
-        ln = raw.strip()
-        if not ln:
-            if started:
-                break
-            continue
-        if set(ln) <= {"-", "=", "*"}:
-            continue
-        parts = ln.split()
-        if len(parts) >= 4 and _is_element_token(parts[0]):
-            try:
-                x, y, z = (float(parts[k].replace("D", "E")) for k in (1, 2, 3))
-            except ValueError:
-                if started:
-                    break
-                continue
-            atoms.append(Atom(_norm_sym(parts[0]), x, y, z))
-            started = True
-        elif started:
-            break
-    if not atoms:
-        raise ValueError("sibling .out coordinate block empty")
-    return Structure(atoms)
+    centers = read_centers(text, base_dir, replacement=replacement)
+    return attach(Structure([Atom(c.symbol, *c.xyz) for c in centers]), centers)
 
 
 def read_bare_coords(text: str) -> Structure:
@@ -302,7 +194,7 @@ def read_bare_coords(text: str) -> Structure:
 # ── 统一入口 ──────────────────────────────────────────────────────────
 def load_frames(path, *, strict=False):
     """Parse structure and trajectory in one pass; reject an incomplete reload."""
-    from parsing.structure_formats import parse_structure_file
+    from parsing.structure_formats import parse_structure_file, UnsupportedElement
     p=Path(path)
     try:
         parsed=parse_structure_file(p)
@@ -317,9 +209,17 @@ def load_frames(path, *, strict=False):
                     if first and first[0].isdigit() and len(atoms)!=int(first[0]):
                         raise ValueError(tr("原子数不一致"))
             struct=Structure([Atom(_norm_sym(a["symbol"]),a["x"],a["y"],a["z"]) for a in atoms])
+            struct.input_metadata = {
+                k: parsed[k] for k in ("charge", "multiplicity") if parsed.get(k) is not None
+            }
+            struct.input_bonds = list(parsed.get("bonds") or [])
+            if any("formal_charge" in a for a in atoms):
+                struct.input_metadata["formal_charges"]=[a.get("formal_charge",0) for a in atoms]
             return struct, frames if len(frames)>1 else []
+    except UnsupportedElement:
+        raise
     except (ValueError,KeyError,IndexError):
-        if strict:
+        if strict or p.suffix.lower() in (".gjf",".com",".sdf",".mol",".mol2",".pdb",".ent"):
             raise
     return load(p), []
 
@@ -337,7 +237,7 @@ def load(path: str | Path) -> Structure:
         parsed = parse_structure_file(p)
         ats = (parsed.get("frames") or [{}])[-1].get("atoms") or []
         return Structure([Atom(_norm_sym(a["symbol"]), a["x"], a["y"], a["z"]) for a in ats])
-    if p.stat().st_size <= 5 * 1024 * 1024:
+    if p.suffix.lower()==".inp" or p.stat().st_size <= 5 * 1024 * 1024:
         return _load_text(_read_text(p), base_dir=p.parent, ext=p.suffix, name=p.name)
     return _load_large(p)
 
@@ -345,18 +245,21 @@ def load(path: str | Path) -> Structure:
 def _load_text(text: str, base_dir: Path | None = None, ext: str = "", name: str = "") -> Structure:
     if "Program Version" in text or "* O   R   C   A *" in text:
         return read_orca_geometry(text)
-    if "[Molden Format]" in text or "[Atoms]" in text:
+    if re.search(r"\[(?:molden format|atoms)\]", text, re.I):
         return read_molden_atoms(text)
     if _INP_XYZ_HEAD.search(text):
         return read_orca_inp(text, base_dir=base_dir)
-    from parsing.structure_formats import parse_structure_text
+    from parsing.structure_formats import parse_structure_text, UnsupportedElement
     try:
         parsed = parse_structure_text(text, ext=ext, name=name)
         ats = (parsed.get("frames") or [{}])[-1].get("atoms") or []
         if ats:
             return Structure([Atom(_norm_sym(a["symbol"]), a["x"], a["y"], a["z"]) for a in ats])
+    except UnsupportedElement:
+        raise
     except ValueError:
-        pass
+        if ext.lower() in (".gjf",".com",".sdf",".mol",".mol2",".pdb",".ent"):
+            raise
     try:
         return read_xyz(text)
     except ValueError:
@@ -386,7 +289,8 @@ def _load_large(p: Path) -> Structure:
                 raise ValueError("ORCA 输出中没有找到 CARTESIAN COORDINATES 几何块")
             block = mm[pos:pos + 4 * 1024 * 1024].decode(enc, errors="replace")
             return _parse_cartesian_block(block, bohr=bohr)
-        mpos = mm.find(eb("[Atoms]"))
+        mpos = next((i for marker in ("[Atoms]", "[ATOMS]", "[atoms]")
+                     if (i := mm.find(eb(marker))) >= 0), -1)
         if mpos != -1:
             chunk = mm[mpos:mpos + 2 * 1024 * 1024].decode(enc, errors="replace")
             return read_molden_atoms(chunk)

@@ -70,7 +70,10 @@ _GUIDE_TABS_ZH: tuple[tuple[str, str], ...] = (
     ("光谱与分析", """
 <h3>光谱绘图、振动与对称性分析</h3>
 <ul>
-  <li><b>全谱种支持</b>：IR（吸光度 / 透过率 %T）、Raman、UV-Vis、ECD、VCD、1D/2D NMR、荧光、XPS、XAS。</li>
+  <li><b>全谱种支持</b>：IR（吸光度 / 透过率 %T）、Raman、UV-Vis、ECD、VCD、1D/2D NMR、荧光、磷光、XPS、XAS。</li>
+  <li>双击结果栏的小谱图或点「查看光谱」进入完整窗口。红外谱从振动页进入。</li>
+  <li><b>ESD</b> 从输出文件读取速率和离散峰。将配套的 .spectrum 或 .spectrum.rootN 放在同一目录，或在光谱窗口手选文件。连续谱使用原始采样值，可切换总谱、FC、HT 和横轴单位。切换单位仅换算横坐标。速率不能还原谱形。</li>
+  <li>磷光需核对基态结构、GSHessian、TSHessian、IRoot、SOC 和不含零点能校正的 DELE。只有三个不同子能级与同一个跃迁对应时才给出等权平均速率。</li>
   <li><b>出版级绘图样式</b>：可定制坐标轴范围、轴反转、线宽、配色、刻度、网格线与峰标注，支持真矢量 PDF / SVG 及 PNG / TIFF / BMP / JPG / CSV / TXT 导出。</li>
   <li><b>振动分析</b>中拖动偏移条会停止播放。点「设定偏移」保留，设为零移除。独立振动以平衡结构为中心，叠加偏移以已设定结构为中心。保存与转到输入文件只使用已设定的偏移。</li>
   <li><b>电荷与对称性</b>：支持 NBO / Hirshfeld / Mulliken / Löwdin / MBIS 电荷原子与化学键同步着色、缩放自适应数值标注及点群对称化。</li>
@@ -118,6 +121,15 @@ _GUIDE_TABS_EN: tuple[tuple[str, str], ...] = (
   <li>Use <b>E</b> to choose an element and <b>F</b> for fragments. Click a heavy atom to replace it or a terminal hydrogen to extend the bond. Pin up to 20 elements with the plus icon. Drag the fragment library by its title. Click a selected card again to confirm.</li>
   <li>The hydrogen tool adds one H to the chosen atom. Press <b>H</b> to complete missing hydrogens. For bond lengths, angles and dihedrals, select the atoms and press <b>Enter</b>. Choose Apply to keep the preview or Esc to cancel it.</li>
   <li><b>Undo / Redo</b>: Full history stack via <code>Ctrl+Z</code> / <code>Ctrl+Y</code>.</li>
+</ul>
+"""),
+    ("Spectra", """
+<h3>Spectra and ESD</h3>
+<ul>
+  <li>Double-click a preview or choose <b>View spectrum</b> to open the full plot. Open IR from Vibrations.</li>
+  <li>The output can contain rates and discrete peaks. To see a sampled absorption or emission curve, keep the .spectrum or .spectrum.rootN file beside the output or choose it in the spectrum window. Rates alone do not determine a line shape.</li>
+  <li>Choose Total, FC or HT when available. Changing the horizontal unit preserves sampled intensities. Use Full range to include the long wavelength tail.</li>
+  <li>For phosphorescence, check the ground-state coordinates, both Hessians, IRoot, SOC and the adiabatic DELE without a zero-point correction. An equal-weight rate requires three distinct matching sublevels.</li>
 </ul>
 """),
     ("Orbitals & Export", """

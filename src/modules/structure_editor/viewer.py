@@ -1321,6 +1321,9 @@ class ViewerCanvas(
         if (native.isVisible() and not native.rect().contains(pt)) or native.childAt(pt) is not None:
             return True
         screen = native.mapToGlobal(pt)
+        hit = getattr(self,"overlay_hit_test",None)
+        if hit is not None and hit(screen):
+            return True
         popup = QApplication.activePopupWidget()
         if popup is not None:
             return True  # Dismissing a popup cannot insert an atom.
@@ -1795,6 +1798,8 @@ class ViewerCanvas(
         self._press_alt = False
 
     def _on_wheel(self, event):
+        if getattr(event,"pos",None) is not None and self._over_panel(event.pos):
+            return
         if (getattr(self, "_gimbal_drag", None)
                 or getattr(self, "_frag_state", None)
                 or getattr(self, "_gimbal_popover", None) is not None):
@@ -2241,10 +2246,9 @@ class ViewerCanvas(
         shift = world_pos - fc
 
         def do_place():
-            new_idx = self.struct.merge(frag, offset=tuple(map(float, shift)), infer_cross_bonds=False)
-            self._selected = new_idx
+            self.struct.merge(frag, offset=tuple(map(float, shift)), infer_cross_bonds=False)
 
-        self._mutate(tr("已放置 {name}", name=name), do_place, keep_selection=True, recenter=False)
+        self._mutate(tr("已放置 {name}", name=name), do_place, recenter=False)
         if was_empty:
             self._fit_camera()
 

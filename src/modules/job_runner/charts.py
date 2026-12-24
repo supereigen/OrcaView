@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from core import ui_tokens as T
 from core.i18n import tr
-from .parser import KCAL
+from .units import ENERGY, SYMBOL, difference, fmt, ratio
 
 # 极简出版级单色墨阶色板（纯炭墨为主，仅以鼠尾草绿标示收敛 YES、学术正红标示未收敛 NO）
 COL_INK = T.CHART_INK
@@ -69,7 +69,12 @@ def make_nav_icon(name: str, color: str = T.TEXT_MUTED, size: int = 15) -> QIcon
         p.drawLine(QPointF(3.5, 19.5), QPointF(20.5, 19.5))
         p.setBrush(ink)
         p.drawEllipse(QPointF(19.5, 17.8), 1.6, 1.6)
-    elif name == "scf":
+    elif name == "nmr":
+        path = QPainterPath(QPointF(2.,19.))
+        for x,y in ((6,19),(7,14),(8,19),(11,19),(13,3),(15,19),(17,19),(18,10),(19,19),(22,19)):
+            path.lineTo(x,y)
+        p.drawPath(path)
+    elif name in ("scf","response"):
         # 阻尼振荡波形
         path = QPainterPath(QPointF(3.0, 12.0))
         for x, y in ((6.5, 5.5), (10.0, 17.5), (13.5, 8.5), (17.0, 14.5), (21.0, 12.0)):
@@ -168,6 +173,13 @@ def make_nav_icon(name: str, color: str = T.TEXT_MUTED, size: int = 15) -> QIcon
         p.drawLine(QPointF(7.0, 19.0), QPointF(7.0, 9.0))
         p.drawLine(QPointF(12.0, 19.0), QPointF(12.0, 5.0))
         p.drawLine(QPointF(17.0, 19.0), QPointF(17.0, 12.0))
+    elif name == "esd":
+        path = QPainterPath(QPointF(2, 18))
+        path.cubicTo(6, 18, 6, 7, 9, 7)
+        path.cubicTo(12, 7, 11, 16, 14, 16)
+        path.cubicTo(17, 16, 17, 3, 19, 3)
+        path.quadTo(20, 3, 22, 18)
+        p.drawPath(path)
     elif name == "tddft":
         # 电子激发能阶跃迁箭线
         p.drawLine(QPointF(4.0, 18.5), QPointF(20.0, 18.5))
@@ -401,8 +413,8 @@ class _CanvasChart(QWidget):
 
     @staticmethod
     def _fmt_y2_tick(v: float, step: float) -> str:
-        if abs(v) >= 1024.0:
-            return f"{v / 1024.0:.1f}G"
+        if abs(v) >= 1.e5:
+            return f"{v:.2e}"
         if step < 1.0:
             return f"{v:.1f}"
         return f"{v:.0f}"
@@ -1087,243 +1099,209 @@ class _CanvasChart(QWidget):
 
 
 class EnergyPlot(_CanvasChart):
-    """总能量演化曲线（与主界面优化曲线风格完全一致：|E - E(last)| kcal/mol 对数坐标，支持 Eh 切换）。"""
+    """Raw E, signed differences and a separately selectable magnitude plot."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.energies: list[float] = []
-        self._cycles: list[int] = []
+        self.energies = []
+        self._cycles = []
         self._unit = "kcal"
-        self._y_mode = "log_sci"
-        self._x_integer = True
-        self._selectable = True
-        self._opt_box_style = True
+        self._reference = "magnitude"
+        self._log = True
+        self._x_integer = self._selectable = self._opt_box_style = True
         self._empty_msg = tr("等待能量数据…")
-        self._log_floor = 1e-6
+        self.final_steps = set()
+        self._values = []
 
-    def set_unit(self, unit: str) -> None:
-        if unit in ("kcal", "eh") and unit != self._unit:
-            self._unit = unit
-            self._y_mode = "log_sci" if unit == "kcal" else "linear"
+    def configure(self, unit, reference, log):
+        if (unit, reference, log) != (self._unit, self._reference, self._log):
             self._zoomed = False
-            self._redraw()
-
-    def update_energies(self, energies: list[float], cycles: list[int] | None = None) -> None:
-        self.energies = list(energies or [])
-        if cycles and len(cycles) == len(self.energies):
-            self._cycles = [int(c) for c in cycles]
-        else:
-            self._cycles = list(range(1, len(self.energies) + 1))
+        self._unit, self._reference, self._log = unit, reference, log
         self._redraw()
 
-    def _ys(self) -> list[float]:
-        if not self.energies:
-            return []
-        arr = np.asarray(self.energies, dtype=float)
-        if self._unit == "kcal":
-            e_last = float(arr[-1])
-            abs_rel = np.abs(arr - e_last) * KCAL
-            pos = abs_rel[abs_rel > 0]
-            self._log_floor = float(pos.min() / 4.0) if len(pos) else 1e-6
-            shown = np.where(abs_rel > 0, abs_rel, self._log_floor)
-            return np.log10(shown).tolist()
-        return arr.tolist()
+    def set_unit(self, unit):
+        if unit in ENERGY:
+            self.configure(unit, self._reference, self._log)
 
-    def _redraw(self) -> None:
-        self._zero_end_pt = None
-        if not self.energies:
-            self._series = []
-            self._highlight_pt = None
-            self._y_fixed = None
-            self._compute_bounds()
-            self.update()
-            return
-        xs = [float(c) for c in self._cycles]
-        ys = self._ys()
-        if self._unit == "kcal":
-            pcols = [T.ACCENT for _ in xs]
-            self._series = [
-                _LineSeries(
-                    tr("能量"), xs, ys, T.ACCENT,
-                    width=1.65, fill=False, markers=True, point_colors=pcols,
-                )
-            ]
-            y_lo = min(ys) - 0.35
-            y_hi = max(ys) + 0.35
-            if y_hi - y_lo < 0.8:
-                y_lo, y_hi = y_lo - 0.5, y_hi + 0.5
-            self._y_fixed = (y_lo, y_hi)
-            self._highlight_pt = None
-            self._zero_end_pt = (xs[-1], ys[-1])
-        else:
-            self._series = [
-                _LineSeries(
-                    tr("能量"), xs, ys, T.ACCENT,
-                    width=1.65, fill=False, markers=True, point_colors=[T.ACCENT for _ in xs],
-                )
-            ]
-            self._y_fixed = None
-            min_i = int(np.argmin(self.energies))
-            self._highlight_pt = (xs[min_i], ys[min_i], T.ACCENT)
+    def update_energies(self, energies, cycles=None):
+        self.energies = list(energies or [])
+        self._cycles = ([int(i) for i in cycles] if cycles and len(cycles) == len(self.energies)
+                        else list(range(1, len(self.energies)+1)))
+        self._redraw()
+
+    def _redraw(self):
+        self._series, self._values, self._zero_end_pt = [], [], None
+        self._highlight_pt = self._y_fixed = None
+        self._y_mode = "linear"
+        if self.energies:
+            arr = np.asarray(self.energies)
+            ref = {"first": arr[0], "min": arr.min(), "absolute": 0.}.get(self._reference, arr[-1])
+            change = (arr-ref)*ENERGY[self._unit]
+            if self._reference == "magnitude":
+                change = np.abs(change)
+            self._values = change.tolist()
+            xs = list(map(float,self._cycles))
+            if self._log and np.min(change) >= 0:
+                self._y_mode = "log_sci"
+                pos = change[change > 0]
+                floor = max(1.e-300, float(pos.min())/4) if pos.size else 1.e-6
+                ys = np.log10(np.where(change > 0,change,floor)).tolist()
+                if 0. in self._values:
+                    idx = self._values.index(0.)
+                    self._zero_end_pt = (xs[idx],ys[idx])
+                self._y_fixed = (min(ys)-.45, max(ys)+.45)
+            else:
+                ys = self._values
+            colors = [COL_EMERALD if c in self.final_steps else T.ACCENT for c in self._cycles]
+            self._series = [_LineSeries(tr("能量"),xs,ys,T.ACCENT,width=1.65,markers=True,
+                                        point_colors=colors)]
         self._compute_bounds()
         self.update()
 
-    def _nearest_selectable_step(self, x: float) -> int | None:
-        if not self._cycles:
-            return None
-        return min(self._cycles, key=lambda c: abs(c - x))
+    def _ys(self):
+        return self._series[0].ys if self._series else []
 
-    def value_at_step(self, step: int) -> tuple[float, float | None] | None:
-        if not self.energies:
-            return None
-        try:
-            idx = self._cycles.index(int(step))
-        except ValueError:
-            return None
-        e = self.energies[idx]
-        de_kcal = (e - self.energies[idx - 1]) * KCAL if idx > 0 else None
-        return e, de_kcal
+    def _nearest_selectable_step(self, x):
+        return min(self._cycles,key=lambda c:abs(c-x),default=None)
 
-    def _selected_callout(self) -> tuple[float, float, str, str] | None:
-        if self._selected_x is None or not self.energies:
+    def value_at_step(self, step):
+        if step not in self._cycles:
             return None
-        step = int(round(self._selected_x))
-        try:
-            idx = self._cycles.index(step)
-        except ValueError:
-            return None
-        ys = self._ys()
-        if self._unit == "kcal":
-            de_last = abs(self.energies[idx] - self.energies[-1]) * KCAL
-            txt = f"#{step}  {de_last:.2g} kcal/mol"
-        else:
-            txt = f"#{step}  {self.energies[idx]:.6f} Eh"
-        return float(step), ys[idx], txt, T.ACCENT
+        i = self._cycles.index(step)
+        e = self.energies[i]
+        return e, difference(e,self.energies[i-1],self._unit) if i else None
 
-    def _on_hover(self, x: float, y: float) -> None:
-        if not self.energies:
+    def label(self, step):
+        return tr("最终求能") if step in self.final_steps else f"#{step}"
+
+    def _selected_callout(self):
+        if self._selected_x is None or self._selected_x not in self._cycles:
+            return None
+        step = int(self._selected_x)
+        i = self._cycles.index(step)
+        label = f"{self.label(step)}  {fmt(self._values[i], 6)} {SYMBOL[self._unit]}"
+        return float(step), self._ys()[i], label, T.ACCENT
+
+    def _on_hover(self, x, y):
+        step = self._nearest_selectable_step(x)
+        if step is None:
             return
-        best_i = min(range(len(self._cycles)), key=lambda i: abs(self._cycles[i] - x))
-        cyc = self._cycles[best_i]
-        self._hover_x = float(cyc)
-        e = self.energies[best_i]
-        de_s = (tr(" · 较上步 {de:+.3f} kcal/mol", de=(e - self.energies[best_i - 1]) * KCAL)
-                if best_i > 0 else "")
-        self.hoverReadout.emit(f"Cycle {cyc} · E = {e:.8f} Eh{de_s}" + tr("（点击锁定此步）"))
+        i = self._cycles.index(step)
+        self._hover_x = float(step)
+        e, de = self.value_at_step(step)
+        unit = SYMBOL[self._unit]
+        line = f"{self.label(step)} · E = {e:.9f} Eh · {self.ordinate()} = {fmt(self._values[i],6)} {unit}"
+        if de is not None:
+            line += f" · {tr('相邻步')} ΔE = {fmt(de,5,signed=True)} {unit}"
+        self.hoverReadout.emit(line)
+
+    def ordinate(self):
+        return {"magnitude": "|E−Eₙ|", "absolute": "E", "min": "E−Eₘᵢₙ",
+                "first": "E−E₁", "last": "E−Eₙ"}[self._reference]
 
 
 class OptMetricPlot(_CanvasChart):
-    """单项几何优化收敛指标对数曲线（与主界面优化曲线完全一致：value / threshold log + 10⁰ 琥珀阈值线 + 绿/红达标点）。"""
-
-    def __init__(self, metric_key: str, display_name: str, color: str = COL_INDIGO, parent=None):
+    """The printed value, its tolerance and the dimensionless quotient stay separate."""
+    def __init__(self, metric_key, display_name, color=COL_INDIGO, parent=None):
         super().__init__(parent)
-        self.metric_key = metric_key
-        self.display_name = display_name
-        self._color = color
-        self._y_mode = "log_sci"
-        self._x_integer = True
-        self._selectable = True
-        self._opt_box_style = True
-        self._empty_msg = tr("等待 {name}…", name=display_name)
-        self._pts: list[tuple[int, float, float, bool]] = []
-        self._ratio_floor = 1e-4
+        self.metric_key, self.display_name, self._color = metric_key, display_name, color
+        self._x_integer = self._selectable = self._opt_box_style = True
+        self._empty_msg = tr("等待 {name}…",name=display_name)
+        self._pts, self._display, self._plot_y = [], {}, {}
+        self._unit, self._factor, self._log, self._ratio = "a.u.", 1., True, True
 
-    def update_cycles(self, cycles: list[dict]) -> dict | None:
-        pts: list[tuple[int, float, float, bool]] = []
-        latest_info = None
-        for c in cycles or []:
-            info = (c.get("criteria") or {}).get(self.metric_key)
-            if info and info.get("value") is not None and info.get("tol") is not None:
-                pts.append((
-                    int(c["cycle"]),
-                    float(info["value"]),
-                    float(info["tol"]),
-                    bool(info.get("converged")),
-                ))
-                latest_info = info
-        self._pts = pts
-        self._series = []
-        self._hlines = []
-        self._hband = None
-        self._y_fixed = None
-        self._corner_note = None
+    def configure(self, unit, log, ratio_mode, cartesian):
+        self._unit = SYMBOL[unit] if self.metric_key == "energy_change" else (
+            ("Eh/Bohr" if "grad" in self.metric_key else "Bohr") if cartesian else "a.u.")
+        self._factor = ENERGY[unit] if self.metric_key == "energy_change" else 1.
+        if (log, ratio_mode) != (self._log, self._ratio):
+            self._zoomed = False
+        self._log, self._ratio = log, ratio_mode
 
-        if pts:
-            xs = [float(p[0]) for p in pts]
-            ratios = [
-                abs(p[1]) / abs(p[2]) if (p[2] and p[2] != 0) else 0.0
-                for p in pts
-            ]
-            pos = [rv for rv in ratios if rv > 0]
-            self._ratio_floor = max(1e-6, (min(pos) / 4.0) if pos else 1e-3)
-            ys = [math.log10(rv if rv > 0 else self._ratio_floor) for rv in ratios]
-            pcols = [COL_EMERALD if p[3] else COL_ROSE for p in pts]
-
-            y_lo = min(min(ys), 0.0) - 0.35
-            y_hi = max(max(ys), 0.0) + 0.35
-            if y_hi - y_lo < 0.8:
-                y_lo, y_hi = y_lo - 0.4, y_hi + 0.4
-            self._y_fixed = (y_lo, y_hi)
-            # 10⁰ = 1.0 琥珀金色虚线收敛阈值线（与主界面完全一致）
-            self._hlines = [(0.0, T.WARNING, "", True)]
-            self._series = [
-                _LineSeries(
-                    self.display_name, xs, ys, T.TEXT_2,
-                    width=1.45, markers=True, point_colors=pcols,
-                )
-            ]
-            last_v, last_t = pts[-1][1], pts[-1][2]
-            last_r = ratios[-1]
-            self._corner_note = (
-                f"last: {last_v:.2e} / {last_t:.2e}",
-                f"ratio {last_r:.3g}",
-            )
-
+    def update_cycles(self, cycles):
+        self._pts, self._display, self._plot_y = [], {}, {}
+        latest = None
+        for row in cycles or []:
+            info = (row.get("criteria") or {}).get(self.metric_key)
+            if not info or info.get("value") is None:
+                continue
+            val = float(info["value"]) * self._factor
+            tol = info.get("tol")
+            tol = float(tol)*self._factor if tol is not None and tol > 0 and math.isfinite(tol) else None
+            q = ratio(val,tol)
+            passed = info.get("converged") if q is not None else None
+            cycle = int(row["cycle"])
+            self._pts.append((cycle,val,tol,passed))
+            if not self._ratio or q is not None:
+                self._display[cycle] = q if self._ratio else val
+            latest = info
+        self._series, self._hlines = [], []
+        self._zero_end_pt = self._hband = self._y_fixed = self._corner_note = None
+        self._y_mode = "linear"
+        if self._display:
+            values = list(self._display.values())
+            use_log = self._log and min(values) >= 0
+            if use_log:
+                self._y_mode = "log_sci"
+            floor = max(1.e-300,min((v for v in values if v>0),default=.004)/4)
+            def coordinate(v):
+                return math.log10(v if v > 0 else floor) if use_log else v
+            self._plot_y = {i:coordinate(v) for i,v in self._display.items()}
+            xs,ys,colors = [],[],[]
+            limits = []
+            for i, val, tol, ok in self._pts:
+                if i not in self._plot_y:
+                    continue
+                xs.append(float(i))
+                ys.append(self._plot_y[i])
+                if self._display[i] == 0 and use_log:
+                    self._zero_end_pt = xs[-1],ys[-1]
+                colors.append(T.TEXT_MUTED if ok is None else COL_EMERALD if ok else COL_ROSE)
+                if tol is not None:
+                    limits.append((i,coordinate(1. if self._ratio else tol)))
+            self._series = [_LineSeries(self.display_name,xs,ys,T.TEXT_2,width=1.45,
+                                        markers=True,point_colors=colors)]
+            if limits:
+                if len({v for _,v in limits}) == 1 and len(limits)==len(xs):
+                    level = limits[0][1]
+                    self._hlines = [(level,T.WARNING,"",True)]
+                    if not use_log and not self._ratio and self.metric_key=="energy_change":
+                        self._hlines.append((-level,T.WARNING,"",True))
+                else:
+                    self._series.append(_LineSeries(tr("阈值"),[i for i,_ in limits],
+                                                    [v for _,v in limits],T.WARNING,dashed=True))
+            if use_log:
+                bounds = ys + [v for _,v in limits]
+                self._y_fixed = min(bounds)-.4, max(bounds)+.4
         self._compute_bounds()
         self.update()
-        return latest_info
+        return latest
 
-    def _nearest_selectable_step(self, x: float) -> int | None:
-        if not self._pts:
+    def _nearest_selectable_step(self, x):
+        return min(self._plot_y, key=lambda i:abs(i-x), default=None)
+
+    def value_at_step(self, step):
+        return next(((v,t,ok) for i,v,t,ok in self._pts if i==step), None)
+
+    def _selected_callout(self):
+        step = self._selected_x
+        if step is None or step not in self._plot_y:
             return None
-        return min(self._pts, key=lambda p: abs(p[0] - x))[0]
+        v,t,ok = self.value_at_step(step)
+        text = (f"|v|/tol = {self._display[step]:.4g}" if self._ratio
+                else f"{fmt(v,sci=True)} {self._unit}")
+        return float(step),self._plot_y[step],text,T.TEXT_2 if ok is None else COL_EMERALD if ok else COL_ROSE
 
-    def value_at_step(self, step: int) -> tuple[float, float, bool] | None:
-        for cyc, val, tol, ok in self._pts:
-            if cyc == int(step):
-                return val, tol, ok
-        return None
-
-    def set_selected_x(self, x: float | None) -> None:
-        super().set_selected_x(x)
-
-    def _selected_callout(self) -> tuple[float, float, str, str] | None:
-        if self._selected_x is None or not self._pts:
-            return None
-        step = int(round(self._selected_x))
-        for cyc, val, tol, ok in self._pts:
-            if cyc == step:
-                ratio = abs(val) / abs(tol) if (tol and tol != 0) else 0.0
-                y_log = math.log10(ratio if ratio > 0 else self._ratio_floor)
-                tag = "✓" if ok else "×"
-                txt = f"#{cyc}  {val:.2e} {tag}"
-                return float(cyc), y_log, txt, (COL_EMERALD if ok else COL_ROSE)
-        return None
-
-    def _on_hover(self, x: float, y: float) -> None:
-        if not self._pts:
+    def _on_hover(self, x, y):
+        i = self._nearest_selectable_step(x)
+        if i is None:
             return
-        best = min(self._pts, key=lambda p: abs(p[0] - x))
-        self._hover_x = float(best[0])
-        cyc, val, tol, ok = best
-        tag = "YES" if ok else "NO"
-        self.hoverReadout.emit(
-            f"Cycle {cyc} · {self.display_name} = {val:.3e}"
-            + tr("（阈值 {tol:.2e} · {tag} · 点击锁定此步）", tol=tol, tag=tag)
-        )
-
-
-# ---------------------------------------------------------------- SCF 4 联图组件
+        self._hover_x = float(i)
+        v,t,ok = self.value_at_step(i)
+        flag = "—" if ok is None else "YES" if ok else "NO"
+        self.hoverReadout.emit(f"#{i} · {self.display_name} {fmt(v,sci=True)} {self._unit}"
+                               f" · {tr('阈值')} {fmt(t,sci=True)} {self._unit}"
+                               f" · |v|/tol {fmt(ratio(v,t),4)} · {flag}")
 
 
 class ScfSinglePlot(_CanvasChart):
@@ -1338,6 +1316,28 @@ class ScfSinglePlot(_CanvasChart):
         self._show_legend = kind in ("density", "residual")
         self._empty_msg = tr("等待 SCF 迭代…")
 
+    def _segments(self, key, label, color, dashed):
+        """Break traces on gaps and changes in solver, even if a field reappears."""
+        xs, ys = [], []
+        previous = None
+        plotted = False
+        for row in [*self._rows,None]:
+            value = row.get(key) if row else None
+            algo = row.get("algo") if row else None
+            if xs and (value is None or algo != previous):
+                self._series.append(_LineSeries(label, xs, ys, color, width=1.85,
+                                                dashed=dashed,markers=True))
+                plotted = True
+                xs, ys = [], []
+            if value is not None:
+                x = float(row["iter"])
+                xs.append(x)
+                ys.append(math.log10(abs(value)) if value else -15.)
+                if value == 0:
+                    self._zero_end_pt = x, ys[-1]
+            previous = algo
+        return plotted
+
     def update_scf(self, rows: list[dict], tols: dict[str, float] | None = None) -> None:
         self._rows = list(rows or [])
         self._series = []
@@ -1351,7 +1351,7 @@ class ScfSinglePlot(_CanvasChart):
             self.update()
             return
 
-        tmap = tols or {}
+        tmap = self._tols = tols or {}
         prev_algo = None
         for r in self._rows:
             algo = r.get("algo")
@@ -1373,12 +1373,7 @@ class ScfSinglePlot(_CanvasChart):
                 ]
                 y_lo = min(ys) - 0.35
                 y_hi = max(ys) + 0.35
-                tol_e = tmap.get("tol_e")
-                if tol_e is not None and tol_e > 0:
-                    yt = math.log10(float(tol_e))
-                    self._hlines = [(yt, T.WARNING, f"TolE {float(tol_e):.0e}", True)]
-                    y_lo = min(y_lo, yt - 0.45)
-                    y_hi = max(y_hi, yt + 0.45)
+                # TolE tests adjacent iterations, never the difference to the last row.
                 if y_hi - y_lo < 0.8:
                     y_lo, y_hi = y_lo - 0.5, y_hi + 0.5
                 self._y_fixed = (y_lo, y_hi)
@@ -1394,7 +1389,7 @@ class ScfSinglePlot(_CanvasChart):
                 self._series = [_LineSeries("|ΔE|", xs, ys, COL_INK, width=1.9, fill=False, markers=True)]
                 tol_e = tmap.get("tol_e")
                 if tol_e is not None and tol_e > 0:
-                    self._hlines = [(math.log10(float(tol_e)), T.WARNING, f"Tol {float(tol_e):.0e}", True)]
+                    self._hlines = [(math.log10(float(tol_e)), T.WARNING, f"TolE {float(tol_e):.0e} Eh", True)]
         elif self._kind == "density":
             has_rms = False
             has_max = False
@@ -1402,14 +1397,7 @@ class ScfSinglePlot(_CanvasChart):
                 ("rms_dp", "RMSDP", COL_INK, False),
                 ("max_dp", "MaxDP", COL_SLATE, True),
             ):
-                xs, ys = [], []
-                for r in self._rows:
-                    v = r.get(key)
-                    if v is not None and abs(v) > 0:
-                        xs.append(float(r["iter"]))
-                        ys.append(math.log10(max(1e-14, abs(v))))
-                if xs:
-                    self._series.append(_LineSeries(lbl, xs, ys, col, width=1.85, dashed=dashed, markers=True))
+                if self._segments(key,lbl,col,dashed):
                     if key == "rms_dp":
                         has_rms = True
                     else:
@@ -1429,14 +1417,7 @@ class ScfSinglePlot(_CanvasChart):
                 ("diis_err", "DIISErr", COL_INK, False),
                 ("max_grad", "MaxGrad", COL_INK_SOFT, True),
             ):
-                xs, ys = [], []
-                for r in self._rows:
-                    v = r.get(key)
-                    if v is not None and abs(v) > 0:
-                        xs.append(float(r["iter"]))
-                        ys.append(math.log10(max(1e-14, abs(v))))
-                if xs:
-                    self._series.append(_LineSeries(lbl, xs, ys, col, width=1.85, dashed=dashed, markers=True))
+                if self._segments(key,lbl,col,dashed):
                     if key == "diis_err":
                         has_diis = True
                     else:
@@ -1462,14 +1443,21 @@ class ScfSinglePlot(_CanvasChart):
         best = min(self._rows, key=lambda r: abs(r["iter"] - x))
         self._hover_x = float(best["iter"])
         parts = [f"Iter {best['iter']} ({best.get('algo', 'SCF')})", f"E = {best['energy']:.7f} Eh"]
-        if best.get("delta_e") is not None:
-            parts.append(f"ΔE = {best['delta_e']:.2e}")
-        if best.get("rms_dp") is not None:
-            parts.append(f"RMSDP = {best['rms_dp']:.2e}")
-        if best.get("diis_err") is not None:
-            parts.append(f"DIISErr = {best['diis_err']:.2e}")
-        elif best.get("max_grad") is not None:
-            parts.append(f"MaxGrad = {best['max_grad']:.2e}")
+        if self._kind == "energy":
+            last = next((r["energy"] for r in reversed(self._rows) if r.get("energy") is not None),None)
+            if last is not None:
+                parts.append(f"|E−Eₙ| = {fmt(abs(best['energy']-last),sci=True)} Eh")
+        else:
+            fields = {"delta_e":[("delta_e","ΔE","tol_e"," Eh")],
+                      "density":[("rms_dp","RMSDP","tol_rms_dp",""),("max_dp","MaxDP","tol_max_dp","")],
+                      "residual":[("diis_err","DIISErr","tol_diis",""),("max_grad","MaxGrad","tol_grad","")]}
+            for key,label,tkey,unit in fields.get(self._kind,()):
+                if best.get(key) is not None:
+                    text = f"{label} = {fmt(best[key],sci=True)}{unit}"
+                    tol = self._tols.get(tkey)
+                    if tol and tol>0:
+                        text += f" · {tkey} = {tol:.2e}{unit}"
+                    parts.append(text)
         self.hoverReadout.emit(" · ".join(parts))
 
 
@@ -1483,6 +1471,7 @@ class ResourceLinePlot(_CanvasChart):
         super().__init__(parent)
         self._kind = kind
         self._mem_mode = "host_pct"
+        self.memory_kind = "RSS"
         self._disk_mode = "io"
         self._t: list[float] = []
         self._s1: list[float] = []
@@ -1523,6 +1512,7 @@ class ResourceLinePlot(_CanvasChart):
         v2: float = 0.0,
         v3: float = 0.0,
         v4: float = 0.0,
+        *, redraw: bool = True,
     ) -> None:
         self._t.append(float(t_sec))
         self._s1.append(float(v1))
@@ -1535,7 +1525,8 @@ class ResourceLinePlot(_CanvasChart):
             del self._s2[:-300]
             del self._s3[:-300]
             del self._s4[:-300]
-        self._redraw()
+        if redraw:
+            self._redraw()
 
     def _redraw(self) -> None:
         self._series = []
@@ -1559,20 +1550,18 @@ class ResourceLinePlot(_CanvasChart):
             self._show_legend = True
             self._series = [
                 _LineSeries(tr("整机占用 %"), self._t, self._s1, COL_SLATE, width=1.65, dashed=True, markers=False, y_axis=1),
-                _LineSeries(tr("ORCA 占用 MB"), self._t, self._s2, COL_INK, width=1.9, fill=True, markers=False, y_axis=2),
+                _LineSeries(tr("ORCA 占用 MiB"), self._t, self._s2, COL_INK, width=1.9, fill=True, markers=False, y_axis=2),
             ]
             self._y_fixed = (0.0, 102.0)
             ymax = max(self._s2 or [10.0]) * 1.25 + 5.0
-            if self._budget_mb and max(self._s2 or [0.0]) > self._budget_mb * 0.15:
-                ymax = max(ymax, self._budget_mb * 1.12)
             self._y2_fixed = (0.0, max(16.0, ymax))
         elif self._kind == "disk_io":
             self._show_legend = True
             self._series = [
-                _LineSeries(tr("读速 MB/s"), self._t, self._s1, T.ACCENT, width=1.9, fill=True, markers=False, y_axis=1),
-                _LineSeries(tr("写速 MB/s"), self._t, self._s2, COL_TOL_NO, width=1.9, markers=False, y_axis=1),
-                _LineSeries(tr("累计读 MB"), self._t, self._s3, COL_EMERALD, width=1.8, dashed=True, markers=False, y_axis=2),
-                _LineSeries(tr("累计写 MB"), self._t, self._s4, T.WARNING, width=1.8, dashed=True, markers=False, y_axis=2),
+                _LineSeries(tr("读速 MiB/s"), self._t, self._s1, T.ACCENT, width=1.9, fill=True, markers=False, y_axis=1),
+                _LineSeries(tr("写速 MiB/s"), self._t, self._s2, COL_TOL_NO, width=1.9, markers=False, y_axis=1),
+                _LineSeries(tr("累计读 MiB"), self._t, self._s3, COL_EMERALD, width=1.8, dashed=True, markers=False, y_axis=2),
+                _LineSeries(tr("累计写 MiB"), self._t, self._s4, T.WARNING, width=1.8, dashed=True, markers=False, y_axis=2),
             ]
             peak_rate = max(max(self._s1 or [0.0]), max(self._s2 or [0.0]))
             peak_tot = max(max(self._s3 or [0.0]), max(self._s4 or [0.0]))
@@ -1581,11 +1570,14 @@ class ResourceLinePlot(_CanvasChart):
         else:
             self._show_legend = False
             self._series = [
-                _LineSeries(tr("暂存 MB"), self._t, self._s1, COL_INK, width=1.9, fill=True, markers=False)
+                _LineSeries(tr("暂存 MiB"), self._t, self._s1, COL_INK, width=1.9, fill=True, markers=False)
             ]
             ymax = max(self._s1 or [1.0]) * 1.25 + 1.0
             self._y_fixed = (0.0, ymax)
 
+        if getattr(self, "host_only", False):
+            self._series = self._series[:1] if self._kind in ("cpu","mem") else []
+            self._y2_fixed = None
         self._compute_bounds()
         self.update()
 
@@ -1601,24 +1593,24 @@ class ResourceLinePlot(_CanvasChart):
             )
         elif self._kind == "mem":
             self.hoverReadout.emit(
-                tr("t = {t:.0f}s · 整机内存 {v:.0f}% · ORCA 独占 {o:.1f} MB",
+                tr("t = {t:.0f}s · 整机内存 {v:.0f}% · ORCA {kind} {o:.1f} MiB",kind=self.memory_kind,
                    t=self._t[idx], v=self._s1[idx], o=self._s2[idx])
             )
         elif self._kind == "disk_io":
-            rt = f"{self._s3[idx] / 1024.0:.2f} GB" if self._s3[idx] >= 1024.0 else f"{self._s3[idx]:.1f} MB"
-            wt = f"{self._s4[idx] / 1024.0:.2f} GB" if self._s4[idx] >= 1024.0 else f"{self._s4[idx]:.1f} MB"
+            rt = f"{self._s3[idx] / 1024.0:.2f} GiB" if self._s3[idx] >= 1024.0 else f"{self._s3[idx]:.1f} MiB"
+            wt = f"{self._s4[idx] / 1024.0:.2f} GiB" if self._s4[idx] >= 1024.0 else f"{self._s4[idx]:.1f} MiB"
             self.hoverReadout.emit(
-                tr("t = {t:.0f}s · ORCA 读速 {r:.2f} MB/s · 写速 {w:.2f} MB/s · 累计读 {rt} · 累计写 {wt}").format(
+                tr("t = {t:.0f}s · ORCA 读速 {r:.2f} MiB/s · 写速 {w:.2f} MiB/s · 累计读 {rt} · 累计写 {wt}").format(
                     t=self._t[idx], r=self._s1[idx], w=self._s2[idx], rt=rt, wt=wt,
                 )
             )
         else:
-            self.hoverReadout.emit(tr("t = {t:.0f}s · 作业暂存 {v:.1f} MB",
+            self.hoverReadout.emit(tr("t = {t:.0f}s · 作业暂存 {v:.1f} MiB",
                    t=self._t[idx], v=self._s1[idx]))
 
 
 class MemoryModulePlot(_CanvasChart):
-    """ORCA 模块峰值内存柱状图（含 %maxcore 警戒线）。"""
+    """Module peak figures in the MB units printed by ORCA."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1651,13 +1643,10 @@ class MemoryModulePlot(_CanvasChart):
 
         self._x_tick_labels = {i: it["module"] for i, it in enumerate(self._items)}
         for i, it in enumerate(self._items):
-            col = COL_ROSE if (maxcore_mb and it["mb"] >= maxcore_mb * 0.85) else COL_BLUE
+            col = COL_BLUE
             self._bars.append(_BarItem(float(i), it["mb"], col, it["module"]))
 
-        max_mb = max(it["mb"] for it in self._items)
-        if maxcore_mb and maxcore_mb > 0 and max_mb >= maxcore_mb * 0.2:
-            self._hlines = [(float(maxcore_mb), COL_TOL_NO, "%maxcore", True)]
-
+        # MaxCore is a per-process budget with a different accounting scope.
         self._compute_bounds()
         self.update()
 
@@ -1697,7 +1686,7 @@ class ProfileLinePlot(_CanvasChart):
         self._val_label = "E"
 
     def set_unit(self, unit: str) -> None:
-        if unit in ("kcal", "eh") and unit != self._unit:
+        if unit in ENERGY and unit != self._unit:
             self._unit = unit
             self._zoomed = False
             self._redraw()
@@ -1729,16 +1718,17 @@ class ProfileLinePlot(_CanvasChart):
             return []
         if "raw_eh" in self._points[0] and self._points[0].get("raw_eh") is not None:
             raws = [float(pt["raw_eh"]) for pt in self._points]
-            if self._unit == "eh":
-                return raws
-            if self._ref_mode == "first":
+            if self._ref_mode == "zero":
+                ref = 0.
+            elif self._ref_mode == "first":
                 ref = raws[0]
             elif self._ref_mode == "ts":
                 ts_vals = [float(pt["raw_eh"]) for pt in self._points if pt.get("is_ts")]
                 ref = ts_vals[0] if ts_vals else raws[0]
             else:
                 ref = min(raws)
-            return [(r - ref) * KCAL for r in raws]
+            self._reference_eh = ref
+            return [difference(r, ref, self._unit) for r in raws]
         return [float(pt.get("y", 0.0)) for pt in self._points]
 
     def _redraw(self) -> None:
@@ -1809,28 +1799,32 @@ class ProfileLinePlot(_CanvasChart):
             if sid == target:
                 pt = self._points[i]
                 lbl = str(pt.get("short_lbl") or f"#{sid}")
-                if pt.get("raw_eh") is not None and self._unit == "eh":
-                    txt = f"{lbl} · {ys[i]:.5f} Eh"
-                elif pt.get("raw_eh") is not None:
-                    txt = f"{lbl} · {ys[i]:+.2f} kcal/mol"
+                if pt.get("raw_eh") is not None:
+                    txt = f"{lbl} · ΔE {self.rel_text(ys[i])}"
                 else:
-                    txt = f"{lbl} · {ys[i]:.4g}"
+                    txt = f"{lbl} · {ys[i]:.4g} {self._val_label}"
                 return self._xs[i], ys[i], txt, T.ACCENT
         return None
 
-    def _on_hover(self, x: float, y: float) -> None:
+    @property
+    def unit_text(self):
+        return SYMBOL[self._unit]
+
+    def rel_text(self, y):
+        return fmt(y, 6 if self._unit=="eh" else 4, signed=True)+" "+self.unit_text
+
+    def hover_text(self, pt, y):
+        label = " · ".join(x for x in (pt.get("label"),pt.get("detail")) if x)
+        if pt.get("raw_eh") is not None:
+            return f"{label} · E {pt['raw_eh']:.8f} Eh · ΔE {self.rel_text(y)}"
+        return pt.get("hover") or f"{label} · {self._val_label} = {y:.5g}"
+
+    def _on_hover(self, x, y):
         if not self._xs:
             return
-        bi = min(range(len(self._xs)), key=lambda i: abs(self._xs[i] - x))
+        bi = min(range(len(self._xs)),key=lambda i:abs(self._xs[i]-x))
         self._hover_x = self._xs[bi]
-        pt = self._points[bi]
-        hov = pt.get("hover")
-        if hov:
-            self.hoverReadout.emit(str(hov))
-            return
-        ys = self._compute_ys()
-        lbl = str(pt.get("label") or f"#{self._step_ids[bi]}")
-        self.hoverReadout.emit(f"{lbl} · {self._val_label} = {ys[bi]:.4g}")
+        self.hoverReadout.emit(self.hover_text(self._points[bi],self._series[0].ys[bi]))
 
 
 class ThresholdMetricPlot(_CanvasChart):
@@ -1843,6 +1837,8 @@ class ThresholdMetricPlot(_CanvasChart):
         self._x_integer = True
         self._selectable = bool(selectable)
         self._empty_msg = empty_msg or tr("等待收敛指标…")
+        self.quantity_unit = ""
+        self._values_by_step = {}
         self._items: list[dict] = []
         self._xs: list[float] = []
         self._step_ids: list[int] = []
@@ -1858,6 +1854,8 @@ class ThresholdMetricPlot(_CanvasChart):
         """series_specs 每项: name, xs, step_ids, raw_vals, tol (float|None), color (str), dashed (bool)."""
         self._series = []
         self._hlines = []
+        self._values_by_step = {}
+        self._zero_end_pt = None
         self._items = list(series_specs or [])
         self._show_legend = bool(show_legend)
         self._corner_note = corner_note
@@ -1874,8 +1872,10 @@ class ThresholdMetricPlot(_CanvasChart):
             for xv, sid, raw_v in zip(sp.get("xs", ()), sp.get("step_ids", sp.get("xs", ())), sp.get("raw_vals", ())):
                 if raw_v is None:
                     continue
-                v = max(1e-12, abs(float(raw_v)))
-                lv = math.log10(v)
+                v = abs(float(raw_v))
+                lv = math.log10(v) if v>0 else -15.
+                if v == 0:
+                    self._zero_end_pt = float(xv), lv
                 xs.append(float(xv))
                 ys.append(lv)
                 sids.append(int(sid))
@@ -1884,10 +1884,9 @@ class ThresholdMetricPlot(_CanvasChart):
                     pcols.append(COL_EMERALD if v <= float(tol) else COL_AMBER)
                 else:
                     pcols.append(str(sp.get("color") or COL_GRAPHITE))
+                self._values_by_step.setdefault(int(sid),[]).append(
+                    (float(xv),lv,float(raw_v),sp.get("short_name") or sp.get("name"),pcols[-1],tol))
             if xs:
-                if idx_s == 0:
-                    self._xs = xs
-                    self._step_ids = sids
                 self._series.append(
                     _LineSeries(
                         str(sp.get("name") or ""),
@@ -1901,6 +1900,8 @@ class ThresholdMetricPlot(_CanvasChart):
                     )
                 )
 
+        self._step_ids = sorted(self._values_by_step)
+        self._xs = [self._values_by_step[i][0][0] for i in self._step_ids]
         for y_raw, col, lbl in (hlines or []):
             if y_raw is not None and float(y_raw) > 0:
                 ly = math.log10(float(y_raw))
@@ -1925,24 +1926,24 @@ class ThresholdMetricPlot(_CanvasChart):
         if self._selected_x is None or not self._xs or not self._series:
             return None
         target = int(round(self._selected_x))
-        s0 = self._series[0]
-        for i, sid in enumerate(self._step_ids):
-            if sid == target and i < len(s0.ys):
-                pcol = s0.point_colors[i] if s0.point_colors else s0.color
-                val = 10.0 ** s0.ys[i]
-                return self._xs[i], s0.ys[i], f"#{sid} · {val:.2e}", pcol
-        return None
+        choices = self._values_by_step.get(target)
+        if not choices:
+            return None
+        x, y, value, name, color, _ = choices[0]
+        return x,y,f"#{target} · {name} {fmt(value,sci=True)} {self.quantity_unit}".rstrip(),color
 
-    def _on_hover(self, x: float, y: float) -> None:
-        if not self._xs or not self._items:
+    def _on_hover(self, x, y):
+        if not self._xs:
             return
-        bi = min(range(len(self._xs)), key=lambda i: abs(self._xs[i] - x))
+        bi = min(range(len(self._xs)), key=lambda i: abs(self._xs[i]-x))
         self._hover_x = self._xs[bi]
-        parts = [f"#{self._step_ids[bi]}"]
-        for sp in self._items:
-            vals = sp.get("raw_vals") or []
-            if bi < len(vals) and vals[bi] is not None:
-                parts.append(f"{sp.get('short_name') or sp.get('name')} = {float(vals[bi]):.2e}")
+        step = self._step_ids[bi]
+        parts = [f"#{step}"]
+        for _,_,value,name,_,tol in self._values_by_step[step]:
+            item = f"{name} = {fmt(value,sci=True)} {self.quantity_unit}".rstrip()
+            if tol is not None and tol>0:
+                item += f" · {tr('阈值')} {fmt(tol,sci=True)} {self.quantity_unit}".rstrip()
+            parts.append(item)
         self.hoverReadout.emit(" · ".join(parts))
 
 
@@ -1967,13 +1968,26 @@ class StickSpectrumPlot(_CanvasChart):
             return
         xs = [float(d["x"]) for d in self._sticks]
         span = max(xs) - min(xs)
-        self._bar_width = max(1.2, span * 0.015) if span > 0 else bar_width
+        self._bar_width = max(bar_width*.04, span * 0.012) if span > 0 else bar_width
         for d in self._sticks:
             self._bars.append(
                 _BarItem(float(d["x"]), float(d["y"]), str(d.get("color") or COL_INK))
             )
         self._compute_bounds()
         self.update()
+
+    def _nearest_selectable_step(self,x):
+        if not self._sticks:
+            return None
+        return min(self._sticks,key=lambda s:abs(s["x"]-x)).get("step")
+
+    def _selected_callout(self):
+        if self._selected_x is None:
+            return None
+        for row in self._sticks:
+            if row.get("step")==self._selected_x:
+                return row["x"],row["y"],f"{row['label']} · f={row['y']:.4g}",row["color"]
+        return None
 
     def _on_hover(self, x: float, y: float) -> None:
         if not self._sticks:

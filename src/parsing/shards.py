@@ -21,7 +21,9 @@ from typing import Any
 from core.settings import cache_dir, source_cache_key
 from core.cancellation import parsing_checkpoint
 
-CACHE_REVISION = 10
+CACHE_REVISION = 13
+MOLDEN_REVISION = 2
+OPT_FRAME_REVISION = 1
 
 
 def _write_json_atomic(path: Path, data: Any) -> None:
@@ -106,6 +108,7 @@ def write_sharded_json(doc: dict, source_path: str | Path, *,
 
 
     summary = dict(doc)
+    summary.pop("esd_curves", None)  # sidecars can be replaced without touching the OUT
     shards: dict[str, str] = {}
 
     # 1. opt / TS / IRC 分片（结构优化/过渡态/IRC 轨迹帧可能极长）
@@ -184,6 +187,10 @@ def write_sharded_json(doc: dict, source_path: str | Path, *,
         summary["md_steps"] = []
         summary["n_md_steps"] = len(md_steps)
 
+    if doc.get("file_kind") == "molden":
+        summary["molden_revision"] = MOLDEN_REVISION
+    if doc.get("is_opt") or doc.get("is_ts"):
+        summary["opt_frame_revision"] = OPT_FRAME_REVISION
     summary["shards"] = shards
     summary["cache_rev"] = CACHE_REVISION
     summary["revision"] = stamp
@@ -226,6 +233,8 @@ def read_cached_sharded_json(
     if (
         doc.get("schema_version") != schema_version
         or doc.get("cache_rev") != CACHE_REVISION
+        or (doc.get("file_kind") == "molden" and doc.get("molden_revision") != MOLDEN_REVISION)
+        or ((doc.get("is_opt") or doc.get("is_ts")) and doc.get("opt_frame_revision") != OPT_FRAME_REVISION)
         or doc.get("revision") != [source_cache_key(src), *revision]
         or doc.get("source_file") != src.name
     ):
@@ -275,6 +284,9 @@ def read_cached_sharded_json(
     doc["source_path"] = str(src)
     doc["source_file"] = src.name
     doc["json_path"] = str(main_path)
+    if doc.get("esd"):
+        from core.esd import read_companions
+        read_companions(doc, src)
     doc["_cache_hit"] = True
     return doc
 

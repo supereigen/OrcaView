@@ -1,18 +1,12 @@
 # -*- coding: utf-8 -*-
-"""orbital_viewer.molden —— 高速流式 .molden 解析器（支持百兆级大文件 + 实时进度回调）。
-
-性能优化要点（2026-11-25 根治百兆 .molden 假死）：
-- 彻底消除旧版逐行 `np.resize(arr, idx)` 造成的 O(nbf²) 百亿级内存拷贝；
-- 解析完 `[GTO]` 即获知精确 `nbf`，每条轨道预分配一次定长 `np.zeros(nbf)`，并用 C 级
-  `np.fromstring` 批量解析整块轨道系数，300 MB 文件解析提速 50× 以上；
-- 全链路支持 `progress(percent: int, stage: str)` 回调，供界面弹出确定进度条。
-"""
+"""Streaming Molden reader. The index stores validated byte ranges, never derived fields."""
 from __future__ import annotations
 
 from core.cancellation import checkpoint
 from core.i18n import tr
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,34 +17,14 @@ import numpy as np
 
 from core.settings import cache_dir, source_cache_key
 
-BOHR_TO_ANG = 0.529177210903
+from core.molden_records import (Atom, BOHR_TO_ANG, Header, MoldenError, SHELL_LETTERS,
+                                 Shell, UnsupportedShell, coefficients, metadata)
+
+_INDEX_VERSION = 7
 _MOLDEN_INDEX_CACHE_MIN_BYTES = 8 * 1024 * 1024
 
 SPHERICAL_COMPONENTS = {0: 1, 1: 3, 2: 5, 3: 7, 4: 9}
 CARTESIAN_COMPONENTS = {0: 1, 1: 3, 2: 6, 3: 10, 4: 15}
-SHELL_LETTERS = {"s": 0, "p": 1, "d": 2, "f": 3, "g": 4}
-
-
-class MoldenError(ValueError):
-    """molden 文件内容不合规 / 暂不支持时抛出（带可读原因）。"""
-
-
-@dataclass
-class Atom:
-    symbol: str
-    atomic_number: int
-    x: float
-    y: float
-    z: float
-
-
-@dataclass
-class Shell:
-    atom: int
-    l: int
-    exponents: np.ndarray
-    coeffs: np.ndarray
-    spherical: bool = True
 
 
 class Orbital:
@@ -121,6 +95,18 @@ class Molden:
     nuclear_records: list[tuple[str, str]] = field(default_factory=list, repr=False)
     _io_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
+    spherical_g: bool = False
+    coordinate_scale: float = 1.
+    fingerprint: str = ""
+    revision: tuple = ()
+    provenance: str = ""
+    evaluation_coords: np.ndarray | None = field(default=None, repr=False, compare=False)
+    center_stamp: tuple = ()
+    coefficient_step: float = 0.
+    center_fingerprint: bytes = b""
+    _prepared: dict = field(default_factory=dict, repr=False, compare=False)
+    _prepare_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
     def __post_init__(self):
         if self.source and Path(self.source).parent.name == "wave":
             from core.settings import hold_wave_files
@@ -134,7 +120,7 @@ class Molden:
     def ncomp(l: int, spherical: bool = True) -> int:
         table = SPHERICAL_COMPONENTS if spherical else CARTESIAN_COMPONENTS
         if l not in table:
-            raise MoldenError(tr("暂不支持角动量 l={l}（最高支持 f 壳）", l=l))
+            raise UnsupportedShell(tr("暂不支持 {shell} 壳，请改用 Cube。", shell=f"l={l}"))
         return table[l]
 
     @property
@@ -231,284 +217,141 @@ def _detect_encoding(path: Path) -> str:
     return "utf-8"
 
 
-def _section_name(line: str) -> str:
-    end = line.find("]")
-    return line[1:end].strip().lower() if end > 0 else ""
+def _parse_coeff_bytes(raw, nbf, enc="utf-8", field_mode=False):
+    return coefficients(raw, nbf)[0]
 
 
-class UnsupportedShell(MoldenError):
-    pass
+def _parse_coeff_block(buf, nbf, field_mode=False):
+    return _parse_coeff_bytes("\n".join(buf).encode(), nbf)
 
 
-def _shell_letter(token: str, field_mode=False) -> int:
-    t = token.strip().lower()
-    if t not in ("s", "p", "d", "f") and not (field_mode and t == "g"):
-        raise UnsupportedShell(tr("暂不支持 {shell} 壳，请改用 Cube。", shell=t[:12]))
-    return SHELL_LETTERS[t]
+def _revision(stat):
+    return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
 
 
-def _parse_coeff_block(buf: list[str], nbf: int, field_mode=False) -> np.ndarray:
-    """用 C 级 np.fromstring 一次解析整个轨道系数块（比逐行 Python float 快 20–50×）。"""
-    if not buf:
-        return np.zeros(nbf, dtype=np.float64)
-    joined = " ".join(buf)
-    if "D" in joined or "d" in joined:
-        joined = joined.replace("D", "E").replace("d", "e")
-    nums = np.fromstring(joined, sep=" ", dtype=np.float64)
-    if field_mode:
-        if nums.size != 2 * len(buf) or not np.isfinite(nums).all():
-            raise MoldenError(tr("轨道系数数目与基函数不匹配"))
-        index = nums[::2]
-        if (np.any(index < 1) or np.any(index > nbf) or np.any(index != np.floor(index))
-                or len(np.unique(index)) != len(index)):
-            raise MoldenError(tr("轨道系数数目与基函数不匹配"))
-        out = np.zeros(nbf, dtype=np.float64)
-        out[index.astype(np.intp) - 1] = nums[1::2]
-        return out
-    if nums.size >= 2 and nums.size % 2 == 0:
-        pairs = nums.reshape(-1, 2)
-        idxs = pairs[:, 0].astype(np.int64)
-        vals = pairs[:, 1]
-        max_idx = int(idxs.max()) if idxs.size else 0
-        size = max(nbf, max_idx)
-        arr = np.zeros(size, dtype=np.float32)
-        valid = (idxs >= 1) & (idxs <= size)
-        arr[idxs[valid] - 1] = vals[valid].astype(np.float32, copy=False)
-        return arr
-
-    # 兜底：存在额外列或不规则行时按行解析（预分配定长，绝不 np.resize）
-    arr = np.zeros(max(1, nbf), dtype=np.float32)
-    max_seen = 0
-    for ln in buf:
-        parts = ln.split()
-        if len(parts) >= 2:
-            try:
-                idx = int(parts[0])
-                val = float(parts[1].replace("D", "E").replace("d", "e"))
-            except ValueError:
-                continue
-            if idx > len(arr):
-                new_arr = np.zeros(max(idx, len(arr) * 2), dtype=np.float32)
-                new_arr[:len(arr)] = arr
-                arr = new_arr
-            if idx >= 1:
-                arr[idx - 1] = val
-                if idx > max_seen:
-                    max_seen = idx
-    return arr[:max(nbf, max_seen)]
-
-
-def _parse_stream(line_iter, *, field_mode=False, source: str = "", total_bytes: int = 0,
-                  progress: Callable[[int, str], None] | None = None) -> Molden:
-    """单遍流式解析：不一次性构建超大 lines 列表，内存占用低且实时上报字节进度。"""
-    molden = Molden(source=source)
-    flags: dict[str, bool] = {}
-
-    section = ""
-    atoms_scale = BOHR_TO_ANG
-    gto_atom = -1
-    gto_expect_prims = 0
-    gto_shell_l = 0
-    gto_exps: list[float] = []
-    gto_coeffs: list[float] = []
-
-    nbf_cached: int | None = None
-    cur_mo: dict | None = None
-    cur_buf: list[str] = []
-
-    saw_header = False
-    line_no = 0
-    bytes_read = 0
-    last_pct = -1
-
-    def _report(pct: int, stage: str):
-        nonlocal last_pct
-        if progress is not None and pct != last_pct:
-            last_pct = pct
-            progress(pct, stage)
-
-    def _flush_shell():
-        nonlocal gto_expect_prims
-        if gto_expect_prims:
-            raise MoldenError(tr("基组壳数据不完整。"))
-        if gto_exps:
-            spherical = (not flags.get("6D", False) if gto_shell_l == 2
-                         else not flags.get("10F", False) if gto_shell_l == 3 else True)
-            molden.shells.append(Shell(
-                atom=gto_atom, l=gto_shell_l,
-                exponents=np.array(gto_exps, dtype=np.float64),
-                coeffs=np.array(gto_coeffs, dtype=np.float64),
-                spherical=spherical,
-            ))
-        gto_exps.clear()
-        gto_coeffs.clear()
-        gto_expect_prims = 0
-
-    def _flush_mo():
-        nonlocal cur_mo, nbf_cached
-        if cur_mo is None:
-            return
-        if nbf_cached is None:
-            molden.spherical_d = not flags.get("6D", False)
-            molden.spherical_f = not flags.get("10F", False)
-            # 若 [6D]/[10F] 在 [GTO] 之后才出现，同步回写壳层标志
-            for sh in molden.shells:
-                if sh.l == 2:
-                    sh.spherical = molden.spherical_d
-                elif sh.l == 3:
-                    sh.spherical = molden.spherical_f
-            nbf_cached = molden.nbf
-        molden.complete &= bool(cur_buf) and {"energy", "spin", "occupation"} <= cur_mo.keys()
-        molden.dense &= len(cur_buf) == nbf_cached
-        coeffs = _parse_coeff_block(cur_buf, nbf_cached, field_mode)
-        cur_buf.clear()
-        molden.orbitals.append(Orbital(
-            index=len(molden.orbitals),
-            sym=cur_mo.get("sym", ""),
-            energy=cur_mo.get("energy", 0.0),
-            occupation=cur_mo.get("occupation", 0.0),
-            spin=cur_mo.get("spin", "Alpha"),
-            coeffs=coeffs,
-        ))
-        cur_mo = None
-
-    _report(3, tr("开始读取 Molden 文件…"))
-
-    for raw in line_iter:
-        if line_no % 1024 == 0:
+def _source_hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(2**20):
             checkpoint()
-        line_no += 1
-        bytes_read += len(raw) + 1
-        s = raw.strip()
-        if line_no <= 8 and s.lower().startswith("[molden format]"):
-            saw_header = True
-        if not s:
-            continue
+            digest.update(block)
+    return digest.hexdigest()
 
-        if s.startswith("["):
-            if section == "gto":
-                _flush_shell()
-            elif section == "mo":
-                _flush_mo()
-            sec = _section_name(s)
-            up = sec.upper()
-            for tag in ("5D", "6D", "7F", "10F", "9G", "15G"):
-                if up == tag or up.endswith(tag):
-                    flags[tag] = True
-            section = sec
-            if section == "atoms":
-                tail = s.split("]", 1)[1].strip().lower() if "]" in s else ""
-                atoms_scale = 1.0 if tail.startswith("ang") else BOHR_TO_ANG
-                _report(8, tr("解析分子原子坐标 [Atoms]"))
-            elif section == "gto":
-                gto_atom = -1
-                _report(12, tr("解析高斯基组 [GTO]"))
-            elif section == "mo":
-                _report(18, tr("解析分子轨道系数 [MO]"))
-            continue
 
-        if section == "title":
-            molden.title = (molden.title + " " + s).strip()
+def _read_records(records, source, total_bytes, progress, *, file=None, enc="utf-8",
+                  field_mode=False, below=3, above=3, revision=()):
+    wave = Molden(source=source)
+    header = Header(wave)
+    hasher = hashlib.sha256()
+    spans, data, meta = [], bytearray(), {}
+    offset = start = nbf = last_pct = 0
+    lazy = file is not None
+    initialized = False
+    def report(pct, message):
+        nonlocal last_pct
+        if progress and last_pct != pct:
+            progress(pct, message)
+            last_pct = pct
 
-        elif field_mode and section in ("nval", "pseudo"):
-            molden.nuclear_records.append((section, s))
-
-        elif section == "atoms":
-            parts = s.split()
-            if len(parts) >= 6:
-                try:
-                    z = int(parts[2])
-                    x = float(parts[3].replace("D", "E")) * atoms_scale
-                    y = float(parts[4].replace("D", "E")) * atoms_scale
-                    zc = float(parts[5].replace("D", "E")) * atoms_scale
-                    molden.atoms.append(Atom(symbol=parts[0], atomic_number=z, x=x, y=y, z=zc))
-                except ValueError:
-                    pass
-
-        elif section == "gto":
-            if gto_expect_prims > 0:
-                parts = s.split()
-                if len(parts) >= 2:
-                    gto_exps.append(float(parts[0].replace("D", "E").replace("d", "e")))
-                    gto_coeffs.append(float(parts[1].replace("D", "E").replace("d", "e")))
-                    gto_expect_prims -= 1
-                    if gto_expect_prims == 0:
-                        _flush_shell()
+    def finish():
+        if not meta and not data:
+            return
+        if not data or not meta:
+            raise MoldenError(tr("Molden 轨道记录不完整。"))
+        values, count = coefficients(bytes(data), nbf)
+        # Estimate the printed absolute rounding quantum at appreciable MO amplitudes.
+        if len(spans) < 8:
+            for row in data[:4096].splitlines()[:-1]:
+                fields = row.split()
+                if len(fields) != 2:
                     continue
-                _flush_shell()
-            parts = s.split()
-            if len(parts) == 2 and parts[0].isdigit() and parts[1] == "0":
-                gto_atom = int(parts[0]) - 1
+                token = fields[1].lower().replace(b"d", b"e")
+                mantissa, _, exponent = token.partition(b"e")
+                places = len(mantissa.partition(b".")[2])
+                if places >= 4 and abs(float(token)) >= .001:
+                    wave.coefficient_step = max(wave.coefficient_step, 10.**(int(exponent or 0)-places))
+        if count != nbf:
+            wave.dense = False
+        wave.complete &= {"energy", "spin", "occupation"} <= meta.keys()
+        i = len(spans)
+        spans.append((start, start + len(data), hashlib.sha256(data).hexdigest() if lazy else ""))
+        wave.orbitals.append(Orbital(i, meta.get("sym", ""), meta.get("energy", 0.),
+                                      meta.get("occupation", 0.), meta.get("spin", "Alpha"),
+                                      None if lazy else values))
+        meta.clear()
+        data.clear()
+        if progress and total_bytes:
+            report(min(86, 18 + int(68*offset/total_bytes)), tr("已读取 {n} 条轨道…", n=i+1))
+
+    report(3, tr("开始读取 Molden 文件…"))
+    for pos, record in enumerate(records):
+        if not pos % 512:
+            checkpoint()
+        begin = offset
+        offset += len(record)
+        hasher.update(record)
+        if header.section == "mo" and b"=" not in record and not record.lstrip().startswith(b"["):
+            if not data and not record.strip():
                 continue
-            shell_l = _shell_letter(parts[0], field_mode)
-            try:
-                nprim = int(parts[1])
-            except (IndexError, ValueError):
-                raise MoldenError(tr("无法读取 [GTO] 壳头")) from None
-            if gto_atom < 0:
-                raise MoldenError(tr("[GTO] 壳函数缺少原子号"))
-            gto_shell_l = shell_l
-            gto_expect_prims = nprim
-
-        elif section == "mo":
-            # 快速分支：绝大多数行是 "  123  0.001234"，首字符是数字，直接进 cur_buf！
-            c0 = s[0]
-            if "0" <= c0 <= "9":
-                if cur_mo is not None:
-                    cur_buf.append(s)
-                continue
-            low = s.lower()
-            if low.startswith("sym="):
-                _flush_mo()
-                cur_mo = {"sym": s.split("=", 1)[1].strip()}
-                if total_bytes > 0 and (len(molden.orbitals) % 16 == 0):
-                    pct = min(96, 18 + int(78 * bytes_read / total_bytes))
-                    _report(pct, tr("已读取 {n} 条轨道…", n=len(molden.orbitals)))
-            elif cur_mo is not None:
-                if low.startswith("ene="):
-                    cur_mo["energy"] = float(s.split("=", 1)[1].replace("D", "E"))
-                elif low.startswith("spin="):
-                    cur_mo["spin"] = s.split("=", 1)[1].strip()
-                elif low.startswith("occup="):
-                    cur_mo["occupation"] = float(s.split("=", 1)[1].replace("D", "E"))
-                else:
-                    cur_buf.append(s)
-
-    if section == "gto":
-        _flush_shell()
-    elif section == "mo":
-        _flush_mo()
-
-    if not saw_header:
-        raise MoldenError(tr("缺少 [Molden Format] 文件头"))
-
-    if flags.get("15G") and any(sh.l==4 for sh in molden.shells):
-        raise UnsupportedShell(tr("暂不支持 {shell} 壳，请改用 Cube。", shell="15G"))
-    molden.spherical_d = not flags.get("6D", False)
-    molden.spherical_f = not flags.get("10F", False)
-    for sh in molden.shells:
-        if sh.l == 2:
-            sh.spherical = molden.spherical_d
-        elif sh.l == 3:
-            sh.spherical = molden.spherical_f
-
-    if not molden.atoms:
-        raise MoldenError(tr("缺少 [Atoms] 原子块"))
-    if not molden.shells:
-        raise MoldenError(tr("缺少 [GTO] 基组块"))
-    if not molden.orbitals:
+            if not data:
+                start = begin
+            data.extend(record)
+            continue
+        line = record.decode(enc, errors="replace").strip().lstrip("\ufeff")
+        if not line:
+            continue
+        if line.startswith("["):
+            finish()
+            old = header.flags.copy()
+            section = header.enter(line)
+            if initialized and (header.flags != old or section in ("gto", "atoms")):
+                raise MoldenError(tr("Molden 基函数类型标记冲突。"))
+            if section == "mo" and not initialized:
+                header.finish()
+                nbf = wave.nbf
+                initialized = True
+                report(18, tr("解析分子轨道系数 [MO]"))
+            continue
+        if header.section != "mo":
+            header.add(line)
+            continue
+        key, value = metadata(line)
+        if data:
+            finish()
+        if key in meta:
+            raise MoldenError(tr("Molden 轨道记录不完整。"))
+        meta[key] = value
+    finish()
+    if not initialized:
+        header.finish()
+    if not wave.orbitals:
         raise MoldenError(tr("缺少 [MO] 轨道块"))
-    _validate(molden)
-    _report(100, tr("解析完成（{n} 原子 · {m} 轨道）", n=len(molden.atoms), m=len(molden.orbitals)))
-    return molden
+    wave.fingerprint = hasher.hexdigest()
+    wave.revision = revision
+    if lazy:
+        report(88, tr("载入前线轨道系数…"))
+        initial = _initial_mos(wave, below, above, field_mode)
+        for i, (orb, (a, b, digest)) in enumerate(zip(wave.orbitals, spans)):
+            checkpoint()
+            if i in initial:
+                file.seek(a)
+                chunk = file.read(b-a)
+                if hashlib.sha256(chunk).hexdigest() != digest:
+                    raise MoldenError(tr("波函数文件已更改，请重新载入。"))
+                orb.coeffs = _parse_coeff_bytes(chunk, nbf)
+            else:
+                orb._loader = _make_lazy_loader(Path(source), enc, a, b, nbf, wave._io_lock,
+                                                 str(i+1), field_mode, revision, digest)
+    _validate(wave)
+    report(100, tr("解析完成（{n} 原子 · {m} 轨道）", n=len(wave.atoms), m=len(wave.orbitals)))
+    return wave, spans
 
 
-def _parse_coeff_bytes(raw: bytes, nbf: int, enc: str = "utf-8", field_mode=False) -> np.ndarray:
-    if not raw:
-        return np.zeros(nbf, dtype=np.float32)
-    text = raw.decode(enc, errors="replace")
-    buf = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    return _parse_coeff_block(buf, nbf, field_mode)
+def _parse_stream(line_iter, *, field_mode=False, source="", total_bytes=0, progress=None):
+    def lines():
+        for line in line_iter:
+            yield (line.rstrip("\r\n")+"\n").encode()
+    return _read_records(lines(), source, total_bytes, progress, field_mode=field_mode)[0]
 
 
 def _make_lazy_loader(
@@ -520,6 +363,8 @@ def _make_lazy_loader(
     lock: threading.Lock,
     label: str,
     field_mode=False,
+    revision=(),
+    digest="",
 ) -> Callable[[], np.ndarray]:
     def _load() -> np.ndarray:
         with lock:
@@ -527,6 +372,9 @@ def _make_lazy_loader(
                 with open(path, "rb") as fh:
                     fh.seek(start)
                     chunk = fh.read(max(0, end - start))
+                    if (revision and _revision(path.stat()) != revision
+                            or digest and hashlib.sha256(chunk).hexdigest() != digest):
+                        raise MoldenError(tr("波函数文件已更改，请重新载入。"))
             except OSError as exc:
                 raise MoldenError(tr("无法按需读取轨道 {n}", n=label)) from None
         arr = _parse_coeff_bytes(chunk, nbf, enc, field_mode)
@@ -573,10 +421,11 @@ def _try_load_molden_index_cache(
         hdr = json.loads(idx_p.read_text(encoding="utf-8"))
         if (
             not isinstance(hdr, dict)
-            or hdr.get("v") != 3
+            or hdr.get("v") != _INDEX_VERSION
             or hdr.get("size") != int(total_bytes)
             or hdr.get("mtime_ns") != int(mtime_ns)
             or hdr.get("enc") != enc
+            or hdr.get("hash") != _source_hash(path)
         ):
             return None
         molden = Molden(
@@ -585,7 +434,10 @@ def _try_load_molden_index_cache(
             dense=bool(hdr.get("dense")),
             spherical_d=bool(hdr.get("spherical_d", True)),
             spherical_f=bool(hdr.get("spherical_f", True)),
-            source=str(path),
+            source=str(path), fingerprint=hdr["hash"], revision=_revision(path.stat()),
+            coefficient_step=float(hdr["step"]),
+            nuclear_records=[tuple(record) for record in hdr["nuclear"]],
+            spherical_g=bool(hdr["spherical_g"]), coordinate_scale=float(hdr["scale"]),
         )
         molden.atoms = [
             Atom(symbol=a[0], atomic_number=int(a[1]), x=float(a[2]), y=float(a[3]), z=float(a[4]))
@@ -601,7 +453,7 @@ def _try_load_molden_index_cache(
             )
             for s in hdr["shells"]
         ]
-        mo_spans: list[tuple[int, int]] = []
+        mo_spans: list[tuple[int, int, str]] = []
         for idx, o in enumerate(hdr["orbitals"]):
             checkpoint()
             molden.orbitals.append(Orbital(
@@ -612,7 +464,7 @@ def _try_load_molden_index_cache(
                 spin=str(o[3]),
                 coeffs=None,
             ))
-            mo_spans.append((int(o[4]), int(o[5])))
+            mo_spans.append((int(o[4]), int(o[5]), str(o[6])))
         if not molden.atoms or not molden.shells or not molden.orbitals:
             return None
 
@@ -623,15 +475,19 @@ def _try_load_molden_index_cache(
         with open(path, "rb") as fh:
             for idx, orb in enumerate(molden.orbitals):
                 checkpoint()
-                start, end = mo_spans[idx]
+                start, end, digest = mo_spans[idx]
+                if not 0 <= start < end <= total_bytes or idx and start < mo_spans[idx-1][1]:
+                    return None
                 label = orb.sym or str(orb.index + 1)
                 if idx in initial_set:
                     fh.seek(start)
                     chunk = fh.read(max(0, end - start))
+                    if hashlib.sha256(chunk).hexdigest() != digest:
+                        return None
                     orb.coeffs = _parse_coeff_bytes(chunk, nbf, enc, field_mode)
                 else:
                     orb._loader = _make_lazy_loader(
-                        path, enc, start, end, nbf, molden._io_lock, label, field_mode,
+                        path, enc, start, end, nbf, molden._io_lock, label, field_mode, molden.revision, digest,
                     )
         _validate(molden)
         if progress is not None:
@@ -648,7 +504,7 @@ def _save_molden_index_cache(
     total_bytes: int,
     mtime_ns: int,
     molden: Molden,
-    mo_spans: list[tuple[int, int]],
+    mo_spans: list[tuple[int, int, str]],
 ) -> None:
     if total_bytes < _MOLDEN_INDEX_CACHE_MIN_BYTES:
         return
@@ -656,11 +512,13 @@ def _save_molden_index_cache(
         idx_p = _molden_index_cache_path(path)
         idx_p.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "v": 3,
+            "v": _INDEX_VERSION,
             "size": int(total_bytes),
             "mtime_ns": int(mtime_ns),
             "enc": enc,
-            "title": molden.title,
+            "step": molden.coefficient_step, "title": molden.title, "hash": molden.fingerprint,
+            "nuclear": molden.nuclear_records, "spherical_g": molden.spherical_g,
+            "scale": molden.coordinate_scale,
             "complete": molden.complete,
             "dense": molden.dense,
             "spherical_d": bool(molden.spherical_d),
@@ -668,7 +526,7 @@ def _save_molden_index_cache(
             "atoms": [[a.symbol, a.atomic_number, a.x, a.y, a.z] for a in molden.atoms],
             "shells": [[s.atom, s.l, s.exponents.tolist(), s.coeffs.tolist(), bool(s.spherical)] for s in molden.shells],
             "orbitals": [
-                [o.sym, o.energy, o.occupation, o.spin, int(mo_spans[i][0]), int(mo_spans[i][1])]
+                [o.sym, o.energy, o.occupation, o.spin, *mo_spans[i]]
                 for i, o in enumerate(molden.orbitals)
             ],
         }
@@ -727,285 +585,42 @@ def _index_records(fh, block_size=256 * 1024):
             cursor = end
 
 
-def _parse_file_lazy(
-    path: Path,
-    enc: str,
-    total_bytes: int,
-    *,
-    field_mode: bool = False,
-    mtime_ns: int = 0,
-    below: int = 5,
-    above: int = 5,
-    progress: Callable[[int, str], None] | None = None,
-) -> Molden:
-    """单遍字节索引扫描：仅即时解析 HOMO-below..LUMO+above 系数，≥8 MB 文件持久化头部偏移索引秒开。"""
-    cached_molden = None if field_mode else _try_load_molden_index_cache(
-        path, enc, total_bytes, mtime_ns, field_mode=field_mode, below=below, above=above, progress=progress,
-    )
-    if cached_molden is not None:
-        return cached_molden
-
-    molden = Molden(source=str(path))
-    flags: dict[str, bool] = {}
-
-    section = ""
-    atoms_scale = BOHR_TO_ANG
-    gto_atom = -1
-    gto_expect_prims = 0
-    gto_shell_l = 0
-    gto_exps: list[float] = []
-    gto_coeffs: list[float] = []
-
-    cur_mo: dict | None = None
-    cur_span_start: int | None = None
-    cur_span_end: int = 0
-    mo_spans: list[tuple[int, int]] = []
-
-    saw_header = False
-    line_no = 0
-    last_pct = -1
-
-    def _report(pct: int, stage: str) -> None:
-        nonlocal last_pct
-        if progress is not None and pct != last_pct:
-            last_pct = pct
-            progress(pct, stage)
-
-    def _flush_shell() -> None:
-        nonlocal gto_expect_prims
-        if gto_expect_prims:
-            raise MoldenError(tr("基组壳数据不完整。"))
-        if gto_exps:
-            spherical = (
-                not flags.get("6D", False) if gto_shell_l == 2
-                else not flags.get("10F", False) if gto_shell_l == 3 else True
-            )
-            molden.shells.append(Shell(
-                atom=gto_atom,
-                l=gto_shell_l,
-                exponents=np.array(gto_exps, dtype=np.float64),
-                coeffs=np.array(gto_coeffs, dtype=np.float64),
-                spherical=spherical,
-            ))
-        gto_exps.clear()
-        gto_coeffs.clear()
-        gto_expect_prims = 0
-
-    coefficient_counts = set()
-
-    def _flush_mo_meta() -> None:
-        nonlocal cur_mo, cur_span_start, cur_span_end
-        if cur_mo is None:
-            return
-        span = (cur_span_start, cur_span_end) if cur_span_start is not None else (0, 0)
-        mo_spans.append(span)
-        coefficient_counts.add(cur_mo.get("rows", 0))
-        molden.complete &= span[0] < span[1] and {"energy", "spin", "occupation"} <= cur_mo.keys()
-        molden.orbitals.append(Orbital(
-            index=len(molden.orbitals),
-            sym=cur_mo.get("sym", ""),
-            energy=cur_mo.get("energy", 0.0),
-            occupation=cur_mo.get("occupation", 0.0),
-            spin=cur_mo.get("spin", "Alpha"),
-            coeffs=None,
-        ))
-        cur_mo = None
-        cur_span_start = None
-        cur_span_end = 0
-
-    _report(3, tr("开始读取 Molden 文件…"))
-
-    with open(path, "rb", buffering=1024 * 1024) as fh:
-        pos = 0
-        for raw_b in _index_records(fh):
-            if line_no % 1024 == 0:
-                checkpoint()
-            line_start = pos
-            pos += len(raw_b)
-            line_no += 1
-
-            # 快速跳过 [MO] 内纯数字系数行（无需 decode）
-            if section == "mo":
-                stripped_b = raw_b.lstrip()
-                if not stripped_b:
-                    continue
-                b0 = stripped_b[0]
-                if 48 <= b0 <= 57:  # '0'..'9'
-                    if cur_mo is not None:
-                        if cur_span_start is None:
-                            cur_span_start = line_start
-                        cur_span_end = pos
-                        cur_mo["rows"] = cur_mo.get("rows", 0) + stripped_b.rstrip().count(b"\n") + 1
-                    continue
-
-            s = raw_b.decode(enc, errors="replace").strip()
-            if line_no == 1 and s.startswith("\ufeff"):
-                s = s.lstrip("\ufeff").strip()
-            if line_no <= 8 and s.lower().startswith("[molden format]"):
-                saw_header = True
-            if not s:
-                continue
-
-            if s.startswith("["):
-                if section == "gto":
-                    _flush_shell()
-                elif section == "mo":
-                    _flush_mo_meta()
-                sec = _section_name(s)
-                up = sec.upper()
-                for tag in ("5D", "6D", "7F", "10F", "9G", "15G"):
-                    if up == tag or up.endswith(tag):
-                        flags[tag] = True
-                section = sec
-                if section == "atoms":
-                    tail = s.split("]", 1)[1].strip().lower() if "]" in s else ""
-                    atoms_scale = 1.0 if tail.startswith("ang") else BOHR_TO_ANG
-                    _report(8, tr("解析分子原子坐标 [Atoms]"))
-                elif section == "gto":
-                    gto_atom = -1
-                    _report(12, tr("解析高斯基组 [GTO]"))
-                elif section == "mo":
-                    _report(18, tr("索引分子轨道 [MO]"))
-                continue
-
-            if section == "title":
-                molden.title = (molden.title + " " + s).strip()
-
-            elif field_mode and section in ("nval", "pseudo"):
-                molden.nuclear_records.append((section, s))
-
-            elif section == "atoms":
-                parts = s.split()
-                if len(parts) >= 6:
-                    try:
-                        z = int(parts[2])
-                        x = float(parts[3].replace("D", "E")) * atoms_scale
-                        y = float(parts[4].replace("D", "E")) * atoms_scale
-                        zc = float(parts[5].replace("D", "E")) * atoms_scale
-                        molden.atoms.append(Atom(symbol=parts[0], atomic_number=z, x=x, y=y, z=zc))
-                    except ValueError:
-                        pass
-
-            elif section == "gto":
-                if gto_expect_prims > 0:
-                    parts = s.split()
-                    if len(parts) >= 2:
-                        gto_exps.append(float(parts[0].replace("D", "E").replace("d", "e")))
-                        gto_coeffs.append(float(parts[1].replace("D", "E").replace("d", "e")))
-                        gto_expect_prims -= 1
-                        if gto_expect_prims == 0:
-                            _flush_shell()
-                        continue
-                    _flush_shell()
-                parts = s.split()
-                if len(parts) == 2 and parts[0].isdigit() and parts[1] == "0":
-                    gto_atom = int(parts[0]) - 1
-                    continue
-                shell_l = _shell_letter(parts[0], field_mode)
-                try:
-                    nprim = int(parts[1])
-                except (IndexError, ValueError):
-                    raise MoldenError(tr("无法读取 [GTO] 壳头")) from None
-                if gto_atom < 0:
-                    raise MoldenError(tr("[GTO] 壳函数缺少原子号"))
-                gto_shell_l = shell_l
-                gto_expect_prims = nprim
-
-            elif section == "mo":
-                low = s.lower()
-                if low.startswith("sym="):
-                    _flush_mo_meta()
-                    cur_mo = {"sym": s.split("=", 1)[1].strip()}
-                    if total_bytes > 0 and (len(molden.orbitals) % 32 == 0):
-                        pct = min(84, 18 + int(66 * pos / total_bytes))
-                        _report(pct, tr("已读取 {n} 条轨道…", n=len(molden.orbitals)))
-                elif cur_mo is not None:
-                    if low.startswith("ene="):
-                        cur_mo["energy"] = float(s.split("=", 1)[1].replace("D", "E"))
-                    elif low.startswith("spin="):
-                        cur_mo["spin"] = s.split("=", 1)[1].strip()
-                    elif low.startswith("occup="):
-                        cur_mo["occupation"] = float(s.split("=", 1)[1].replace("D", "E"))
-                    else:
-                        if cur_span_start is None:
-                            cur_span_start = line_start
-                        cur_span_end = pos
-
-        if section == "gto":
-            _flush_shell()
-        elif section == "mo":
-            _flush_mo_meta()
-
-        if not saw_header:
-            raise MoldenError(tr("缺少 [Molden Format] 文件头"))
-
-        if flags.get("15G") and any(sh.l==4 for sh in molden.shells):
-            raise UnsupportedShell(tr("暂不支持 {shell} 壳，请改用 Cube。", shell="15G"))
-        molden.spherical_d = not flags.get("6D", False)
-        molden.spherical_f = not flags.get("10F", False)
-        for sh in molden.shells:
-            if sh.l == 2:
-                sh.spherical = molden.spherical_d
-            elif sh.l == 3:
-                sh.spherical = molden.spherical_f
-
-        if not molden.atoms:
-            raise MoldenError(tr("缺少 [Atoms] 原子块"))
-        if not molden.shells:
-            raise MoldenError(tr("缺少 [GTO] 基组块"))
-        if not molden.orbitals:
-            raise MoldenError(tr("缺少 [MO] 轨道块"))
-
-        nbf = molden.nbf
-        initial_set = _initial_mos(molden,below,above,field_mode)
-        molden.dense = coefficient_counts == {molden.nbf}
-        _report(88, tr("载入前线轨道系数…"))
-
-        for idx, orb in enumerate(molden.orbitals):
-            checkpoint()
-            start, end = mo_spans[idx]
-            label = orb.sym or str(orb.index + 1)
-            if idx in initial_set:
-                fh.seek(start)
-                chunk = fh.read(max(0, end - start))
-                orb.coeffs = _parse_coeff_bytes(chunk, nbf, enc, field_mode)
-            else:
-                orb._loader = _make_lazy_loader(
-                    path, enc, start, end, nbf, molden._io_lock, label, field_mode,
-                )
-
-    _validate(molden)
-    if not field_mode:
-        _save_molden_index_cache(path, enc, total_bytes, mtime_ns, molden, mo_spans)
-    _report(100, tr("解析完成（{n} 原子 · {m} 轨道）", n=len(molden.atoms), m=len(molden.orbitals)))
-    return molden
-
-
-def parse_molden(path: str | Path, *,
-                 field_mode: bool = False,
-                 progress: Callable[[int, str], None] | None = None,
-                 lazy: bool = True,
-                 frontier_below: int = 3,
-                 frontier_above: int = 3) -> Molden:
-    """流式高速读取 .molden / .molden.input → Molden，默认仅即时解析 HOMO-3..LUMO+3（8 条前线）系数。"""
+def parse_molden(path: str | Path, *, field_mode: bool = False,
+                 progress: Callable[[int, str], None] | None = None, lazy: bool = True,
+                 frontier_below: int = 3, frontier_above: int = 3) -> Molden:
     p = Path(path)
     try:
         checkpoint()
         st = p.stat()
-        total_bytes = st.st_size
-        mtime_ns = st.st_mtime_ns
+        revision = _revision(st)
         enc = _detect_encoding(p)
-        if lazy and enc in ("utf-8", "utf-8-sig"):
-            return _parse_file_lazy(
-                p, enc, total_bytes,
-                mtime_ns=mtime_ns, field_mode=field_mode,
-                below=frontier_below, above=frontier_above, progress=progress,
-            )
-        with open(p, "r", encoding=enc, errors="replace", buffering=1024 * 1024) as fh:
-            return _parse_stream(fh, field_mode=field_mode, source=str(p), total_bytes=total_bytes, progress=progress)
+        m = None
+        lazy = lazy and enc != "utf-16"
+        if lazy:
+            m = _try_load_molden_index_cache(p, enc, st.st_size, st.st_mtime_ns,
+                                              field_mode=field_mode, below=frontier_below,
+                                              above=frontier_above, progress=progress)
+        if m is None:
+            with p.open("rb", buffering=1024 * 1024) as stream:
+                if enc == "utf-16":
+                    import io
+                    m = _parse_stream(io.TextIOWrapper(stream, encoding=enc), field_mode=field_mode,
+                                      source=str(p), total_bytes=st.st_size, progress=progress)
+                    m.fingerprint = _source_hash(p)
+                    m.revision = revision
+                else:
+                    m, spans = _read_records(_index_records(stream), str(p), st.st_size, progress,
+                                             file=stream if lazy else None, enc=enc, revision=revision,
+                                             field_mode=field_mode, below=frontier_below,
+                                             above=frontier_above)
+                    if lazy:
+                        _save_molden_index_cache(p, enc, st.st_size, st.st_mtime_ns, m, spans)
+        if revision != _revision(p.stat()):
+            raise MoldenError(tr("波函数文件已更改，请重新载入。"))
+        return m
     except MoldenError:
         raise
-    except OSError as exc:
+    except (OSError, UnicodeError, ValueError, OverflowError):
         raise MoldenError(tr("无法读取文件 {name}", name=p.name)) from None
 
 
@@ -1017,7 +632,18 @@ def parse_molden_text(text: str, source: str = "", *,
 
 def _validate(molden: Molden) -> None:
     nbf = molden.nbf
+    if not np.isfinite(molden.coords).all():
+        raise MoldenError(tr("Molden 文件包含无效数值。"))
+    for sh in molden.shells:
+        if (not 0 <= sh.atom < len(molden.atoms) or not len(sh.coeffs)
+                or len(sh.coeffs) != len(sh.exponents) or not np.all(sh.exponents > 0)
+                or not np.isfinite(sh.exponents).all() or not np.isfinite(sh.coeffs).all()):
+            raise MoldenError(tr("基组壳数据不完整。"))
+        sh.exponents.setflags(write=False)
+        sh.coeffs.setflags(write=False)
     for orb in molden.orbitals:
+        if not np.isfinite(orb.occupation) or not np.isfinite(orb.energy):
+            raise MoldenError(tr("Molden 文件包含无效数值。"))
         if not orb.is_loaded:
             continue
         if len(orb.coeffs) != nbf:

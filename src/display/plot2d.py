@@ -77,6 +77,9 @@ def _fmt_tick(val: float, fmt: str, step: float | None = None) -> str:
         return f"{val:.4g}"
 
 
+from core.i18n import tr
+
+
 class ScientificPlotWidget(QWidget):
     """统一 2D 科学绘图控件。"""
 
@@ -106,7 +109,7 @@ class ScientificPlotWidget(QWidget):
         self._box_rect: QRectF | None = None
         self._is_popout: bool = False
         self._popout_windows: list[QMainWindow] = []
-        self.setToolTip("交互式数据曲线")
+        self.setToolTip(tr("交互式数据曲线"))
 
     def set_plot(self, series: list[PlotSeries], *, title: str = "",
                  xlabel: str = "", ylabel: str = "",
@@ -437,7 +440,7 @@ class ScientificPlotWidget(QWidget):
         win.setAttribute(Qt.WA_DeleteOnClose, True)
         clone = ScientificPlotWidget(win, style=deepcopy(self.style_cfg), wheel_needs_ctrl=False)
         clone._is_popout = True
-        clone.setToolTip("独立放大的数据曲线")
+        clone.setToolTip(tr("独立放大的数据曲线"))
         clone.set_plot(
             [deepcopy(s) for s in self.series],
             title=self.title,

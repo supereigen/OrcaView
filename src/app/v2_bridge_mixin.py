@@ -32,6 +32,7 @@ def _preferred_result(data: dict, ids: set[str]) -> str | None:
     task = str(data.get("task") or "").lower()
     route = str(data.get("route") or "").upper()
     for tab, tasks, pattern in (
+        ("esd", ("esd_abs","fluorescence","phosphorescence"), r"\bESD\s*\("),
         ("md", ("md",), r"\bMD\b"),
         ("nmr", ("nmr",), r"\bNMR\b"),
         ("em", ("epr",), r"\bEPR(?:NMR)?\b"),
@@ -746,7 +747,19 @@ class V2BridgeMixin:
             def make_md():
                 from modules.md_viewer import build_widget as build_md
                 w_md = build_md(d)
-                w_md.frame_selected.connect(self._goto_frame)
+                if doc is not None:
+                    doc["md_widget"] = w_md
+
+                def navigate(frame):
+                    if (
+                        doc is not None
+                        and self._doc_by_path(None) is doc
+                        and doc.get("md_widget") is w_md
+                    ):
+                        self._goto_frame(frame)
+
+                w_md.frame_selected.connect(navigate)
+                w_md.highlight(self._frame_idx)
                 return w_md
             tabs.append(("md", "MD 轨迹", DeferredPage(make_md)))
 
@@ -758,7 +771,8 @@ class V2BridgeMixin:
             from modules.thermochemistry import build_widget as build_thermo
             title = "热力学" if (d.get("thermochemistry") or has_detailed_thermo) else "组合候选" if candidates else "热力学组合"
             def make_thermo():
-                w_th = build_thermo(dict(d, _auto_candidates=candidates or []))
+                from modules.vibration_viewer.thermo import recompute_reference
+                w_th = build_thermo(dict(d, _auto_candidates=candidates or []),recompute=recompute_reference)
                 if hasattr(w_th, "set_detailed_available"):
                     w_th.set_detailed_available(has_detailed_thermo)
                 if hasattr(w_th, "set_freq_scale") and vib_p is not None and hasattr(vib_p, "freq_scale"):
@@ -783,16 +797,17 @@ class V2BridgeMixin:
                 if doc is self._doc_by_path(None):
                     self._active_charge_widget = widget
                 return widget
-            tabs.append(("charges", "电荷布局", DeferredPage(make_charges)))
+            tabs.append(("charges", "电荷布居", DeferredPage(make_charges)))
 
-        # 7. NMR / Raman / UV-Vis 数据表
-        nmr_w = getattr(self, "nmr_panel", None) or getattr(self, "nmr_table", None)
-        if d.get("nmr") and nmr_w is not None:
-            tabs.append(("nmr", "NMR", nmr_w))
-        if d.get("raman") and getattr(self, "raman_table", None) is not None:
-            tabs.append(("raman", "Raman", self.raman_table))
-        if d.get("uvvis") and getattr(self, "uv_table", None) is not None:
-            tabs.append(("uvvis", "UV-Vis", self.uv_table))
+        # 7. Keep each compact spectrum and its table with its document.
+        from core.esd import KINDS as TITLES
+        pages = getattr(self, "_spectrum_pages", {})
+        other = tr("光谱", _lang="zh_CN")
+        esd_label = TITLES.get((d.get("esd") or {}).get("kind"), other)
+        for key, label in (("nmr","NMR"),("raman","Raman"),("uvvis","UV-Vis"),
+                           ("esd",esd_label),("other_spectra",other)):
+            if pages.get(key) is not None:
+                tabs.append((key, label, pages[key]))
 
         # 8. 计算资源与执行详情（含未完成/进行中的 ORCA 输出，均始终展示当前已输出详情）
         if (d.get("file_kind") == "orca_out" or d.get("orca_version")
@@ -1044,6 +1059,9 @@ class V2BridgeMixin:
     # ------------------------------------------------------------ 左侧 ChemDraw 式工具栏调度
 
     def _on_sidebar_action(self, action_id: str) -> None:
+        if action_id=="job_runner" and self._monitor_hub and self._monitor_hub.order:
+            self._open_job_monitor()
+            return
         # Finish the editing transaction before a different workspace tool
         # snapshots the geometry. Editor commands keep the current canvas.
         if (self._editing and action_id not in {"editor", "atom_groups", "symmetry"}
@@ -1142,6 +1160,11 @@ class V2BridgeMixin:
                 from modules.job_scheduler import open_dialog
                 from modules.job_submit.cluster_submit import ClusterBatchPanel
                 w = open_dialog(parent=self, ssh_panel=ClusterBatchPanel(self._open_remote_output))
+                w.table.setToolTip(tr("双击作业即可监控，排队中的作业不会重复启动。"))
+                def watch(row,_column):
+                    if 0<=row<len(w.engine.jobs):
+                        self._monitor_local_job(w.engine.jobs[row])
+                w.table.cellDoubleClicked.connect(watch)
                 self._track_child_window(w, delete_on_close=True)
         elif action_id == "processes":
             from modules.process_manager import open_dialog
@@ -1590,7 +1613,18 @@ class V2BridgeMixin:
             or (getattr(self, "_editing", False) and getattr(self, "_editor_vc", None) is not None and self._editor_vc._edited)
         )
         if is_edited:
-            out = {key: out.get(key) for key in ("charge", "multiplicity")}
+            out = {
+                key: out.get(key)
+                for key in ("charge", "multiplicity", "xyz_labels", "isotope_masses", "nuclear_charges")
+            }
+            if (
+                getattr(self, "_editing", False)
+                and self._editor_vc
+                and (doc is None or doc is self._doc_by_path(None))
+            ):
+                from core.orca_coordinates import editor_metadata
+
+                out=editor_metadata(self._editor_vc.struct,out)
         out["geometry"] = [
             dict(symbol=symbol, x=float(x), y=float(y), z=float(z))
             for symbol, (x, y, z) in zip(symbols, coords)
@@ -1641,6 +1675,9 @@ class V2BridgeMixin:
             doc_payload.get("orca_version"),
             doc_payload.get("route"),
             doc_payload.get("input_echo"),
+            tuple(doc_payload.get("xyz_labels") or []),
+            bool(doc_payload.get("vibration_pending")),
+            tuple((doc_payload.get("incomplete_charges") or {}).items()),
             len(doc_payload.get("jobs") or ()),
             bool(doc_payload.get("casscf")),
             bool(doc_payload.get("nevpt2")),
@@ -1823,6 +1860,15 @@ class V2BridgeMixin:
             if valid():
                 canvas.set_surface_light(values)
         w.lighting.changed.connect(lighting)
+        def basis_changed():
+            if valid() and w.fields.source.currentData() == "molden":
+                if canvas._surface_kind == "esp":
+                    canvas.cancel_surface()
+                    canvas.set_surface(None)
+                w.fields.set_notice("ready")
+                w.fields.show_result(None)
+                w.set_status(tr("基函数约定已更新，请重新计算静电势。"))
+        w.fields.basis_choice.confirmed.connect(basis_changed)
         def show_result(res, error):
             if not isValid(w):
                 return

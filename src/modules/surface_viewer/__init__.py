@@ -224,7 +224,7 @@ class SurfaceControlWidget(QWidget):
 
         def _make_row(label_text: str) -> QHBoxLayout:
             r = QHBoxLayout()
-            r.setSpacing(6)
+            r.setSpacing(8)
             lb = QLabel(tr(label_text), self)
             lb.setMinimumWidth(54)
             lb.setStyleSheet(f"color: {T.TEXT_2}; font-size: 11px;")
@@ -295,19 +295,20 @@ class SurfaceControlWidget(QWidget):
         self.slider_op.valueChanged.connect(self._emit)
         opacity_row.addWidget(self.slider_op, 1)
         self.lbl_op = QLabel(f"{self.slider_op.value()}%", self)
-        self.lbl_op.setFixedWidth(34)
+        self.lbl_op.setMinimumWidth(42)
         self.lbl_op.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.lbl_op.setFont(make_font(T.FONT_CAPTION, 600))
         self.lbl_op.setStyleSheet(f"color: {T.TEXT_2};")
         opacity_row.addWidget(self.lbl_op)
         layout.addLayout(opacity_row)
 
-        probe_row = _make_row("探针")
+        probe_row = _make_row("距离")
         self.spin_probe = QDoubleSpinBox(self)
         self.spin_probe.setFixedHeight(28)
         self.spin_probe.setRange(0.5, 4.0)
         self.spin_probe.setSingleStep(0.1)
         self.spin_probe.setSuffix(" Å")
+        self.spin_probe.setToolTip(tr("溶剂探针半径，单位为 Å。"))
         self.spin_probe.setValue(self.cfg.probe_radius)
         self.spin_probe.valueChanged.connect(self._emit)
         probe_row.addWidget(self.spin_probe, 1)
@@ -382,6 +383,7 @@ class SurfaceControlWidget(QWidget):
         layout.addWidget(self.lbl_status)
         layout.addStretch(1)
         attach_retranslator(self)
+        self._fit_surface_labels()
 
     def sizeHint(self):
         return QSize(350, max(586,min(680,self.scroll.widget().sizeHint().height()+46)))
@@ -395,6 +397,17 @@ class SurfaceControlWidget(QWidget):
             menu.exec(self._btn_cube.mapToGlobal(self._btn_cube.rect().bottomLeft()))
             return
         self.open_cube_requested.emit()
+
+    def _fit_surface_labels(self):
+        from display.ui_kit import align_field_labels
+
+        items = (self.fields.level_row, self.fields.display, self.fields.bounds)
+        for row in items:
+            row.layout().setSpacing(8)
+        labels = [label for label, _ in self._row_labels]
+        labels += [row.layout().itemAt(0).widget() for row in items]
+        align_field_labels(labels, floor=65, limit=106)
+        self.lbl_op.setFixedWidth(self.lbl_op.fontMetrics().horizontalAdvance("100%")+9)
 
     def on_language_changed(self) -> None:
         self.lighting.translate()
@@ -415,6 +428,7 @@ class SurfaceControlWidget(QWidget):
                 self.combo_q.setItemText(i, tr(label))
         for lb, zh in self._row_labels:
             lb.setText(tr(zh))
+        self._fit_surface_labels()
         for i, (slbl, *_) in enumerate(SURFACE_STYLES.values()):
             if i < self.combo_style.count():
                 self.combo_style.setItemText(i, tr(slbl))

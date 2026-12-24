@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 
 from core.elements import ELEMENTS
+from core.frequencies import classify
 from core.textio import read_text
 
 SCHEMA_VERSION = 2   # 与 parsing.orca_out.SCHEMA_VERSION 一致
@@ -116,6 +117,7 @@ def parse_hess(path: str | Path) -> dict:
                 continue
 
     ir_int: dict[int, float] = {}
+    raw_t2 = {}
     ir_lines = sec.get("ir_spectrum", [])[1:]
     for k, line in enumerate(ir_lines):
         parts = line.split()
@@ -123,10 +125,13 @@ def parse_hess(path: str | Path) -> dict:
             nums = [_f(x) for x in parts]
         except ValueError:
             continue
-        if len(nums) >= 6:        # ORCA 5/6：freq eps Int [T**2] TX TY TZ —— 强度 km/mol 在第 3 列
-            ir_int[k] = nums[2]
-        elif len(nums) == 5:      # ORCA 4：freq T**2 TX TY TZ，强度按 T² 近似（km/mol 单位不可得）
-            ir_int[k] = nums[1]
+        if not nums or k >= len(raw_freqs) or abs(raw_freqs[k][1] - nums[0]) > 0.1:
+            continue
+        mode = raw_freqs[k][0]
+        if len(nums) in (6, 7):
+            ir_int[mode] = nums[2]
+        elif len(nums) == 5:
+            raw_t2[mode]=nums[1]
 
     zeros = [i for i, f in raw_freqs if abs(f) < 1e-3]
     freqs: list[dict] = []
@@ -137,7 +142,7 @@ def parse_hess(path: str | Path) -> dict:
             kind = "vibration"
         freqs.append({"mode": idx, "freq": fr,
                       "intensity": ir_int.get(idx) if kind == "vibration" else None,
-                      "imaginary": fr < -1e-3, "kind": kind})
+                      "ir_t2":raw_t2.get(idx),"kind":kind, **classify(fr)})
 
     normal_modes: list[dict] = []
     if n_dof:

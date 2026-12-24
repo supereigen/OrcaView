@@ -322,7 +322,8 @@ class WorkspaceInteractionTest(unittest.TestCase):
     def test_close_saves_the_modified_background_document_in_english(self):
         from core import i18n
         from display.editor_toolbar import CHOSEN
-        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from PySide6.QtWidgets import QMessageBox
+        from app.save_preview import SaveChoice
 
         self.addCleanup(i18n.set_language, i18n.get_language(), persist=False)
         i18n.set_language("en_US", persist=False)
@@ -359,7 +360,7 @@ class WorkspaceInteractionTest(unittest.TestCase):
             return 0
 
         with patch.object(QMessageBox, "exec", accept), \
-                patch.object(QFileDialog, "getSaveFileName", return_value=(str(target), "*.xyz")):
+                patch("app.save_preview.choose", return_value=SaveChoice(target, "")):
             self.assertTrue(w._confirm_unsaved())
         self.assertIn("1.22", target.read_text())
         self.assertFalse(edited["dirty"])
@@ -584,6 +585,91 @@ class WorkspaceInteractionTest(unittest.TestCase):
         QTest.qWait(100)
         self.assertEqual(dock.width(), width)
         self.assertEqual(panel.current_tab_id(), "overview")
+
+    def test_bound_file_follows_blank_tab_and_preserves_input(self):
+        from app.save_preview import SaveChoice
+        from display.editor_toolbar import CHOSEN
+        w = self.window
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings.update({CHOSEN:True,"fixed_input_directory":str(folder),
+                         "default_nprocs":8,"default_maxcore_mb":2500,
+                         "confirm_unsaved_on_close":False})
+        w._new_document()
+        self.app.processEvents()
+        doc = w._doc_by_path(None)
+        vc = w._editor_vc
+        vc._mutate("He",lambda:vc.struct.add_atom("He",0.,0.,0.))
+        name = folder/"new-name.inp"
+        def accept(_parent,suggested,initial):
+            self.assertEqual(suggested.parent,folder)
+            self.assertIn("nprocs 8",initial)
+            self.assertIn("%maxcore 2500",initial)
+            return SaveChoice(name,initial.replace("B3LYP","PBE0")+"# notes\n",changed=True)
+        with patch("app.save_preview.choose",side_effect=accept) as chooser:
+            w._shortcut_save.activated.emit()
+            self.app.processEvents()
+            self.assertTrue(w._editing)
+            self.assertEqual(w._tabbar.tabText(w._active),name.name)
+            self.assertEqual(w._tabbar.tabToolTip(w._active),str(name))
+            self.assertIn(name.name,w.windowTitle())
+            self.assertFalse(w._has_unsaved_changes(w._active))
+            vc._mutate("move",lambda:vc.struct.translate(1.,2.,3.))
+            self.assertTrue(w._has_unsaved_changes(w._active))
+            self.assertEqual(w._save_current_structure(),name)
+            self.assertIn("3.0000000",name.read_text())
+            w._new_document()
+            self.app.processEvents()
+            idx = next(i for i,item in enumerate(w._docs) if item is doc)
+            w._tabbar.setCurrentIndex(idx)
+            self.app.processEvents()
+            self.assertEqual(w._current_path,str(name))
+            self.assertIn(name.name,w.windowTitle())
+            self.assertEqual(w._save_current_structure(),name)
+            chooser.assert_called_once()
+        self.assertIn("PBE0",name.read_text())
+        self.assertIn("# notes",name.read_text())
+        renamed = folder/"another.inp"
+        with patch("app.save_preview.choose",side_effect=lambda _w,_s,text:SaveChoice(renamed,text)):
+            w._shortcut_save_as.activated.emit()
+            self.assertEqual(w._current_path,str(renamed))
+            self.assertEqual(w._tabbar.tabText(idx),renamed.name)
+        self.assertEqual(name.read_bytes(),renamed.read_bytes())
+
+    def test_saved_draft_uses_form_and_generation_binds_editor(self):
+        from app.save_preview import SaveChoice
+        from display.editor_toolbar import CHOSEN
+        from PySide6.QtWidgets import QFileDialog
+        w = self.window
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings.update({CHOSEN:True,"fixed_input_directory":str(folder),"confirm_unsaved_on_close":False})
+        w._new_document()
+        vc = w._editor_vc
+        vc._mutate("He",lambda:vc.struct.add_atom("He",0.,0.,0.))
+        path = folder/"from-editor.inp"
+        draft = "! HF def2-SVP\n# note\n%pal nprocs 5 end\n%maxcore 3200\n* xyz 0 1\nHe 0 0 0\n*\n"
+        def generate(dlg):
+            self.assertFalse(dlg._verbatim_input)
+            self.assertFalse(dlg._geom_card.isHidden())
+            self.assertEqual(dlg.nprocs_spin.value(),5)
+            self.assertEqual(dlg.maxcore_spin.value(),3200)
+            self.assertEqual(dlg.collect_settings()["method"],"HF")
+            dlg.nprocs_spin.setValue(9)
+            dlg._on_generate()
+            return dlg.result()
+        with patch("app.save_preview.choose",return_value=SaveChoice(None,draft,True,True)), \
+                patch.object(QFileDialog,"getSaveFileName",return_value=(str(path),"")), \
+                patch("modules.job_submit.dialog._run_pickable_dialog",side_effect=generate):
+            w._save_current_structure()
+        self.assertTrue(path.is_file())
+        self.assertEqual(w._tabbar.tabText(w._active),path.name)
+        self.assertEqual(w._doc_by_path(None)["saved_path"],str(path))
+        self.assertIn("nprocs 9",path.read_text())
+        self.assertIn("# note",path.read_text())
+        self.assertEqual(path.read_text().count("* xyz"),1)
+        vc._mutate("move",lambda:vc.struct.translate(-1.,0.,0.))
+        with patch("app.save_preview.choose",side_effect=AssertionError("unexpected repeated window")):
+            self.assertEqual(w._save_current_structure(),path)
+        self.assertIn("-1.000000",path.read_text())
 
     def test_blank_editor_dismissal_keeps_defaults_and_does_not_repeat(self):
         from display.editor_toolbar import CHOSEN, LAYOUT_KEY

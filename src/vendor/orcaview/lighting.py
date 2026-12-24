@@ -931,6 +931,41 @@ void shade_glass_surface() {
         gl_FragColor = vec4(base_col * alpha, alpha);
         return;
     }
+    if ($u_potential_map > 0.5) {
+        // Keep the zero crossing neutral. Work in linear light and use
+        // directional fill rather than blackening the whole lower hemisphere.
+        float edge = 1.0 - nz;
+        float rim = edge * edge;
+        float key = 0.5 * (dot(n, l0) + sqrt(dot(n, l0) * dot(n, l0) + 0.047));
+        float bounce = (0.355 + 0.115 * nz + 0.105 * sky + 0.07 * n.x) * $u_ambient_scale;
+        float shade = clamp(bounce + 0.435 * key + 0.215 * d1 + 0.34 * d2, 0.13, 1.02);
+        float coat = sqrt(clamp($u_spec_scale, 0.0, 1.0));
+        float sharp = 12.0 + 1.5 * $u_shininess;
+        float keyLobe = pow(ndh0, 1.55 * sharp) + 0.11 * pow(ndh0, 0.26 * sharp);
+        float fillLobe = pow(ndh1, 0.92 * sharp) * clamp(1.65 * $u_fill_ratio, 0.0, 1.0);
+        float shine = clamp((keyLobe + 0.37 * fillLobe) * 0.62 * coat * $u_spec_gain, 0.0, 0.82);
+        float outline = (0.16 + 0.56 * $u_outline) * rim;
+        vec3 albedo = pow(max(base_col, vec3(0.)), vec3(2.2));
+        vec3 radiance = mix(albedo * shade * (1.0 - outline), vec3(1.), shine);
+        // Soft reflection from the upper right, stronger on glazed materials.
+        vec3 panel = normalize(vec3(0.81, 0.42, 0.40));
+        float bounceSpec = pow(max(0.,dot(n,panel)), 18.0 + 0.12*sharp);
+        float reflected = 0.34*coat*bounceSpec + 0.075 * rim * (0.4 + 0.6 * sky);
+        radiance += vec3(0.79, 0.89, 1.) * reflected * $u_spec_gain;
+        vec3 col = pow(clamp(radiance, 0., 1.), vec3(1./2.2));
+        if ($u_depth_cue > 0.001) {
+            float fog = clamp((0.65 * $u_scene_radius - $v_view_z) / max(0.5,1.85 * $u_scene_radius),0.,1.);
+            col = mix(col, $u_background, 0.22 * $u_depth_cue * fog);
+        }
+        float alpha = $u_opacity;
+        if (alpha < 0.995) {
+            float edgeAlpha = 1.24 * (1. - nz*nz) - 0.22;
+            alpha += alpha * (1. - alpha) * $u_transmode * edgeAlpha;
+            alpha = clamp(mix(alpha, 1., shine * 0.53), 0., 1.);
+        }
+        gl_FragColor = vec4(col * alpha, alpha);
+        return;
+    }
     float amb_eff = $u_ambient * $u_ambient_scale;
     float diff = clamp(amb_eff * (0.76 + 0.36 * sky) + $u_diffuse * (0.78 * d0 + 0.78 * d1 + 0.85 * d2), 0.08, 1.15);
     if (is_back) {
@@ -1051,6 +1086,7 @@ class GlassSurfaceFilter(Filter):
         return float(self._override_outline if self._override_outline is not None else self._outline)
 
     def _write_uniforms(self, shader) -> None:
+        shader['u_potential_map'] = float(self._nearest_only)
         shader['u_opacity'] = self._opacity
         shader['u_transmode'] = self._effective_transmode()
         shader['u_ambient'] = self._ambient
@@ -1271,6 +1307,7 @@ class GlassSurfaceFilter(Filter):
     def attach_depth_prepass(self, depth_mesh, *, order: int = 5, nearest_only=False) -> None:
         """A quantitative map blends one visible contour, an orbital uses both shells."""
         self._nearest_only = nearest_only
+        self.fshader['u_potential_map'] = float(nearest_only)
         self._depth_mesh_ref = depth_mesh
         if depth_mesh is not None:
             if getattr(depth_mesh, "shading_filter", None) is not None:

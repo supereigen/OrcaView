@@ -208,9 +208,14 @@ def set_dihedral_angle(coords: np.ndarray, i: int, j: int, k: int, l: int, targe
 
 def molecule_summary(doc: dict) -> dict:
     geom = doc.get("geometry") or []
-    syms = [a["symbol"] for a in geom]
+    from core.orca_coordinates import physical_indices
+
+    symbols = [a["symbol"] for a in geom]
+    indices = physical_indices(symbols, doc)
+    syms = [symbols[i] for i in indices]
+    masses=doc.get("isotope_masses") or doc.get("atomic_masses") or []
     counts = Counter(syms)
-    mw = sum(atomic_mass(s) for s in syms)
+    mw=sum(masses[i] if len(masses)==len(symbols) and masses[i] else atomic_mass(symbols[i]) for i in indices)
     return {
         "formula": hill_formula(counts),
         "molecular_weight": mw,
@@ -255,6 +260,8 @@ def electronic_structure_sections(doc: dict) -> list[tuple[str, list[tuple[str, 
             rows.append((tr("CASSCF 总能量"), f"{cas['final_energy_eh']:.8f} Eh"))
         if (cas.get("n_results") or 0) > 1:
             rows.append((tr("CASSCF 计算次数"), str(cas["n_results"])))
+        if cas.get("iteration_occupations") and not cas.get("occupations_converged"):
+            rows.append((tr("活性轨道占据数"),tr("占据数未收敛")))
         if cas.get("active_occupations"):
             rows.append((tr("活性轨道占据数"), "  ".join(f"{x:.3f}" for x in cas["active_occupations"])))
         states = cas.get("states") or []
@@ -284,12 +291,31 @@ def electronic_structure_sections(doc: dict) -> list[tuple[str, list[tuple[str, 
     rows = []
     if soc:
         rows.append((tr("SOC 校正跃迁数"), str(len(soc))))
+    levels = ph.get("levels", [])
+    for level in levels:
+        root = level["root"]
+        label = tr("磷光速率") + (f" · IRoot {root}" if root is not None else "")
+        rows.append((label, f"{level['rate_s']:.8g} s⁻¹"))
+        if level.get("fc_percent") is not None and level.get("ht_percent") is not None:
+            rows.append(("FC / HT", f"{level['fc_percent']:g}% / {level['ht_percent']:g}%"))
     if ph.get("average_rate_s") is not None:
-        rows.append((tr("磷光平均速率常数"), f"{ph['average_rate_s']:.4g} s⁻¹"))
+        rows.append((tr("磷光等权平均速率"), f"{ph['average_rate_s']:.6g} s⁻¹"))
         if ph["average_rate_s"] > 0:
             rows.append((tr("磷光辐射寿命"), f"{1.0 / ph['average_rate_s']:.4g} s"))
+    if ph.get("weighted_rate_s") is not None:
+        rows.append((tr("玻尔兹曼加权速率") + f" · {ph['temperature_k']:g} K", f"{ph['weighted_rate_s']:.6g} s⁻¹"))
+        if ph["weighted_rate_s"] > 0:
+            rows.append((tr("加权辐射寿命"), f"{1.0/ph['weighted_rate_s']:.6g} s"))
     if rows:
-        out.append((tr("自旋-轨道耦合与磷光"), rows))
+        out.append((tr("自旋-轨道耦合与磷光") if levels else tr("自旋-轨道耦合"), rows))
+    rate = doc.get("fluorescence_rate")
+    if rate:
+        rows = [(tr("荧光速率"), f"{rate['rate_s']:.8g} s⁻¹")]
+        if rate["rate_s"] > 0:
+            rows.append((tr("辐射寿命"), f"{1./rate['rate_s']:.5g} s"))
+        if rate.get("fc_percent") is not None and rate.get("ht_percent") is not None:
+            rows.append(("FC / HT", f"{rate['fc_percent']:g}% / {rate['ht_percent']:g}%"))
+        out.append((tr("荧光"), rows))
     return out
 
 
@@ -351,7 +377,8 @@ class StructureOverview(QScrollArea):
         symbols = [a["symbol"] for a in doc["geometry"]]
         info = molecule_summary(doc)
         charge = info["charge"]
-        numbers = [lookup(s)["z"] for s in symbols]
+        from core.orca_coordinates import physical_indices
+        numbers = [lookup(symbols[i])["z"] for i in physical_indices(symbols,doc)]
         electrons = sum(numbers) - charge if charge is not None and all(numbers) else None
 
         formula = re.sub(r"(\d+)", r"<sub>\1</sub>", html.escape(info["formula"]))
@@ -380,7 +407,8 @@ class StructureOverview(QScrollArea):
 
         add_section(tr("分子组成"), [
             ("分子式", formula),
-            ("原子总数", len(symbols)),
+            ("原子总数", info["n_atoms"]),
+            *([("虚中心",len(symbols)-info["n_atoms"])] if len(symbols)!=info["n_atoms"] else []),
             ("分子量", f"{info['molecular_weight']:.3f}"),
         ], literal_values=True)
         elec_fields = [
@@ -392,6 +420,26 @@ class StructureOverview(QScrollArea):
         if info["final_energy"] is not None:
             elec_fields.append(("能量", f"{info['final_energy']:.6f} Eh"))
         add_section(tr("电子态与对称性"), elec_fields)
+        if doc.get("vibration_pending") or doc.get("previous_vibration"):
+            from PySide6.QtWidgets import QPushButton, QLabel
+
+            prior = doc.get("previous_vibration")
+            label = (
+                tr("频率分析尚未完成")
+                if doc.get("vibration_pending")
+                else tr("当前构型没有匹配的频率。")
+            )
+            status = QLabel(label, body)
+            status.setWordWrap(True)
+            layout.addWidget(status)
+            if prior:
+                previous = QPushButton(tr("查看上一构型的频率"), body)
+                previous.clicked.connect(lambda _: self._previous_vibration(prior))
+                layout.addWidget(previous)
+            elif doc.get("frequencies") or []:
+                status.setText(tr("新频率表尚未写完，显示同一构型的上一组结果。"))
+        if invalid := doc.get("incomplete_charges"):
+            add_section(tr("未采用的电荷表"), [(name,tr("原子数或电荷不一致")) for name in invalid])
         for title, fields in electronic_structure_sections(doc):
             add_section(title, fields)
         # Keep the input's keyword spelling and order, without comments or coordinate blocks.
@@ -433,6 +481,42 @@ class StructureOverview(QScrollArea):
         layout.addStretch(1)
         self.setWidget(body)
 
+    def _previous_vibration(self, group):
+        """An isolated, read-only report. No actions touch the current molecule."""
+        from PySide6.QtWidgets import QDialog, QPlainTextEdit
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("上一次频率分析"))
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.resize(590, 510)
+        lay = QVBoxLayout(dialog)
+        note = QLabel(tr("以下数据属于上一构型，仅供核对。"))
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        body = QPlainTextEdit(dialog)
+        body.setReadOnly(True)
+        body.setLineWrapMode(QPlainTextEdit.NoWrap)
+        lay.addWidget(body)
+        text = [tr("所属结构") + " (Å)"]
+        text.extend(
+            f"{a['symbol']:3s} {a['x']:13.7f} {a['y']:13.7f} {a['z']:13.7f}" for a in group["geometry"]
+        )
+        if (energy := group.get("source", {}).get("energy")) is not None:
+            text.append(f"E = {energy:.10f} Eh")
+        for t in group.get("thermochemistry", []):
+            if t.get("temperature_k") and t.get("gibbs_eh") is not None:
+                text.append(f"G ({t['temperature_k']:.2f} K) = {t['gibbs_eh']:.10f} Eh")
+        text.extend(["", tr("模式") + "      cm⁻¹           IR (km/mol)"])
+        for mode in group["frequencies"]:
+            value = mode.get("intensity")
+            text.append(
+                f"{mode['mode']:4d} {mode['freq']:12.4f}        "
+                + (f"{value:.5f}" if value is not None else "—")
+            )
+        body.setPlainText("\n".join(text))
+        attach_retranslator(dialog)
+        dialog.show()
+
 
 class MoleculeInfoWidget(QWidget):
     """分子信息 + 多键级 + 冗余内坐标查看与编辑面板。"""
@@ -452,7 +536,7 @@ class MoleculeInfoWidget(QWidget):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(6)
 
-        self.lbl_info = QLabel("暂无分子结构")
+        self.lbl_info = QLabel(tr("暂无分子结构"))
         self.lbl_info.setWordWrap(True)
         self.lbl_info.setStyleSheet("color: #0F172A; font-size: 9.5pt; font-weight: 600;")
         lay.addWidget(self.lbl_info)
@@ -548,11 +632,11 @@ class MoleculeInfoWidget(QWidget):
         info = molecule_summary(self._doc)
         e_txt = f" · E = {info['final_energy']:.6f} Eh" if info["final_energy"] is not None else ""
         d_txt = f" · μ = {info['dipole_debye']:.3f} D" if info["dipole_debye"] is not None else ""
-        state = "".join(f" · {label} {self._doc[key]}" for key, label in
+        state = "".join(f" · {tr(label)} {self._doc[key]}" for key, label in
                         (("charge", "电荷"), ("multiplicity", "多重度")) if self._doc.get(key) is not None)
         self.lbl_info.setText(
-            f"{info['formula']} · MW {info['molecular_weight']:.3f} g/mol · "
-            f"{info['n_atoms']} 原子{state}{e_txt}{d_txt}"
+            f"{info['formula']} · {tr('分子量')} {info['molecular_weight']:.3f} · "
+            +tr("{n} 原子",n=info["n_atoms"])+state+e_txt+d_txt
         )
 
         # 键级下拉（已计算优先，未计算量子键级保留并支持一键跳转生成输入文件）

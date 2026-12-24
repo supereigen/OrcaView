@@ -105,7 +105,8 @@ class InputViewerWidget(QWidget):
     def _save_as(self):
         import file_output
         source = Path(self._doc.get("source_path") or "job.out")
-        suggested = source.with_name(source.stem + "_recovered.inp")
+        from core.save_locations import suggest, remember
+        suggested = suggest(source.stem + "_recovered.inp",source)
         name, _ = QFileDialog.getSaveFileName(
             self, tr("保存 ORCA 输入"), str(suggested), tr("ORCA 输入 (*.inp);;所有文件 (*)"))
         if not name:
@@ -118,7 +119,9 @@ class InputViewerWidget(QWidget):
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
         result = file_output.export_inp(dest, self.edit.toPlainText().rstrip("\n") + "\n", overwrite=True)
-        if not result.ok:
+        if result.ok:
+            remember(dest)
+        else:
             QMessageBox.warning(self, tr("写入失败"), result.message)
 
 

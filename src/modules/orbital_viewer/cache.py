@@ -194,18 +194,35 @@ class OrbitalDiskCache:
     def _source_signature(self) -> str:
         try:
             st = self.source.stat()
-            raw = f"2|{self.source.name}|{st.st_size}|{st.st_mtime_ns}|{st.st_ino}"
+            raw = f"3|{self.source.name}|{st.st_size}|{st.st_mtime_ns}|{st.st_ctime_ns}|{st.st_ino}"
         except OSError:
             raw = self.source.name
         return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:10]
 
     def valid(self):
-        return self._initial_signature==self._source_signature()
+        if self._initial_signature != self._source_signature():
+            return False
+        if getattr(self, "_center_stamp", ()):
+            path, size, mtime = self._center_stamp
+            try:
+                st = Path(path).stat()
+                if (size, mtime) != (st.st_size, st.st_mtime_ns):
+                    return False
+            except OSError:
+                return False
+        return True
 
     def bind(self,molecule):
         # MO indices are global, never table rows. Include geometry and spin
         # ordering even when a companion is replaced in the same directory.
-        h=hashlib.sha256(molecule.coords.tobytes())
+        from core.gaussian_basis import BASIS_VERSION, evaluation_coords, inspect_basis
+        result = inspect_basis(molecule)
+        h = hashlib.sha256(evaluation_coords(molecule).tobytes())
+        self._center_stamp = molecule.center_stamp
+        h.update(molecule.center_fingerprint)
+        h.update(BASIS_VERSION.encode())
+        h.update(molecule.fingerprint.encode())
+        h.update((result.basis.fingerprint if result.basis else "unverified").encode())
         h.update(",".join(molecule.symbols).encode())
         for mo in molecule.orbitals:
             h.update(f"{mo.index}:{mo.spin}:{mo.energy}:{mo.occupation}|".encode())

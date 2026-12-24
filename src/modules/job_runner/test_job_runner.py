@@ -239,7 +239,7 @@ class SnapshotTests(unittest.TestCase):
         t = s["tddft"]
         self.assertEqual(len(t), 2)
         self.assertEqual(t[0]["state"], 1)
-        self.assertAlmostEqual(t[0]["energy_ev"], 2.721, places=2)
+        self.assertAlmostEqual(t[0]["energy_ev"], 11.719616, places=6)
         self.assertAlmostEqual(t[0]["wavelength_nm"], 105.8, places=1)
         self.assertAlmostEqual(t[0]["fosc"], 0.002598, places=5)
 
@@ -421,7 +421,7 @@ class WindowTests(unittest.TestCase):
         for table in (win._tddft_table, win._proc_table):
             table.ensurePolished()
             self.assertEqual(table.palette().color(QPalette.Text), QColor(T.TEXT))
-        self.assertEqual(win._tddft_table.item(0, 0).text(), "S1")
+        self.assertEqual(win._tddft_table.item(0, 0).text(), "0-1A → 1-1A")
 
     def test_sync_button_reloads_latest_output_in_main_window(self):
         from PySide6.QtWidgets import QApplication
@@ -538,10 +538,8 @@ TOTAL RUN TIME: 0 days 1 hours 36 minutes 49 seconds 0 msec
         self.assertLess(win._hdr_frame.height(), two_row_h)
         self.assertGreaterEqual(win._hdr_frame.height(), 50)
 
-        # 2) SCF 迭代四联图均画出虚线收敛限
-        self.assertEqual(len(win._scf_energy_plot._hlines), 1)
-        self.assertAlmostEqual(win._scf_energy_plot._hlines[0][0], math.log10(1e-8), places=5)
-        self.assertTrue(win._scf_energy_plot._hlines[0][3])
+        # TolE concerns adjacent iterations, not the difference to the final one.
+        self.assertEqual(win._scf_energy_plot._hlines, [])
 
         self.assertEqual(len(win._scf_de_plot._hlines), 1)
         self.assertAlmostEqual(win._scf_de_plot._hlines[0][0], math.log10(1e-8), places=5)
@@ -1177,6 +1175,8 @@ Maximum memory used throughout the entire GRAD-calculation: 215.8 MB
             "md.out",
             "|  1> ! B3LYP def2-SVP MD\n"
             "Starting MD loop for 10 steps\n"
+            "Step | Sim. Time | Iter | t_Ener | t_Grad | Temp | E_Kin | E_Pot | E_Tot\n"
+            "     | [fs] |      | [s] | [s] | [K] | [Hartree] | [Hartree] | [Hartree]\n"
             "   0   0.0   0.01  0.02  0.03   300.0   0.0050   -76.1000   -76.0950\n"
             "   1   1.0   0.01  0.02  0.03   305.0   0.0052   -76.1005   -76.0953\n"
             "Finished MD run\n",

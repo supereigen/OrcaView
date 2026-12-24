@@ -75,6 +75,28 @@ class ChargeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 esp.charges(data, "OHH", 1)
 
+    def test_esp_midtones_and_neutral_are_shared_by_the_legend(self):
+        from vendor.orcaview.colormap import get_esp_lut, map_esp_range, esp_palette
+
+        values = np.array([-.03, -.015, -.0075, 0., .0075, .015, .03])
+        original = values.copy()
+        scale = esp.scale(values, mode="fixed", limits=(-.03, .03))
+        for key in ("bwr", "turbo"):
+            colors = map_esp_range(values, scale.low, scale.high, get_esp_lut(key))
+            legend = esp_palette(scale, key)
+            np.testing.assert_allclose(legend[[0,64,96,128,160,192,256]], colors, atol=1.e-6)
+            np.testing.assert_allclose(colors[::-1], map_esp_range(values,-.03,.03,get_esp_lut(key+"_r")))
+            self.assertGreater(colors[0,0], .85)
+            self.assertGreater(colors[-1,2], .85)
+            self.assertGreater(np.min(colors.max(1)), .8)
+            if key == "bwr":
+                np.testing.assert_equal(colors[3], [1.,1.,1.])
+                self.assertGreater(colors[1,0] - colors[1,2], .55)
+                self.assertGreater(colors[5,2] - colors[5,0], .55)
+                for half in (colors[:4], colors[3:][::-1]):
+                    self.assertTrue(np.all(np.diff(half @ np.array([.2126,.7152,.0722])) > 0))
+        np.testing.assert_equal(values, original)
+
     def test_lut_sign_range_and_noise(self):
         from vendor.orcaview.colormap import map_esp_range
 
@@ -304,6 +326,33 @@ class RayTests(unittest.TestCase):
         opacity = a[...,3:4].astype(float)/255.
         merged = a[...,:3]*opacity+255.*(1.-opacity)
         self.assertLessEqual(abs(merged-c[...,:3]).max(), 1.5)
+
+    def test_esp_fill_light_and_alpha_leave_orbitals_independent(self):
+        from .geometry import icosphere
+        v, faces = icosphere(3)
+        v = np.asarray(v,dtype=np.float32)
+        f = np.asarray(faces,dtype=np.int32)
+        camera = np.array([-1,1,0,2,0,0,0,-2,0,0,0,60,-.4,.65,.8,0])
+        colors = np.where(v[:,0:1]<0, [.94,.04,.07], [.04,.12,.95])
+
+        def render(flags, alpha, transparent):
+            part = (v*.82,f,v,colors,alpha,.07,32.,float(flags))
+            scene = publication.Scene([part],camera,[0,0,1,3],(1.,1.,1.))
+            return publication.render(scene,96,96,4,transparent,workers=1)[0]
+
+        lit = render(10,1.,True)
+        left, right = lit[29:67,18:41,:3],lit[29:67,56:78,:3]
+        self.assertGreater(float(left[:,:,0].mean())-float(left[:,:,2].mean()),110.)
+        self.assertGreater(float(right[:,:,2].mean())-float(right[:,:,0].mean()),110.)
+        self.assertGreater(np.percentile(lit[23:73,23:73,:3].max(axis=2),5),135)
+        other = render(8,1.,True)
+        self.assertFalse(np.array_equal(lit, other))
+        front = render(10,.64,True)
+        opaque_bg = render(10,.64,False)
+        a = front[...,3:4].astype(float)/255.
+        self.assertTrue(.55 < a[48,48,0] < .8)
+        self.assertEqual(front[0,0,3],0)
+        self.assertLessEqual(abs(front[...,:3]*a+255.*(1.-a)-opaque_bg[...,:3]).max(),1.5)
 
     def test_clipped_single_translucent_layer_preserves_unlit_color(self):
         v = np.array([[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]], dtype="f4")

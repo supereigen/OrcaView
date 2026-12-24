@@ -245,7 +245,8 @@ class OrbitalRenderQueue:
 
     def _start_frontier_prefetch(self):
         """初次打开仅预计算 HOMO-3 至 LUMO+3 共 8 条前线轨道，其余轨道点击时按需渲染。"""
-        if self._closed or self.molden is None or self.evaluator is None or getattr(self,"_uco_active",False):
+        if (self._closed or self.molden is None or self.evaluator is None
+                or getattr(self,"_basis_blocked",False) or getattr(self,"_uco_active",False)):
             return
         targets = frontier_prefetch_targets(self.molden, below=3, above=3, max_count=8)
         if self._render_busy and self._current in targets:
@@ -295,7 +296,8 @@ class OrbitalRenderQueue:
         self._refresh_surface()
 
     def _refresh_surface(self, *, interactive=False):
-        if self._closed or self._current < 0 or not getattr(self, "_orbitals_shown", True):
+        if (self._closed or self._current < 0 or getattr(self, "_basis_blocked", False)
+                or not getattr(self, "_orbitals_shown", True)):
             return
         request=(self._current,id(self.grid),self._iso,getattr(self,"_analytic_normals",True),interactive,id(self.evaluator))
         if getattr(self,"_inflight_key",None)==request and self._pending_render is None and getattr(self,"_inflight_seq",None)==self._eval_seq:
@@ -391,7 +393,7 @@ class OrbitalRenderQueue:
                     return None
                 evaluation(0, "")
                 vals = evaluator.values_on_grid(idx, grid, progress=evaluation)
-                if not self._closed and grid is self.grid:
+                if current() and grid is self.grid:
                     disk.put_async(idx, grid, vals)
             if not current():
                 return vals, None

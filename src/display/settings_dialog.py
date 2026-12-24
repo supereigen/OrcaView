@@ -91,7 +91,7 @@ def _nav_title(key: str) -> str:
         "display": tr("三维显示"),
         "orca": tr("ORCA 与计算"),
         "interaction": tr("交互与快捷键"),
-        "storage": tr("导出与缓存"),
+        "storage": tr("保存、导出与缓存"),
         "update": tr("检查更新"),
     }.get(key, key)
 
@@ -172,7 +172,6 @@ class SettingsDialog(QDialog):
 
         self.nav = QListWidget(self)
         self.nav.setObjectName("settingsNav")
-        self.nav.setFixedWidth(210)
         self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.nav.setIconSize(QSize(16, 16))
         self.nav.setSpacing(1)
@@ -180,6 +179,7 @@ class SettingsDialog(QDialog):
             li = QListWidgetItem(draw_line_icon(icon_name, 16, T.TEXT_2), _nav_title(key))
             li.setData(Qt.ItemDataRole.UserRole, key)
             self.nav.addItem(li)
+        self._fit_nav()
         self.nav.currentRowChanged.connect(self._on_nav_changed)
         body.addWidget(self.nav)
 
@@ -744,6 +744,10 @@ class SettingsDialog(QDialog):
     def _build_storage_page(self) -> QWidget:
         page, lay = self._make_page()
 
+        from .save_preferences import SavePreferences
+        self.save_options = SavePreferences(page)
+        lay.addWidget(self.save_options)
+
         self._sec_exp = Section(tr("图像导出"), parent=page)
         fg = FormGrid(self._sec_exp, label_width=176)
 
@@ -1225,6 +1229,13 @@ class SettingsDialog(QDialog):
         self.nav.setCurrentRow(idx)
         self.stack.setCurrentIndex(idx)
 
+    def _fit_nav(self):
+        labels = [self.nav.item(i).text() for i in range(self.nav.count())]
+        extent = max((self.nav.fontMetrics().horizontalAdvance(t) for t in labels),default=0)
+        self.nav.setFixedWidth(max(210,min(252,extent+80)))
+        for i,label in enumerate(labels):
+            self.nav.item(i).setToolTip(label)
+
     def _on_nav_changed(self, row: int) -> None:
         if 0 <= row < self.stack.count():
             self.stack.setCurrentIndex(row)
@@ -1631,6 +1642,7 @@ class SettingsDialog(QDialog):
         self.chk_export_trans.setChecked(bool(settings.get("export_transparent", False)))
         self._sync_export_trans_state()
         self.chk_export_ssaa.setChecked(bool(settings.get("export_ssaa", True)))
+        self.save_options.load(settings)
         self.edit_export_dir.setText(str(settings.get("export_dir", "") or ""))
         self.spin_cache_limit.setValue(int(settings.get("cache_limit_mb", 20480) or 20480))
         self.lbl_cache_limit_gb.setText(f"{self.spin_cache_limit.value() / 1024.0:.1f} GB")
@@ -1683,6 +1695,7 @@ class SettingsDialog(QDialog):
             "export_transparent": bool(self.chk_export_trans.isChecked()) and fmt in ("png", "tiff"),
             "export_ssaa": bool(self.chk_export_ssaa.isChecked()),
             "export_dir": self.edit_export_dir.text().strip(),
+            **self.save_options.values(),
             "cache_limit_mb": int(self.spin_cache_limit.value()),
         }
 
@@ -1830,6 +1843,7 @@ class SettingsDialog(QDialog):
         self._sync_export_trans_state()
         self.chk_export_ssaa.setChecked(True)
         self.edit_export_dir.setText("")
+        self.save_options.load({})
         self.spin_cache_limit.setValue(20480)
 
     def on_language_changed(self) -> None:
@@ -1848,6 +1862,7 @@ class SettingsDialog(QDialog):
         self.setWindowTitle(tr("设置"))
         for idx, (key, _icon_name) in enumerate(_NAV_ITEMS):
             self.nav.item(idx).setText(_nav_title(key))
+        self._fit_nav()
         self.btn_reset.setText(tr("恢复默认设置"))
         self.btn_cancel.setText(tr("取消"))
         self.btn_apply.setText(tr("应用"))
@@ -1933,5 +1948,6 @@ class SettingsDialog(QDialog):
         self._sync_export_trans_state()
         self.chk_export_ssaa.setChecked(snap["export_ssaa"])
         self.edit_export_dir.setText(snap["export_dir"])
+        self.save_options.load(snap)
         self.spin_cache_limit.setValue(snap["cache_limit_mb"])
         self._refresh_cache_usage()

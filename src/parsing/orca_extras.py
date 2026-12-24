@@ -32,9 +32,15 @@ def parse_hirshfeld(text: str) -> list[dict]:
     if i < 0:
         return []
     out: list[dict] = []
-    for line in text[i:i + 40_000].splitlines():
+    from io import StringIO
+
+    stream = StringIO(text)
+    stream.seek(i)
+    for offset, line in enumerate(stream):
+        if offset > 40 and not out:
+            break
         m = re.match(
-            rf"^\s*(\d+)\s+([A-Za-z]{{1,2}})\s+({_NUM})\s+({_NUM})",
+            rf"^\s*(\d+)\s+([A-Za-z]{{1,2}})\s+({_NUM})\s+({_NUM})\s*$",
             line,
         )
         if m and m.group(2).capitalize() in ELEMENTS:
@@ -44,8 +50,16 @@ def parse_hirshfeld(text: str) -> list[dict]:
                 "charge": _f(m.group(3)), "decimals":len(m[3].partition(".")[2]),
                 "spin": _f(m.group(4)),
             })
-        elif out and line.strip().startswith("TOTAL"):
+        elif out:
+            if line.strip().upper().startswith("TOTAL"):
+                values = re.findall(_NUM, line)
+                if values and abs(sum(r["charge"] for r in out) - _f(values[0])) > max(
+                    0.002, len(out) * 1.0e-5
+                ):
+                    return []
             break
+    if any(v["index"]!=i for i,v in enumerate(out)):
+        return []
     return out
 
 
@@ -60,7 +74,9 @@ def parse_bond_orders_extra(text: str) -> dict[str, list[dict]]:
     if i < 0:
         i = text.rfind("Loewdin bond orders")
     if i >= 0:
-        for line in text[i:i + 30_000].splitlines():
+        for line in text[i:].splitlines()[1:]:
+            if re.search(r"(?i)MAYER|WIBERG|BOND ORDERS|ANALYSIS|SPECTRUM",line) or (res["loewdin"] and "B(" not in line):
+                break
             for m in re.finditer(
                 r"B\(\s*(\d+)-[A-Za-z]{1,2}\s*,\s*(\d+)-[A-Za-z]{1,2}\s*\)\s*:\s*" + f"({_NUM})",
                 line,
@@ -289,28 +305,13 @@ def parse_vcd(text: str) -> list[dict]:
 
 
 def parse_fluorescence(text: str) -> list[dict]:
-    """解析 ORCA ESD 荧光发射谱（如存在光谱峰表或 0-0 跃迁摘要）。"""
-    out: list[dict] = []
-    i = text.rfind("FLUORESCENCE SPECTRUM")
-    if i < 0:
-        i = text.find("ORCA EXCITED STATE DYNAMICS")
-    if i < 0:
-        return []
-    seg = text[i:i + 60_000]
-    for line in seg.splitlines():
-        # 兼容 Energy(cm-1/eV) Wavelength(nm) Intensity 格式
-        m = re.match(rf"^\s*({_NUM})\s+({_NUM})\s+({_NUM})\s*$", line)
-        if m:
-            x1, x2, inten = _f(m.group(1)), _f(m.group(2)), _f(m.group(3))
-            if inten > 0:
-                out.append({"energy_cm": x1, "wavelength_nm": x2, "intensity": inten})
-    return out
+    from .spectral_tables import emission
+    return emission(text,"FLUORESCENCE")
 
 
 def parse_xas_xps(text: str) -> tuple[list[dict], list[dict]]:
     """解析 XAS（核心激发吸收，能量 ≥ 50 eV 或 ORBWIN 核心窗口）与 XPS（结合能）。"""
     xas: list[dict] = []
-    xps: list[dict] = []
 
     # 仅看输入区与标题，避免把 ORCA 首页作者致谢里的 "ROCIS" 误判为 XAS
     head_inp = text[:60_000].upper()
@@ -340,91 +341,14 @@ def parse_xas_xps(text: str) -> tuple[list[dict], list[dict]]:
                             "fosc": _f(nums[3]),
                         })
 
-    # XPS：Core ionization / binding energy 块或 ΔSCF / Core-IP 表
-    for marker in ("XPS SPECTRUM", "CORE IONIZATION ENERGIES", "IONIZATION POTENTIALS"):
-        p = text.find(marker)
-        if p >= 0:
-            for line in text[p:p + 30_000].splitlines():
-                m = re.match(rf"^\s*(\S+)\s+({_NUM})\s+({_NUM})", line)
-                if m:
-                    try:
-                        be = _f(m.group(2))
-                        inten = _f(m.group(3))
-                        if be > 5.0:
-                            xps.append({"label": m.group(1), "binding_ev": be, "intensity": inten})
-                    except ValueError:
-                        continue
-            if xps:
-                break
-    return xas, xps
+    from .spectral_tables import core_photoemission
+    return xas, core_photoemission(text)
 
 
 def parse_nmr_2d(text: str) -> list[dict]:
-    """解析 NMR 自旋-自旋耦合常数（兼容 ORCA 6 汇总矩阵与逐对块，用于 2D NMR / COSY 交叉峰展示）。"""
-    out: list[dict] = []
-    # 1. ORCA 5/6 标准汇总矩阵：SUMMARY OF ISOTROPIC COUPLING CONSTANTS J (Hz)
-    s_pos = text.rfind("SUMMARY OF ISOTROPIC COUPLING CONSTANTS")
-    if s_pos >= 0:
-        seg = text[s_pos:s_pos + 80_000]
-        cols: list[tuple[int, str]] = []
-        seen: set[tuple[int, int]] = set()
-        for line in seg.splitlines()[1:]:
-            s = line.strip()
-            if not s or set(s) <= {"-", "="}:
-                if out and not s:
-                    break
-                continue
-            if s.startswith("NMR spin-spin") or s.startswith("Maximum memory"):
-                break
-            # 列头行：如 "0 C        2 H        3 H        4 H        5 H"
-            hdr_pairs = re.findall(r"(\d+)\s+([A-Za-z]{1,2})\b", line)
-            rm = re.match(r"^\s*(\d+)\s+([A-Za-z]{1,2})\s+([-+\d.].+)$", line)
-            if rm and cols:
-                ra = int(rm.group(1))
-                ea = rm.group(2).capitalize()
-                vals = re.findall(_NUM, rm.group(3))
-                for (cb, eb), v in zip(cols, vals):
-                    if cb > ra and (ra, cb) not in seen:
-                        jv = _f(v)
-                        if abs(jv) > 1e-6:
-                            seen.add((ra, cb))
-                            out.append({
-                                "atom_a": ra,
-                                "element_a": ea,
-                                "atom_b": cb,
-                                "element_b": eb,
-                                "j_hz": jv,
-                            })
-            elif len(hdr_pairs) >= 2:
-                cols = [(int(idx), el.capitalize()) for idx, el in hdr_pairs]
-        if out:
-            return out
-
-    # 2. 逐对详细块兜底
-    i = text.rfind("NMR SPIN-SPIN COUPLING CONSTANTS")
-    if i < 0:
-        return []
-    seg = text[i:i + 80_000]
-    pat = re.compile(
-        r"NUCLEUS\s+A\s*=\s*(\d+)\s*([A-Za-z]{1,2}).*?NUCLEUS\s+B\s*=\s*(\d+)\s*([A-Za-z]{1,2})",
-        re.S,
-    )
-    matches = list(pat.finditer(seg))
-    for idx, m in enumerate(matches):
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(seg)
-        sub = seg[m.start():end]
-        jm = re.search(rf"Total\s+J\s+coupling.*?iso\s*=\s*({_NUM})", sub, re.I)
-        if not jm:
-            jm = re.search(rf"Total\s+iso\s*=\s*({_NUM})", sub, re.I)
-        if jm:
-            out.append({
-                "atom_a": int(m.group(1)),
-                "element_a": m.group(2).capitalize(),
-                "atom_b": int(m.group(3)),
-                "element_b": m.group(4).capitalize(),
-                "j_hz": _f(jm.group(1)),
-            })
-    return out
+    """Signed total isotropic couplings from all matrix blocks or pair tensors."""
+    from core.nmr_records import read_nmr
+    return read_nmr(text)[1]
 
 
 # ---------------------------------------------------------------- IRC 汇总
@@ -450,122 +374,127 @@ def parse_irc_summary(text: str) -> list[dict]:
 
 # ---------------------------------------------------------------- MD（ORCA AIMD）
 
-def parse_md_out(text: str, source_path: str | Path | None = None) -> tuple[bool, list[dict], list[dict]]:
-    """解析 ORCA AIMD 输出中的时间步热力学记录与伴随轨迹文件。
+def _trajectory(path, header, elements=()):
+    if path is None:
+        return []
+    from .formats import parse_xyz_frames
 
-    返回 (is_md, md_steps, md_frames)。
-    """
-    is_md = (
-        "AB INITIO MOLECULAR DYNAMICS" in text.upper()
-        or "ORCA MOLECULAR DYNAMICS" in text.upper()
-        or "%MD" in text[:100_000].upper()
+    src = Path(path)
+    # A sibling named "trajectory.xyz" is not evidence of a shared calculation.
+    names = re.findall(
+        r'(?im)(?:dump\s+position\b[^\n]*?filename|dump:\s+will write position\b[^\n]*?\bto)\s*(?:=|:)?\s*["\x27]?([^"\x27\r\n]+?\.xyz)\b',
+        header,
     )
-    if not is_md:
-        return False, [], []
+    names.extend(src.stem + suffix for suffix in ("-postrj-all.xyz", "_trj.xyz", "_md.xyz"))
+    parent = src.resolve().parent
+    for name in dict.fromkeys(names):
+        candidate = (parent / name).resolve()
+        if not candidate.is_relative_to(parent) or not candidate.is_file():
+            continue
+        frames = parse_xyz_frames(candidate)
+        if not frames:
+            continue
+        expected = elements or [a["symbol"] for a in frames[0]["atoms"]]
+        if all([a["symbol"] for a in f["atoms"]] == expected for f in frames):
+            return frames
+    return []
 
-    steps: list[dict] = []
-    # 兼容两种常见 ORCA MD 块格式
-    blocks = list(re.finditer(
-        r"(?:AB INITIO MOLECULAR DYNAMICS STEP|MD\s+STEP)\s+(\d+)",
-        text, re.I,
-    ))
-    for k, m in enumerate(blocks):
-        end = blocks[k + 1].start() if k + 1 < len(blocks) else min(len(text), m.end() + 4000)
-        seg = text[m.start():end]
-        step_num = int(m.group(1))
-        tm = re.search(rf"(?:Current simulation time|Time)\s*:\s*({_NUM})\s*fs", seg, re.I)
-        ep = re.search(rf"Potential Energy.*?:\s*({_NUM})", seg, re.I)
-        ek = re.search(rf"Kinetic Energy.*?:\s*({_NUM})", seg, re.I)
-        et = re.search(rf"Total Energy.*?:\s*({_NUM})", seg, re.I)
-        temp = re.search(rf"(?:System )?Temperature\s*:\s*({_NUM})\s*K", seg, re.I)
-        steps.append({
-            "step": step_num,
-            "time_fs": _f(tm.group(1)) if tm else float(step_num),
-            "e_pot_eh": _f(ep.group(1)) if ep else None,
-            "e_kin_eh": _f(ek.group(1)) if ek else None,
-            "e_tot_eh": _f(et.group(1)) if et else None,
-            "temperature_k": _f(temp.group(1)) if temp else None,
-        })
 
-    # 2. ORCA 6.x 表格格式：Step | Sim. Time | Iter | t_Ener | t_Grad | Temp | E_Kin | E_Pot | E_Tot ...
-    if not steps:
-        m_start = re.search(r"Starting MD loop for\s+\d+\s+steps", text)
-        if m_start:
-            seg = text[m_start.end():m_start.end() + 500_000]
-            end_m = seg.find("Finished MD run")
-            if end_m > 0:
-                seg = seg[:end_m]
-            for line in seg.splitlines():
-                parts = line.split()
-                # Step, Sim.Time, Iter, t_Ener, [t_Grad], Temp, E_Kin, E_Pot, E_Tot, ...
-                if len(parts) >= 8 and parts[0].isdigit():
-                    try:
-                        step_num = int(parts[0])
-                        t_fs = float(parts[1])
-                        # 第 0 步 t_Grad 列为空，共 8 列；后续步共 10~11 列
-                        if len(parts) >= 9:
-                            temp_k = float(parts[5])
-                            e_kin = float(parts[6])
-                            e_pot = float(parts[7])
-                            e_tot = float(parts[8])
-                        else:
-                            temp_k = float(parts[4])
-                            e_kin = float(parts[5])
-                            e_pot = float(parts[6])
-                            e_tot = float(parts[7])
-                        steps.append({
-                            "step": step_num,
-                            "time_fs": t_fs,
-                            "e_pot_eh": e_pot,
-                            "e_kin_eh": e_kin,
-                            "e_tot_eh": e_tot,
-                            "temperature_k": temp_k,
-                        })
-                    except ValueError:
-                        continue
+def _md_stats(source_path, parser, job):
+    """A sidecar may supply energies only when its schema and units are identifiable."""
+    source = Path(source_path)
+    path = source.with_name(source.stem + "-md-ener.csv")
+    if not path.is_file():
+        return
+    with path.open(encoding="utf-8-sig", errors="replace") as data:
+        parser.in_table = True
+        for line in data:
+            if ";" not in line:
+                continue
+            values = line.strip().lstrip("# ").replace(";", "|")
+            if not parser.headers and "STEP" not in values.upper():
+                continue
+            parser.feed(values, values.upper(), job)
 
-    # 3. 伴随 *-md-ener.csv 兜底（ORCA 6.x 自动生成分号分隔能量/温度表）
-    if not steps and source_path is not None:
-        src = Path(source_path)
-        csv_cand = src.with_name(src.stem + "-md-ener.csv")
-        if csv_cand.is_file():
-            for raw in csv_cand.read_text(encoding="utf-8", errors="replace").splitlines():
-                ln = raw.strip()
-                if not ln or ln.startswith("#"):
-                    continue
-                cols = [c.strip() for c in ln.split(";")]
-                if len(cols) >= 9 and cols[0].isdigit():
-                    try:
-                        steps.append({
-                            "step": int(cols[0]),
-                            "time_fs": float(cols[1]),
-                            "temperature_k": float(cols[5]) if cols[5] else None,
-                            "e_kin_eh": float(cols[6]) if cols[6] else None,
-                            "e_pot_eh": float(cols[7]) if cols[7] else None,
-                            "e_tot_eh": float(cols[8]) if cols[8] else None,
-                        })
-                    except ValueError:
-                        continue
 
-    # 查找伴随的轨迹 xyz 文件
-    frames: list[dict] = []
-    if source_path is not None:
-        src = Path(source_path)
-        traj_candidates: list[Path] = []
-        # 从输出文本里读 dump filename
-        for fm in re.finditer(r'(?:filename|written to)\s*:?\s*"?([^\s"\r\n]+\.xyz)"?', text[:120_000], re.I):
-            traj_candidates.append(src.parent / fm.group(1))
-        traj_candidates.extend([
-            src.with_name(src.stem + "-postrj-all.xyz"),
-            src.with_name(src.stem + "_trj.xyz"),
-            src.with_name(src.stem + "_md.xyz"),
-            src.parent / "trajectory.xyz",
-            src.parent / "md.xyz",
-        ])
-        for cand in traj_candidates:
-            if cand.is_file():
-                from .formats import parse_xyz_frames
-                frames = parse_xyz_frames(cand)
-                if frames:
-                    break
-    return True, steps, frames
+def _md_lines(source, encoding):
+    if not encoding:
+        yield from source.splitlines()
+        return
+    import codecs
+    from core.cancellation import parsing_checkpoint
+
+    decode = codecs.getincrementaldecoder(encoding)(errors="replace")
+    tail = ""
+    for i in range(0, len(source), 262144):
+        parsing_checkpoint()
+        data = tail + decode.decode(source[i : i + 262144])
+        rows = data.split("\n")
+        tail = rows.pop()
+        for row in rows:
+            yield row.rstrip("\r")
+    tail += decode.decode(b"", final=True)
+    if tail:
+        yield tail.rstrip("\r")
+
+
+def parse_md_out(text, source_path=None, *, encoding=None, elements=(), job=1):
+    """One decoder for the live monitor and plain/mapped result readers."""
+    from core.dynamics import Dynamics, frame_links
+    from core.cancellation import parsing_checkpoint
+
+    if encoding:
+        header = text[:240_000].decode(encoding, errors="replace")
+    else:
+        header = text[:120_000]
+    explicit = bool(
+        re.search(
+            r"(?im)(?:AB INITIO|ORCA)\s+MOLECULAR DYNAMICS|^\s*(?:\|\s*\d+>\s*)?%MD\b|STARTING MD LOOP|\bMD\s+STEP\s+\d+|!\s*[^\n]*\bMD\b",
+            header,
+        )
+    )
+    if not explicit:
+        # Some ORCA versions print long basis lists before the first MD banner.
+        markers = (
+            "Starting MD loop for",
+            "AB INITIO MOLECULAR DYNAMICS STEP",
+            "ORCA MOLECULAR DYNAMICS",
+            "MD STEP ",
+        )
+        if not any(text.find(m.encode(encoding) if encoding else m) >= 0 for m in markers):
+            return False, [], []
+    decoder = Dynamics(history=True)
+    for i, line in enumerate(_md_lines(text, encoding)):
+        if i % 2048 == 0:
+            parsing_checkpoint()
+        if not line.strip():
+            continue
+        if re.match(r"^\s*\|\s*\d+>", line):
+            continue
+        decoder.feed(line, line.upper(), job)
+    if not decoder.rows and not decoder.history and source_path is not None:
+        _md_stats(source_path, decoder, job)
+    records = decoder.history + decoder.rows
+    steps = []
+    for row in records:
+        steps.append(
+            dict(
+                step=row["step"],
+                time_fs=row["time_fs"],
+                time_source=row["time_source"],
+                temperature_k=row["temp_k"],
+                e_kin_eh=row["e_kin"],
+                e_pot_eh=row["e_pot"],
+                e_tot_eh=row["e_tot"],
+                job=job,
+                segment=row["segment"],
+                raw=row["raw"],
+            )
+        )
+    frames = _trajectory(source_path, header, elements)
+    for i, k in frame_links(steps, frames).items():
+        steps[i]["frame_index"] = k
+        frames[k].update(
+            md_step=steps[i]["step"], time_fs=steps[i]["time_fs"], segment=steps[i]["segment"]
+        )
+    return True,steps,frames

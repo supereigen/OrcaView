@@ -17,7 +17,7 @@ class ParallelQueueMixin:
         if not self._validate_all_jobs():
             return
         text = self._final_text()
-        suggested = self.structure.get("suggested_input", "job.inp")
+        suggested = self._suggested_input()
         sug_p = Path(suggested)
         seq = 2
         while self._scheduler.find_active(sug_p):
@@ -46,6 +46,7 @@ class ParallelQueueMixin:
         if not res.ok:
             QMessageBox.warning(self, tr("写入失败"), res.message)
             return
+        self._input_written(path)
         self._persist_job_memory(extra_paths=[path])
         self._scheduler.add_job(
             path, overwrite=approved,

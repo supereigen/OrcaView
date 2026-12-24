@@ -32,6 +32,8 @@ DEFAULT_PRIORITY: dict[str, int] = {
     "nmr": 30,
     "raman": 32,
     "uvvis": 34,
+    "esd": 35,
+    "other_spectra": 36,
     "charges": 40,
     "bond_orders": 50,
     "orbitals": 60,

@@ -5,6 +5,11 @@
 """
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from modules.structure_viewer import StructureCanvas, StructurePanel
+
 import gc
 import os
 import sys
@@ -188,6 +193,8 @@ class MainWindow(
         self._shortcut_open.activated.connect(self._pick_file)
         self._shortcut_save = QShortcut(QKeySequence.Save, self)
         self._shortcut_save.activated.connect(self._save_current_structure)
+        self._shortcut_save_as = QShortcut(QKeySequence("Ctrl+Shift+S"), self)
+        self._shortcut_save_as.activated.connect(lambda: self._save_current_structure(force_dialog=True))
         self._shortcut_new = QShortcut(QKeySequence.New, self)
         self._shortcut_new.activated.connect(self._new_document)
         self._shortcut_close_tab = QShortcut(QKeySequence("Ctrl+W"), self)
@@ -438,6 +445,8 @@ class MainWindow(
                 self._v2_priority_panel.close_all_detached()
             except Exception:  # noqa: BLE001
                 swallowed("app.main.closeEvent")
+        if self._monitor_hub is not None:
+            self._monitor_hub.shutdown()
         for w in list(getattr(self, "_child_windows", [])) + \
                 list(getattr(self, "_orbital_windows", [])):
             try:
@@ -603,7 +612,7 @@ class MainWindow(
         _add_tool_act("结果汇总…", self._open_results_table)
         self.tools_menu.addSeparator()
         _add_tool_act("启动 ORCA 计算并监控…", self._launch_and_monitor_orca)
-        _add_tool_act("作业监控…", self._open_job_monitor)
+        _add_tool_act("计算监控…", self._open_job_monitor)
         for title, key in (("任务队列与调度…", "scheduler"), ("进程管理…", "processes"), ("批处理…", "batch")):
             _add_tool_act(title, lambda checked=False, k=key: self._on_sidebar_action(k))
         self.tools_menu.addSeparator()
@@ -959,6 +968,13 @@ class MainWindow(
                     self.lbl_stats.setText(header)
                 if idx == self._active and self._editing and getattr(self, "_view_stats_before_edit", ""):
                     self._view_stats_before_edit = header
+            if doc.get("kind")=="blank" and "_blank_no" in doc and not doc.get("saved_path"):
+                name = tr("未命名 {n}",n=doc["_blank_no"])
+                doc.update(title=name,window_title=f"{APP_NAME} — {name}")
+                self._tabbar.setTabText(idx,name)
+                self._tabbar.setTabToolTip(idx,tr("新建空白文档"))
+                if idx==self._active:
+                    self.setWindowTitle(doc["window_title"])
             if "_paste_no" not in doc or doc.get("saved_path"):
                 continue
             old = doc["title"]
@@ -981,7 +997,10 @@ class MainWindow(
                 if idx == self._active and self.lbl_status.text() == status:
                     self.lbl_status.setText(doc["_paste_status"])
         cur_status = self.lbl_status.text()
-        if (cur_status.startswith(("原子着色", "Atom colors ·")) and self.canvas is not None
+        notice = getattr(self, "_monitor_notice", None)
+        if notice and cur_status == notice[0]:
+            self._announce_monitor(notice[1], remote=notice[2])
+        elif (cur_status.startswith(("原子着色", "Atom colors ·")) and self.canvas is not None
                 and self.canvas._attr_colors is not None):
             doc = self._doc_by_path(None) or {}
             charge_panel = doc.get("_charge_widget")
@@ -1189,7 +1208,7 @@ class MainWindow(
         has_cycle_tags = False
         matched_idx: int | None = None
         for i, fr in enumerate(frames):
-            cyc = fr.get("opt_cycle")
+            cyc = fr.get("opt_cycle", fr.get("opt_final_step"))
             if cyc is not None:
                 try:
                     cyc_i = int(cyc)
@@ -1589,30 +1608,26 @@ class MainWindow(
             return found
 
         need = "orca_2mkl.exe" if require_2mkl else "orca.exe"
-        msg = (
-            f"{reason + '需要调用 ' if reason else '当前操作需要调用 '}{need}，"
-            f"但尚未在系统配置或环境变量中检测到 ORCA 安装目录。\n\n"
-            f"是否立即选择本机 ORCA 安装目录？"
-        )
+        msg=tr("未找到 {exe}。现在选择 ORCA 安装目录？",exe=need)
         ans = QMessageBox.question(
-            self, "需要指定 ORCA 安装目录", msg,
+            self, tr("查找 ORCA"), msg,
             QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes,
         )
         if ans != QMessageBox.Yes:
             return ""
         while True:
             d = QFileDialog.getExistingDirectory(
-                self, f"请选择包含 {need} 的 ORCA 安装目录", found or ""
+                self, tr("选择包含 {exe} 的目录",exe=need), found or ""
             )
             if not d:
                 return ""
             if _valid(d):
                 settings.set("orca_dir", d)
-                self.lbl_status.setText(f"已配置 ORCA 安装目录：{d}")
+                self.lbl_status.setText(tr("ORCA 目录 · {path}",path=d))
                 return d
             retry = QMessageBox.warning(
-                self, "目录未包含 ORCA 程序",
-                f"所选目录中未找到 {need}：\n{d}\n\n请重新选择正确的 ORCA 安装目录。",
+                self, tr("查找 ORCA"),
+                tr("目录中没有 {exe}。请重新选择。",exe=need),
                 QMessageBox.Retry | QMessageBox.Cancel, QMessageBox.Retry,
             )
             if retry != QMessageBox.Retry:
@@ -1708,6 +1723,25 @@ class MainWindow(
             return list(canvas.symbols), np.array(canvas.coords, dtype=np.float64, copy=True)
         return [], np.zeros((0, 3), dtype=np.float64)
 
+    def _edit_save_draft(self, doc, struct, text, *, changed=False):
+        """Open the regular input editor, including a changed Cartesian geometry."""
+        if self._doc_by_path(None) is not doc:
+            return
+        from modules.structure_editor.io import read_orca_inp
+        import re
+        draft = text.removeprefix("\ufeff")
+        if changed and re.search(r"(?im)^[ \t]*\*[ \t]*xyz\b", draft):
+            try:
+                edited = read_orca_inp(draft)
+            except (IndexError, ValueError, OSError):
+                pass
+            else:
+                if edited.atoms:
+                    struct = edited
+        self._generate_input([atom.symbol for atom in struct.atoms],
+                             [atom.position for atom in struct.atoms],
+                             save_draft=draft, draft_edited=changed)
+
     def _edit_recovered_input(self, doc, text: str) -> None:
         # A detached result panel can belong to a different document.
         idx = next((i for i, item in enumerate(self._docs) if item is doc), None)
@@ -1760,7 +1794,8 @@ class MainWindow(
     def _generate_input(self, symbols, coords, *, initial_tab: str | None = None,
                         queue_mode: str | None = None,
                         preset_calc: str | None = None,
-                        restored_input: str | None = None, vibration_geometry=False):
+                        restored_input: str | None = None, vibration_geometry=False,
+                        save_draft: str | None = None, draft_edited=False):
         from pathlib import Path
         from modules.job_submit import build_dialog
 
@@ -1777,7 +1812,9 @@ class MainWindow(
             if (self._editing and self._editor_vc is not None)
             else (list(self.canvas.selected) if self.canvas is not None else [])
         )
-        electronic = (self._editor_vc._parse_data or {}) if self._editing and self._editor_vc else self._meta
+        from core.orca_coordinates import editor_metadata
+        electronic = (editor_metadata(self._editor_vc.struct, self._editor_vc._parse_data)
+                      if self._editing and self._editor_vc else self._meta)
         structure = {
             "symbols": symbols,
             "coords": np.asarray(coords, dtype=np.float64),
@@ -1790,35 +1827,66 @@ class MainWindow(
             "atom_groups": atom_groups,
             "selected_atoms": selected_atoms,
             "source_path": str(source) if source else "",
+            "transient_source": bool((doc or {}).get("_ssh_mirror")),
             "saved_job_state": None if vibration_geometry else (doc or {}).get("job_submit_state"),
             "vibration_geometry": vibration_geometry,
+            "external_geometry": electronic.get("external_geometry"),
             "restored_input": restored_input,
+            "save_draft": save_draft, "draft_edited": draft_edited,
             "source_input": (self._meta.get("input_echo") or
                              ("! " + self._meta["route"] if self._meta.get("route") else ""))
                             if source and source.suffix.lower() in (".out", ".log") else "",
         }
-        if restored_input or structure["source_input"]:
-            import re
-            # Preserve ORCA fragment suffixes without treating C(1) as a new element.
-            raw = restored_input or structure["source_input"]
-            coords_block = re.search(r"(?ims)^\s*\*\s*xyz\s+[-+]?\d+\s+\d+[^\n]*\n(.*?)^\s*\*", raw)
-            if coords_block:
-                names = re.findall(r"(?m)^[ \t]*([a-zA-Z]{1,3})(\(\s*\d+\s*\))?[ \t]+(?=[+\d.-])",
-                                   coords_block[1])
-                if [el.capitalize() for el, _ in names] == list(symbols):
-                    structure["xyz_labels"] = [a + b for a, b in names]
+        from core.orca_coordinates import attributes, fields, inline
+
+        raw = save_draft or restored_input or structure["source_input"]
+        try:
+            known = electronic
+            if raw:
+                centers = inline(raw)
+                if centers:
+                    known = attributes(centers)
+            labels, tails = fields(known, symbols)
+        except ValueError as exc:
+            if restored_input or save_draft:
+                # Retain the raw text for deliberate edits, never substitute a different geometry.
+                structure["geometry_warning"] = str(exc)
+            else:
+                self.lbl_status.setText(str(exc))
+                return
+        else:
+            if labels != list(symbols) or any(tails):
+                structure.update(xyz_labels=labels, xyz_annotations=tails)
         if source:
             structure["suggested_input"] = (
                 str(source) if source.suffix.lower() == ".inp"
                 else str(source.with_name(f"{source.stem}_job.inp"))
             )
+        def launch_input(path, *, overwrite=None):
+            return self._run_generated_job(path, overwrite=overwrite,
+                                           progress=getattr(dlg, "_launch_progress", None))
         dlg = build_dialog(
             self, structure,
-            run_requested=self._run_generated_job,
+            run_requested=launch_input,
             cluster_monitor=self._open_remote_output,
             pick_atoms=self._pick_atoms_from_viewport,
             initial_tab=initial_tab,
         )
+        def input_saved(path):
+            from app.save_preview import bind_target
+            if doc is not None and any(item is doc for item in self._docs):
+                baseline = None
+                if self._doc_by_path(None) is doc:
+                    from modules.structure_editor.io import geometry_snapshot
+                    if self._editing and self._editor_vc is not None:
+                        baseline = geometry_snapshot(self._editor_vc.struct,self._editor_vc._parse_data)
+                    elif self.canvas is not None:
+                        baseline = (tuple((el,*map(float,coord)) for el,coord in
+                                          zip(self.canvas.symbols,self.canvas.coords)),
+                                    self._meta.get("charge"),self._meta.get("multiplicity"))
+                bind_target(self,doc,path,generated=True,snapshot=baseline)
+        if hasattr(dlg,"inputSaved"):
+            dlg.inputSaved.connect(input_saved)
         if preset_calc and hasattr(dlg, "apply_calc_preset"):
             dlg.apply_calc_preset(preset_calc)
         if queue_mode and hasattr(dlg, "_seg_queue_mode"):
@@ -2333,78 +2401,8 @@ class MainWindow(
             )
 
     def _save_current_structure(self, _checked=False, *, force_dialog: bool = False):
-        """Ctrl+S / 保存结构：.out 等非直接可写源默认弹保存路径对话框（支持 .inp / .xyz）。"""
-        from pathlib import Path as _P
-        from PySide6.QtWidgets import QFileDialog
-        from modules.structure_editor.io import save_structure
-        from modules.structure_editor.model import Atom, Structure
-
-        doc = self._doc_by_path(self._current_path)
-
-        # 编辑模式下保存的是编辑器里的结构
-        if getattr(self, "_editing", False) and self._editor_vc is not None:
-            try:
-                out = self._editor_vc._save(force_dialog=force_dialog)
-            except OSError as exc:
-                self.lbl_status.setText(tr("保存失败：{error}", error=str(exc)))
-                return None
-            if out is not None:
-                if doc is not None:
-                    doc["dirty"] = False
-                    doc["saved_path"] = str(out)
-                    self._refresh_watch_baseline(doc, out)
-                self.lbl_status.setText(tr("已保存：{path}", path=str(out)))
-            return out
-
-        if self.canvas is None or not len(self.canvas.symbols):
-            return None
-
-        src = _P(self._current_path) if self._current_path else None
-        src_ext = src.suffix.lower() if src is not None else ""
-        saved_path = _P(doc["saved_path"]) if (doc and doc.get("saved_path")) else None
-        if saved_path is None and src is not None and src_ext in (".xyz", ".inp"):
-            saved_path = src
-
-        need_dialog = force_dialog or saved_path is None or src_ext not in (".xyz", ".inp")
-        if need_dialog:
-            if src_ext == ".out" or src is None:
-                default_ext = ".inp"
-                filters = tr("ORCA 输入文件 (*.inp);;XYZ 结构文件 (*.xyz)")
-            else:
-                default_ext = ".xyz"
-                filters = tr("XYZ 结构文件 (*.xyz);;ORCA 输入文件 (*.inp)")
-            if saved_path is not None:
-                default_name = str(saved_path)
-            elif src is not None:
-                default_name = str(src.with_suffix(default_ext))
-            else:
-                default_name = os.path.join(os.path.expanduser("~"), f"structure{default_ext}")
-            chosen, selected_filter = QFileDialog.getSaveFileName(
-                self, tr("保存结构"), default_name, filters)
-            if not chosen:
-                return None
-            out = _P(chosen)
-            if not out.suffix:
-                out = out.with_suffix(".inp" if ".inp" in (selected_filter or "") else ".xyz")
-        else:
-            out = saved_path
-
-        struct = Structure([Atom(s, float(c[0]), float(c[1]), float(c[2]))
-                            for s, c in zip(self.canvas.symbols, self.canvas.coords)])
-        try:
-            frame = self._frame_idx if self._frames else (doc or {}).get("edited_frame")
-            save_structure(struct, out, src, self._meta, frame)
-        except OSError as exc:
-            self.lbl_status.setText(tr("保存失败：{error}", error=str(exc)))
-            return None
-
-        if doc is not None:
-            doc["dirty"] = False
-            doc["saved_path"] = str(out)
-            self._refresh_watch_baseline(doc, out)
-        self.lbl_status.setText(tr("已保存：{path}", path=str(out)))
-        return out
-
+        from app.save_preview import save_current
+        return save_current(self, force_dialog=force_dialog)
 
     def _set_header(self, formula: str, charge=None, multiplicity=None, extra: str = "",
                     n_atoms: int | None = None, n_faces: int | None = None) -> None:
@@ -2470,11 +2468,11 @@ class MainWindow(
         if getattr(self, "_editing", False):
             self._exit_edit_mode()
         self._blank_seq += 1
-        title = f"未命名 {self._blank_seq}"
-        doc = {"path": "", "kind": "blank", "title": title,
+        title = tr("未命名 {n}", n=self._blank_seq)
+        doc = {"path": "", "kind": "blank", "title": title, "_blank_no": self._blank_seq,
                "orbital_win": None, "frame_idx": 0, "vib_offsets": {}}
         self._docs.append(doc)
-        idx = self._add_chrome_tab(title, "新建空白文档")
+        idx = self._add_chrome_tab(title, tr("新建空白文档"))
         self._tab_strip.show()
         self._tabbar.setCurrentIndex(idx)
         if self._tabbar.currentIndex() == idx and getattr(self, "_active", -1) != idx:
@@ -2687,6 +2685,8 @@ class MainWindow(
         struct = Structure([Atom(s, float(x), float(y), float(z))
                             for s, (x, y, z) in
                             zip(self.canvas.symbols, self.canvas.coords)])
+        from core.orca_coordinates import restore_centers
+        restore_centers(struct, self._meta)
         for i, j, order in self.canvas.bond_overrides:
             struct.set_bond_order(i, j, order)
         doc = self._doc_by_path(self._current_path)
@@ -2722,6 +2722,7 @@ class MainWindow(
         vc.settings_requested = lambda: self._open_settings("display")
         vc.preset_changed_requested = self._on_preset_selected
         vc.quality_requested = self._on_quality
+        vc.overlay_hit_test = self._monitor_overlay_at
         vc.save_requested = self._save_current_structure
         vc.export_requested = self._export_view
         vc.set_label_mode(self.canvas.label_mode)
@@ -3013,9 +3014,19 @@ class MainWindow(
                 doc["edited_frame"] = vc._source_frame
                 if (doc.get("job_submit_state") or {}).get("session_input"):
                     doc.pop("job_submit_state", None)
-                for key in ("charge", "multiplicity"):
-                    if key in (vc._parse_data or {}):
-                        self._meta[key] = vc._parse_data[key]
+                from core.orca_coordinates import editor_metadata
+
+                fresh = editor_metadata(vc.struct, vc._parse_data)
+                for key in (
+                    "charge",
+                    "multiplicity",
+                    "xyz_labels",
+                    "xyz_annotations",
+                    "isotope_masses",
+                    "nuclear_charges",
+                ):
+                    if key in fresh:
+                        self._meta[key] = fresh[key]
                 doc["meta"] = self._meta
             if getattr(vc, "_saved_path", None) is not None:
                 doc["saved_path"] = str(vc._saved_path)

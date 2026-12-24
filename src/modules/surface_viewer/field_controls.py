@@ -99,6 +99,9 @@ class FieldControls(QWidget):
         self.molden_row = _row(self.notice, self.select_molden)
         self.molden_row.layout().setStretch(0, 1)
         v.addWidget(self.molden_row)
+        from display.molden_choice import BasisChoice
+        self.basis_choice = BasisChoice()
+        v.addWidget(self.basis_choice)
         self.charge_type = QComboBox()
         self.charge_type.currentIndexChanged.connect(self._update)
         v.addWidget(self.charge_type)
@@ -258,6 +261,7 @@ class FieldControls(QWidget):
     def set_notice(self, state=""):
         self._file_state = state
         filename = self.files["molden"]
+        self.basis_choice.bind(filename if self.source.currentData() == "molden" else "")
         if not filename:
             text = tr("未找到同名 Molden 文件，请手动选择。")
         elif state == "ready":
@@ -285,6 +289,7 @@ class FieldControls(QWidget):
     def _visibility(self):
         src = self.source.currentData()
         self.molden_row.setVisible(src == "molden")
+        self.basis_choice.bind(self.files.get("molden") if src == "molden" else "")
         self.charge_type.setVisible(src == "charges")
         for k, (row, b, text) in self.file_rows.items():
             row.setVisible(src == "cube")

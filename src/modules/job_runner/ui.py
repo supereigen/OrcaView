@@ -12,28 +12,30 @@
 """
 from __future__ import annotations
 
+from collections import deque
 import os
 import re
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut,
     QSyntaxHighlighter, QTextCharFormat, QTextCursor,
 )
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
+    QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QSizePolicy, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout,
     QWidget,
 )
 
 from core import settings, ui_tokens as T
-from core.i18n import attach_retranslator, option_text, tr
+from core.i18n import attach_retranslator, get_language, option_text, tr
 from core.tasks import run_in_background
 
 from . import runner
+from .units import ENERGY, SYMBOL, coordinate_unit, difference, fmt, ratio
 from html import escape
 from .remote_ui import RemoteMonitorMixin
 from .charts import (
@@ -42,9 +44,9 @@ from .charts import (
     OptMetricPlot, ProfileLinePlot, ResourceLinePlot, ScfSinglePlot,
     DisplacementMap, StickSpectrumPlot, ThresholdMetricPlot, make_nav_icon,
 )
-from .parser import OutMonitor, detect_input_hints, extract_route
+from .parser import OutMonitor, local_hints
+from .task_status import format_elapsed as _fmt_elapsed, format_runtime as _fmt_orca_runtime
 
-_EH_TO_KCAL = 627.5094740631
 
 _MON_QSS = f"""
 QMainWindow#jobMonitorWindow {{
@@ -332,37 +334,8 @@ def _ui_font(pt: float = 8.8, bold: bool = False, mono: bool = False) -> QFont:
     return f
 
 
-def _fmt_elapsed(sec: float) -> str:
-    s = max(0, int(sec))
-    h, rem = divmod(s, 3600)
-    m, sec_i = divmod(rem, 60)
-    return f"{h:02d}:{m:02d}:{sec_i:02d}" if h > 0 else f"{m:02d}:{sec_i:02d}"
-
-
-def _fmt_orca_runtime(raw: str | None) -> str:
-    if not raw:
-        return ""
-    m = re.search(
-        r"(\d+)\s*days?\s+(\d+)\s*hours?\s+(\d+)\s*minutes?\s+(\d+)\s*seconds?(?:\s+(\d+)\s*msec)?",
-        raw, re.I,
-    )
-    if not m:
-        return raw.strip()
-    d, h, mn, s, ms = (int(m.group(i) or 0) for i in range(1, 6))
-    parts: list[str] = []
-    if d:
-        parts.append(f"{d}d")
-    if h or d:
-        parts.append(f"{h}h")
-    if mn or h or d:
-        parts.append(f"{mn}m")
-    sec_val = s + ms / 1000.0
-    parts.append(f"{sec_val:.1f}s" if not (d or h) else f"{s}s")
-    return " ".join(parts)
-
-
 def _fmt_mb(mb: float) -> str:
-    return f"{mb / 1024.0:.2f} GB" if mb >= 1024.0 else f"{mb:.1f} MB"
+    return f"{mb / 1024.0:.2f} GiB" if mb >= 1024.0 else f"{mb:.1f} MiB"
 
 
 def _fmt_val(val: float | None) -> str:
@@ -371,6 +344,20 @@ def _fmt_val(val: float | None) -> str:
     if abs(val) < 1e-3 or abs(val) >= 1e3:
         return f"{val:.2e}"
     return f"{val:.5f}"
+
+
+def _unit_choice(parent, changed):
+    combo = QComboBox(parent)
+    combo.setAccessibleName(tr("能量单位"))
+    for unit in ("kcal", "eh", "kj", "ev"):
+        combo.addItem(SYMBOL[unit],unit)
+    combo.currentIndexChanged.connect(lambda *_: changed(combo.currentData()))
+    return combo
+
+
+def _coord_values(labels, row):
+    return " · ".join(f"{label} {value:.4g} {coordinate_unit(label)}".rstrip()
+                      for label,value in zip(labels,row.get("coords",())) if value is not None)
 
 
 def _make_pill_switcher(
@@ -517,9 +504,9 @@ class _OrcaLogHighlighter(QSyntaxHighlighter):
         ]
 
     def highlightBlock(self, text: str) -> None:
-        for pat, fmt in self._rules:
+        for pat, style in self._rules:
             for m in pat.finditer(text):
-                self.setFormat(m.start(), m.end() - m.start(), fmt)
+                self.setFormat(m.start(), m.end() - m.start(), style)
 
 
 class _PlotCard(QFrame):
@@ -581,7 +568,7 @@ class _PlotCard(QFrame):
         v.addLayout(row1)
 
         # 第二层：等宽主读数 │ 静谧副遥测
-        row2 = QHBoxLayout()
+        row2 = self._readouts = QHBoxLayout()
         row2.setContentsMargins(0, 0, 0, 7)
         row2.setSpacing(8)
 
@@ -596,6 +583,9 @@ class _PlotCard(QFrame):
         self.lbl_sub.setFont(_ui_font(T.FONT_CAPTION, mono=True))
         self.lbl_sub.setStyleSheet(f"color: {T.TEXT_MUTED}; background: transparent; border: none;")
         self.lbl_sub.hide()
+        for field in (self.lbl_val,self.lbl_sub):
+            field.setMinimumWidth(0)
+            field.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
         row2.addWidget(self.lbl_sub)
 
         v.addLayout(row2)
@@ -613,6 +603,25 @@ class _PlotCard(QFrame):
         cv.addWidget(chart, 1)
         v.addWidget(chart_wrap, 1)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_values()
+
+    def _fit_values(self):
+        from PySide6.QtWidgets import QBoxLayout
+        room = max(0, self.width()-30)
+        widths = [w.fontMetrics().horizontalAdvance(w.text())+3 for w in (self.lbl_val,self.lbl_sub)]
+        compact = bool(self.lbl_sub.text() and (room<348 or sum(widths)+10>room))
+        self._readouts.setDirection(QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight)
+        self._readouts.setSpacing(1 if compact else 6)
+        for w, needed in zip((self.lbl_val,self.lbl_sub),widths):
+            policy = QSizePolicy.Ignored if compact else QSizePolicy.Preferred
+            if w.sizePolicy().horizontalPolicy() != policy:
+                w.setSizePolicy(policy,QSizePolicy.Fixed)
+            w.setMinimumWidth(0)
+        self.lbl_sub.setAlignment(Qt.AlignLeft | Qt.AlignVCenter if compact else Qt.AlignRight | Qt.AlignVCenter)
+        self._readouts.invalidate()
+
     def set_unit(self, unit: str) -> None:
         self.lbl_unit.setText(unit)
         self.lbl_unit.setVisible(bool(unit))
@@ -625,6 +634,8 @@ class _PlotCard(QFrame):
         sub: str = "",
     ) -> None:
         self.lbl_val.setText(text)
+        self.lbl_val.setToolTip(text)
+        self.lbl_sub.setToolTip(sub)
         # YES 统一翠绿，NO / 错误统一学术正红（绝不混用橙色）
         colors = {
             "ok": T.SUCCESS_HOVER,
@@ -640,8 +651,10 @@ class _PlotCard(QFrame):
             self.lbl_sub.setText(sub)
             self.lbl_sub.show()
         else:
+            self.lbl_sub.clear()
             self.lbl_sub.hide()
 
+        self._fit_values()
         if badge:
             b_styles = {
                 "ok": (T.SUCCESS, T.SUCCESS_HOVER, T.SUCCESS_SOFT, T.SUCCESS_BORDER),
@@ -659,6 +672,7 @@ class _PlotCard(QFrame):
             )
             self._badge_wrap.show()
         else:
+            self.lbl_badge.clear()
             self._badge_wrap.hide()
 
 
@@ -677,7 +691,9 @@ class JobRunnerWindow(
     RemoteMonitorMixin,
     QMainWindow,
 ):
-    """极简高级科研风 ORCA 实时作业监控窗口（默认显示几何优化，支持跨图与 SCF 同步选步）。"""
+    """One monitor session. Its widgets can be reparented without restarting the reader."""
+    monitor_updated = Signal()
+    monitor_closed = Signal()
 
     def __init__(
         self,
@@ -687,9 +703,21 @@ class JobRunnerWindow(
         on_open_result=None,
         on_sync_result=None,
         on_select_step=None,
-        *, remote=None,
+        *, remote=None, managed=False, scheduled=None, on_background_sync=None,
     ):
         super().__init__(parent)
+        self._managed = managed
+        self._presented = not managed
+        self._on_background_sync = on_background_sync
+        self._scheduled = scheduled
+        self._last_received = None
+        self._last_growth = float("-inf")
+        self._transport_issue = ""
+        self._display_dirty = False
+        self._received_once = False
+        self._observed_offset = None
+        if managed:
+            self.setWindowFlags(Qt.Widget)
         self.setObjectName("jobMonitorWindow")
         self.setStyleSheet(_MON_QSS)
 
@@ -721,9 +749,12 @@ class JobRunnerWindow(
         self._log_request = 0
         self._search_active = False
         self._search_again = False
-        self._res_mon = None if remote else runner.JobResourceMonitor(self.job_dir, self.job_stem)
+        self._resource_pending = deque(maxlen=300)
+        self._last_sample = float("-inf")
+        self._res_mon = None if remote else runner.JobResourceMonitor(
+            self.job_dir,self.job_stem,output_path=self.output_path)
         self._t0 = time.monotonic()
-        self._task_hint: str | None = None if remote else self._read_inp_route()
+        self._task_hint = None if remote else self._read_inp_route()
         self._last_snap: dict = {}
         self._last_res: dict = {}
         self._has_rendered_snap = False
@@ -742,6 +773,9 @@ class JobRunnerWindow(
         self._selected_scan_step: int | None = None
         self._selected_neb_img: int | None = None
         self._tddft_unit = "nm"
+        self._td_user_table = None
+        self._td_selected = None
+        self._td_key = None
         self._scf_block_idx: int | None = None
         self._log_mode = "all"
         self._log_last_len = -1
@@ -765,27 +799,166 @@ class JobRunnerWindow(
 
         if auto_start and self.is_inp:
             self.start_orca()
+        if not managed:
+            self.begin_monitoring()
+        attach_retranslator(self)
+
+    def begin_monitoring(self):
+        if self._closed or self._timer.isActive() or self._remote_paused:
+            return
         self._tick()
         self._timer.start()
-        attach_retranslator(self)
+
+    def present(self, visible):
+        """Expose the latest snapshot once. Never change the session's live-sync preference."""
+        if self._closed or self._presented == visible:
+            return
+        self._presented = visible
+        if visible and self._last_snap:
+            self._render_view(self._display_dirty, self._last_snap, self._is_running(), True)
+            self._display_dirty = False
+
+    def _status_changed(self):
+        if self._closed:
+            return
+        if self._presented:
+            self._sync_buttons()
+            self._update_header_footer(self._last_snap, self._last_res, self._is_running())
+            self._update_property(self._last_snap)
+            if self._active_tab == "freq" and "freq" in self._view_index:
+                self._update_freq(self._last_snap, status_only=True)
+        if self._managed:
+            self.monitor_updated.emit()
+
+    def watch_scheduled(self, job):
+        """A later queued run can reuse a filename, never the old output or stop handle."""
+        if self._scheduled is job or self._is_running():
+            return
+        self._scheduled = job
+        self._proc = self._started_at = None
+        self.is_inp = False
+        self.btn_run_toggle.hide()
+        if self._waiting_for_output():
+            self._monitor = OutMonitor(self.output_path, tail_limit=512_000)
+            self._last_snap = {}
+            self._received_once = self._has_rendered_snap = False
+            self._selected_opt_step = self._scf_block_idx = None
+            self._last_growth = float("-inf")
+            self._last_received = None
+            self._resource_pending.clear()
+            self._log_request += 1
+            if "log" in self._view_index:
+                self._log_view.clear()
+        self._tick()
+
+    def _waiting_for_output(self):
+        job = self._scheduled
+        return job is not None and (
+            job.status == "queued"
+            or job.status in ("failed", "cancelled")
+            and job.returncode is None
+            and job._proc is None
+        )
+
+    def _has_current_output(self):
+        if self.remote and getattr(getattr(self, "_scheduler_job", None), "state", None) in (
+            "PENDING",
+            "SUBMITTED",
+        ):
+            return False
+        job = self._scheduled
+        return (
+            job is None
+            or not self._waiting_for_output()
+            and bool(job._active_run_inp)
+            and str(Path(job._active_run_inp).with_suffix(".out")) == self.output_path
+        )
+
+    def _scheduled_path(self):
+        job = self._scheduled
+        if job is None:
+            return True
+        if self._waiting_for_output():
+            return False
+        actual = Path(job._active_run_inp or job.inp_path)
+        new_output = str(actual.with_suffix(".out"))
+        if self.output_path != new_output:
+            self.output_path, self.inp_path = new_output, str(actual)
+            self.job_stem = actual.stem
+            self._full_job_name = self._title_suffix = Path(new_output).name
+            self._monitor = OutMonitor(new_output, tail_limit=512_000)
+            self._task_hint = self._read_inp_route()
+            self._log_request += 1
+            self._last_snap = {}
+            self._last_res = {}
+            self._has_rendered_snap = False
+            self._received_once = False
+            previous = self._res_mon
+            self._res_mon = runner.JobResourceMonitor(
+                self.job_dir, self.job_stem, output_path=self.output_path
+            )
+            if previous is not self._sampling:
+                previous.close()
+        return True
 
     def on_language_changed(self):
         if self._closed:
             return
         self.setWindowTitle(tr("ORCA 作业监控") + " — " + self._title_suffix)
+        if "resources" in self._view_index:
+            self._mem_plot.memory_kind = tr("私有提交量") if os.name == "nt" else "RSS"
+        for name in ("_opt_unit", "_scan_units", "_irc_units", "_neb_units", "_md_units"):
+            if (combo := getattr(self, name, None)) is not None:
+                combo.setAccessibleName(tr("能量单位"))
+                combo.setToolTip(tr("能量单位"))
+        if "opt" in self._view_index:
+            self._fit_opt_controls()
+            QTimer.singleShot(0, self, self._fit_opt_controls)
+        if "esd" in self._view_index and self._last_snap:
+            self.esd_page.refresh(self._last_snap)
+        if "tddft" in self._view_index:
+            self._td_tables.setAccessibleName(tr("吸收表"))
+            for n in range(self._td_tables.count()):
+                self._td_tables.setItemText(n, tr("吸收表") + " " + str(n + 1))
+        from .charts import _CanvasChart
+
+        for chart in self.findChildren(_CanvasChart):
+            if isinstance(chart, OptMetricPlot):
+                chart.display_name = option_text(chart.display_name)
+                chart._empty_msg = tr("等待 {name}…", name=chart.display_name)
+            else:
+                chart._empty_msg = option_text(chart._empty_msg)
+            chart.update()
+        self._footer_raw_text = self._default_footer_for_tab()
+        self._set_footer_text(self._footer_raw_text)
         self._sync_buttons()
+        self._relayout_header()
         if self.remote:
-            self._remote_message(option_text(self._file_status))
+            message = option_text(self._file_status)
+            if self._remote_paused:
+                message = tr("已暂停读取，远程作业不受影响。")
+            elif self._transport_issue:
+                message = tr("连接中断")
+            elif getattr(self, "_remote_read_succeeded", False):
+                message = (
+                    self.remote.transfer_label() if hasattr(self.remote, "transfer_label") else message
+                )
+            self._remote_message(message)
             if getattr(self, "_queue_feed", None) and not self._remote_paused:
                 self._queue_changed()
         snap = self._last_snap
-        if snap:
+        if snap and not self._presented:
+            self._display_dirty = True
+        if snap and self._presented:
             self._update_header_footer(snap, self._last_res, self._is_running())
-            self._update_resources(snap, self._last_res, update_memory=False, append=False)
-            if self._active_tab in ("opt", "irc", "scan", "neb", "freq", "tddft", "md"):
+            if "resources" in self._view_index and (not self._managed or self._active_tab=="resources"):
+                self._update_resources(snap, self._last_res, update_memory=False, append=False)
+            if self._active_tab in self._view_index and self._active_tab in ("opt", "irc", "scan", "neb", "freq", "tddft", "md"):
                 getattr(self, "_update_" + self._active_tab)(snap)
-            if self._active_tab == "scf" or snap.get("scf_blocks"):
+            if self._active_tab == "scf" or not self._managed and snap.get("scf_blocks"):
                 self._update_scf(snap)
+            self._update_property(snap)
+            self._update_history(snap)
             self._update_selected_footer(snap)
 
     # ------------------------------------------------------------ UI 装配
@@ -810,34 +983,75 @@ class JobRunnerWindow(
 
         self._stack = QStackedWidget(body)
         self._view_index: dict[str, int] = {}
-        for key, page in (
-            ("opt", self._build_opt_page()),
-            ("irc", self._build_irc_page()),
-            ("scan", self._build_scan_page()),
-            ("neb", self._build_neb_page()),
-            ("freq", self._build_freq_page()),
-            ("tddft", self._build_tddft_page()),
-            ("md", self._build_md_page()),
-            ("scf", self._build_scf_page()),
-            ("resources", self._build_resources_page()),
-            ("log", self._build_log_page()),
-        ):
-            self._view_index[key] = self._stack.addWidget(page)
+        self._response_pages = {}
+        self._analysis_keys = (
+            "opt",
+            "irc",
+            "scan",
+            "neb",
+            "freq",
+            "esd",
+            "tddft",
+            "md",
+            "scf",
+            "resources",
+            "log",
+        )
+        if not self._managed:
+            # Keep the public stand-alone viewer's programmatic controls available.
+            for key in self._analysis_keys:
+                self._ensure_analysis(key)
+        else:
+            loading = QLabel(tr("正在读取输出…"), self._stack)
+            loading.setAlignment(Qt.AlignCenter)
+            loading.setStyleSheet(f"color:{T.TEXT_MUTED}; background:transparent;")
+            self._stack.addWidget(loading)
         bv.addWidget(self._stack, 1)
         outer.addWidget(body, 1)
         outer.addWidget(footer)
 
+    def _ensure_analysis(self, key):
+        """Build each analysis page at most once and keep its actual widgets alive."""
+        if key in self._view_index:
+            return
+        if key in self._analysis_keys:
+            page = getattr(self, f"_build_{key}_page")()
+            self._view_index[key] = self._stack.addWidget(page)
+        elif key in ("nmr", "response"):
+            from .response_page import ResponsePage
+
+            page = ResponsePage(key, _PlotCard, self._wire_sync_group, self._stack)
+            self._response_pages[key] = page
+            self._view_index[key] = self._stack.addWidget(page)
+            page.openResult.connect(self._show_property_result)
+
     def _install_shortcuts(self) -> None:
-        QShortcut(QKeySequence(Qt.Key.Key_Left), self, activated=lambda: self._nudge_selected_step(-1))
-        QShortcut(QKeySequence(Qt.Key.Key_Right), self, activated=lambda: self._nudge_selected_step(+1))
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._clear_active_selection)
+        self._chart_shortcuts = []
+        for key, action in (
+            (Qt.Key.Key_Left, lambda: self._nudge_selected_step(-1)),
+            (Qt.Key.Key_Right, lambda: self._nudge_selected_step(+1)),
+            (Qt.Key.Key_Escape, self._clear_active_selection),
+        ):
+            shortcut = QShortcut(QKeySequence(key), self, activated=action)
+            self._chart_shortcuts.append(shortcut)
+
+    def enable_chart_shortcuts(self, active):
+        for shortcut in self._chart_shortcuts:
+            shortcut.setEnabled(active)
 
     def _build_header(self) -> QFrame:
         hdr = QFrame(self)
         hdr.setObjectName("jmHeader")
         hdr.setFixedHeight(50)
         self._hdr_frame = hdr
-        hl = QHBoxLayout(hdr)
+        lines = QVBoxLayout(hdr)
+        lines.setContentsMargins(0, 0, 0, 0)
+        lines.setSpacing(0)
+        hl = QHBoxLayout()
+        lines.addLayout(hl)
+        self._nav_row = QHBoxLayout()
+        lines.addLayout(self._nav_row)
+        self._wrapped_nav=False
         hl.setContentsMargins(16, 7, 16, 7)
         hl.setSpacing(9)
         self._hdr_main_layout = hl
@@ -929,6 +1143,9 @@ class JobRunnerWindow(
             ("scan", tr("坐标扫描")),
             ("neb", tr("NEB 路径")),
             ("freq", tr("频率分析")),
+            ("nmr",tr("核磁共振")),
+            ("response",tr("响应方程")),
+            ("esd", "ESD"),
             ("tddft", tr("激发态")),
             ("md", tr("分子动力学")),
             ("scf", tr("SCF 迭代")),
@@ -938,6 +1155,7 @@ class JobRunnerWindow(
         for idx, (key, title) in enumerate(nav_specs):
             btn = QPushButton(title, nav_track)
             btn.setObjectName("jmNavBtn")
+            btn.setToolTip(title)
             btn.setCheckable(True)
             btn.setChecked(idx == 0)
             btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -945,7 +1163,7 @@ class JobRunnerWindow(
             btn.setIconSize(QSize(13, 13))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, k=key: self._on_nav_clicked(k))
-            if key in ("irc", "scan", "neb", "freq", "tddft", "md"):
+            if key in ("irc", "scan", "neb", "freq", "tddft", "esd", "md","nmr","response"):
                 btn.hide()
             nl.addWidget(btn)
             self._nav_btns[key] = btn
@@ -969,6 +1187,11 @@ class JobRunnerWindow(
         self.btn_run_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_run_toggle.clicked.connect(self._on_run_toggle_clicked)
         rl.addWidget(self.btn_run_toggle)
+        if self._managed:
+            if self.is_inp:
+                rl.addSpacing(10)
+            elif not self.remote:
+                self.btn_run_toggle.hide()
 
         self.btn_open_3d = QPushButton(tr("主窗口"), right_wrap)
         self.btn_open_3d.setObjectName("jmHeaderGhostBtn")
@@ -1049,6 +1272,25 @@ class JobRunnerWindow(
             self._hdr_left_v.setSpacing(0)
             self._hdr_frame.setFixedHeight(max(50, self._hdr_main_layout.sizeHint().height()))
 
+    def _wrap_nav(self, wrap):
+        if wrap != self._wrapped_nav:
+            self._wrapped_nav = wrap
+            if wrap:
+                self._hdr_main_layout.removeWidget(self._nav_track)
+                self._nav_row.setContentsMargins(0, 0, 0, 6)
+                self._nav_row.addWidget(self._nav_track, 0, Qt.AlignHCenter)
+            else:
+                self._nav_row.removeWidget(self._nav_track)
+                self._nav_row.setContentsMargins(0, 0, 0, 0)
+                self._hdr_main_layout.insertWidget(2, self._nav_track, 0, Qt.AlignVCenter)
+        self._hdr_frame.setFixedHeight(
+            max(
+                68 if self._hdr_two_row else 50,
+                self._hdr_main_layout.sizeHint().height()
+                + (self._nav_row.sizeHint().height() if wrap else 0),
+            )
+        )
+
     def _relayout_header(self) -> None:
         """三级顶栏自适应排版：1) 宽裕单行 → 2) 紧凑压缩单行 → 3) 状态与步骤胶囊折入文件名下方双行并加高顶栏。"""
         if not hasattr(self, "_hdr_frame"):
@@ -1056,6 +1298,38 @@ class JobRunnerWindow(
         avail_w = int(self.width() or self._hdr_frame.width() or 1166)
         if avail_w <= 100:
             avail_w = max(880, int(self._hdr_frame.width() or 1166))
+
+        compact_names = {
+            "nmr": ("NMR", tr("核磁共振")),
+            "response": ("CP-SCF", tr("响应方程")),
+            "opt": ("Opt", tr("几何优化")),
+            "freq": ("Freq", tr("频率分析")),
+            "scf": ("SCF", tr("SCF 迭代")),
+            "log": ("Log", tr("实时日志")),
+            "resources": ("CPU / I/O", tr("资源监控")),
+            "md": ("MD", tr("分子动力学")),
+            "esd": ("ESD", "ESD"),
+            "tddft": ("UV–Vis", tr("激发态")),
+            "neb": ("NEB", tr("NEB 路径")),
+            "irc": ("IRC", tr("IRC 路径")),
+        }
+        short = (
+            (get_language().startswith("en") and (avail_w < 1150 or len(self._visible_nav_keys) > 5))
+            or len(self._visible_nav_keys) >= 6
+            and avail_w < 1090
+        )
+        for key, (brief, title) in compact_names.items():
+            btn = self._nav_btns[key]
+            text = brief if short else title
+            if btn.text() != text:
+                btn.setText(text)
+            btn.setToolTip(title)
+            btn.setAccessibleName(title)
+            btn.setMinimumWidth(
+                btn.fontMetrics().horizontalAdvance(text) + 46
+                if short
+                else btn.fontMetrics().horizontalAdvance(text) + 50
+            )
 
         fm_name = self._lbl_job_name.fontMetrics()
         full_name_w = int(fm_name.horizontalAdvance(self._full_job_name)) + 4
@@ -1065,13 +1339,36 @@ class JobRunnerWindow(
         chip_w = (6 + int(self._btn_step_chip.sizeHint().width())) if chip_vis else 0
         badges_w = pill_w + chip_w
 
-        # 先评估标准间距单行所需总宽度
+        # Re-polishing every button on each elapsed-time tick is unnecessary.
+        layout_key = (
+            avail_w,
+            get_language(),
+            self.devicePixelRatioF(),
+            fm_name.height(),
+            full_name_w,
+            self._full_job_name,
+            badges_w,
+            dot_w,
+            tuple((k, b.text()) for k, b in self._nav_btns.items() if not b.isHidden()),
+            tuple(
+                (b.isHidden(), b.text())
+                for b in (self.btn_run_toggle, self.btn_open_3d, self.btn_sync, self.wave_button)
+            ),
+        )
+        if layout_key == getattr(self, "_header_key", None):
+            return
+        self._header_key = layout_key
+        if not self.wave_button.isHidden():
+            self.wave_button.setMinimumWidth(
+                self.wave_button.fontMetrics().horizontalAdvance(self.wave_button.text()) + 32
+            )
         self._apply_header_compact(False)
         nav_norm_w = int(self._nav_track.sizeHint().width())
         right_norm_w = int(self._hdr_right_wrap.sizeHint().width())
         need_norm = 32 + (dot_w + 8 + full_name_w + 8 + badges_w) + 18 + nav_norm_w + right_norm_w + 16
         if need_norm <= avail_w:
             self._apply_header_two_row(False)
+            self._wrap_nav(False)
             self._lbl_job_name.setText(self._full_job_name)
             return
 
@@ -1082,13 +1379,21 @@ class JobRunnerWindow(
         need_comp = 20 + (dot_w + 6 + full_name_w + 6 + badges_w) + 12 + nav_comp_w + right_comp_w + 10
         if need_comp <= avail_w:
             self._apply_header_two_row(False)
+            self._wrap_nav(False)
             self._lbl_job_name.setText(self._full_job_name)
             return
 
         # 压缩后单行仍不足以完整显示：将状态耗时胶囊与步骤胶囊自动移至文件名下方改为两行，并加高标题栏
-        self._apply_header_two_row(True)
-        left_budget = max(130, avail_w - 20 - nav_comp_w - right_comp_w - 16)
-        name_budget = max(96, left_budget - dot_w - 8)
+        left_budget = avail_w - 20 - nav_comp_w - right_comp_w - 24
+        # Preserve every action and status on narrow English layouts, using
+        # the same navigation strip on a separate line only when it cannot fit.
+        wrap = left_budget < max(130, badges_w + 24)
+        if wrap:
+            left_budget = avail_w - right_comp_w - 44
+        two_rows = not wrap or left_budget - badges_w < max(145, full_name_w + dot_w + 20)
+        self._apply_header_two_row(two_rows)
+        self._wrap_nav(wrap)
+        name_budget = max(66,left_budget-dot_w-12-(0 if two_rows else badges_w+8))
         if full_name_w > name_budget:
             self._lbl_job_name.setText(
                 fm_name.elidedText(self._full_job_name, Qt.TextElideMode.ElideMiddle, name_budget)
@@ -1108,6 +1413,16 @@ class JobRunnerWindow(
         dot.setFixedSize(5, 5)
         dot.setStyleSheet(f"background: {T.TEXT_3}; border: none; border-radius: 2px;")
         fl.addWidget(dot)
+        self._jobs_button = QPushButton(ft)
+        self._jobs_button.setObjectName("jmGhostBtn")
+        self._jobs_button.setToolTip(tr("作业历史"))
+        self._jobs_button.setCursor(Qt.PointingHandCursor)
+        self._jobs_button.setStyleSheet(
+            f"QPushButton#jmGhostBtn {{padding:0 7px; min-height:0; color:{T.ACCENT}; border:none;}}")
+        self._jobs_button.setFixedHeight(22)
+        self._jobs_button.clicked.connect(self._show_history)
+        self._jobs_button.hide()
+        fl.addWidget(self._jobs_button)
 
         self._lbl_hover = QLabel(self._footer_raw_text, ft)
         self._lbl_hover.setFont(_ui_font(T.FONT_CAPTION, mono=True))
@@ -1133,32 +1448,66 @@ class JobRunnerWindow(
             if selectable:
                 ch.pointSelected.connect(self._on_opt_point_clicked)
 
+    def _fit_opt_controls(self):
+        for box in (self._opt_ref, self._opt_unit, self._opt_raw):
+            fm = box.fontMetrics()
+            longest = max(fm.horizontalAdvance(box.itemText(i)) for i in range(box.count()))
+            box.setMinimumWidth(longest + 70)
+            box.view().setMinimumWidth(longest + 54)
+
     def _build_opt_page(self) -> QWidget:
         """经典几何优化 2×3 六联实时收敛监控视图（统一克制墨色 + 全图选步同步 + SCF 联动）。"""
-        page = QWidget(self)
-        grid = QGridLayout(page)
-        grid.setContentsMargins(0, 0, 0, 0)
+        page = QWidget(self._stack)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0,0,0,0)
+        layout.setSpacing(6)
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
+        layout.addLayout(controls)
+        grid = QGridLayout()
         grid.setSpacing(10)
-
+        layout.addLayout(grid, 1)
         self.energy_plot = EnergyPlot(page)
+        self._opt_log = True
+        def refresh(*_):
+            if self._last_snap:
+                self._update_opt(self._last_snap)
+                self._update_selected_footer(self._last_snap)
 
-        def _on_energy_unit(u: str) -> None:
-            self.energy_plot.set_unit(u)
-            self._card_energy.set_unit("|ΔE| · kcal/mol" if u == "kcal" else "Eh")
+        def choice(label, options):
+            box = QComboBox(page)
+            box.setAccessibleName(label)
+            box.setToolTip(label)
+            for key, caption in options:
+                box.addItem(caption, key)
+            box.currentIndexChanged.connect(refresh)
+            controls.addWidget(box)
+            return box
 
-        e_sw, _ = _make_pill_switcher([("kcal", "Log"), ("eh", "Linear")], _on_energy_unit, page)
-        self._card_energy = _PlotCard(
-            tr("电子能量"), self.energy_plot, unit="|ΔE| · kcal/mol", right_widget=e_sw, parent=page
-        )
-        grid.addWidget(self._card_energy, 0, 0)
-
-        # 五项收敛指标统一与主页面优化曲线一致：value / threshold (log) + 10⁰ 琥珀阈值虚线 + 绿/红达标点
+        self._opt_ref = choice(tr("能量参考点"), [
+            ("magnitude",tr("距最新步的能量差绝对值")),
+            ("first",tr("相对首步")), ("last",tr("相对最新步")),
+            ("min",tr("相对最低点")), ("absolute",tr("绝对能量"))])
+        self._opt_unit = choice(tr("能量单位"),[(k,SYMBOL[k]) for k in ("kcal","eh","kj","ev")])
+        self._opt_raw = choice(tr("收敛曲线纵轴"),[("ratio",tr("相对阈值")), ("raw",tr("原始值"))])
+        self._fit_opt_controls()
+        self._opt_warning = QLabel(page)
+        self._opt_warning.setFont(_ui_font(T.FONT_CAPTION))
+        self._opt_warning.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
+        controls.addWidget(self._opt_warning, 1)
+        def scale(key):
+            self._opt_log = key == "lg"
+            refresh()
+        switch, self._opt_scale = _make_pill_switcher([("lg","lg"),("linear","Linear")],scale,page)
+        controls.addWidget(switch)
+        self._card_energy = _PlotCard(tr("电子能量"),self.energy_plot,unit="|E−Eₙ| · kcal/mol",parent=page)
+        grid.addWidget(self._card_energy,0,0)
         specs = (
-            (0, 1, "energy_change", tr("能量变化 |ΔE|"), "value/tol (log)", COL_GRAPHITE),
-            (0, 2, "rms_grad", tr("均方根梯度"), "value/tol (log)", COL_GRAPHITE),
-            (1, 0, "max_grad", tr("最大梯度"), "value/tol (log)", COL_GRAPHITE),
-            (1, 1, "rms_step", tr("均方根步长"), "value/tol (log)", COL_GRAPHITE),
-            (1, 2, "max_step", tr("最大步长"), "value/tol (log)", COL_GRAPHITE),
+            (0, 1, "energy_change", tr("能量变化 ΔE"), "", COL_GRAPHITE),
+            (0, 2, "rms_grad", tr("均方根梯度"), "", COL_GRAPHITE),
+            (1, 0, "max_grad", tr("最大梯度"), "", COL_GRAPHITE),
+            (1, 1, "rms_step", tr("均方根步长"), "", COL_GRAPHITE),
+            (1, 2, "max_step", tr("最大步长"), "", COL_GRAPHITE),
         )
         self._opt_plots: dict[str, OptMetricPlot] = {}
         self._opt_cards: dict[str, _PlotCard] = {}
@@ -1194,7 +1543,7 @@ class JobRunnerWindow(
         return tbl
 
     def _build_irc_page(self) -> QWidget:
-        page = QWidget(self)
+        page = QWidget(self._stack)
         grid = QGridLayout(page)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(10)
@@ -1205,11 +1554,11 @@ class JobRunnerWindow(
 
         def _on_irc_unit(u: str) -> None:
             self._irc_energy_plot.set_unit(u)
-            self._card_irc_e.set_unit("kcal/mol" if u == "kcal" else "Eh")
             if self._last_snap:
-                self._refresh_irc_readouts(self._last_snap)
+                self._update_irc(self._last_snap)
+                self._update_selected_footer(self._last_snap)
 
-        irc_sw, _ = _make_pill_switcher([("kcal", "kcal/mol"), ("eh", "Eh")], _on_irc_unit, page)
+        irc_sw = self._irc_units = _unit_choice(page, _on_irc_unit)
         self._card_irc_e = _PlotCard(
             tr("IRC 能量剖面"), self._irc_energy_plot, unit="kcal/mol", right_widget=irc_sw, parent=page
         )
@@ -1241,7 +1590,7 @@ class JobRunnerWindow(
         return page
 
     def _build_scan_page(self) -> QWidget:
-        page = QWidget(self)
+        page = QWidget(self._stack)
         grid = QGridLayout(page)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(10)
@@ -1252,11 +1601,11 @@ class JobRunnerWindow(
 
         def _on_scan_unit(u: str) -> None:
             self._scan_pes_plot.set_unit(u)
-            self._card_scan_pes.set_unit("kcal/mol" if u == "kcal" else "Eh")
             if self._last_snap:
-                self._refresh_scan_readouts(self._last_snap)
+                self._update_scan(self._last_snap)
+                self._update_selected_footer(self._last_snap)
 
-        scan_sw, _ = _make_pill_switcher([("kcal", "kcal/mol"), ("eh", "Eh")], _on_scan_unit, page)
+        scan_sw = self._scan_units = _unit_choice(page, _on_scan_unit)
         self._card_scan_pes = _PlotCard(
             tr("扫描势能面"), self._scan_pes_plot, unit="kcal/mol", right_widget=scan_sw, parent=page
         )
@@ -1296,7 +1645,7 @@ class JobRunnerWindow(
         return page
 
     def _build_neb_page(self) -> QWidget:
-        page = QWidget(self)
+        page = QWidget(self._stack)
         grid = QGridLayout(page)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(10)
@@ -1307,11 +1656,11 @@ class JobRunnerWindow(
 
         def _on_neb_unit(u: str) -> None:
             self._neb_mep_plot.set_unit(u)
-            self._card_neb_mep.set_unit("kcal/mol" if u == "kcal" else "Eh")
             if self._last_snap:
-                self._refresh_neb_readouts(self._last_snap)
+                self._update_neb(self._last_snap)
+                self._update_selected_footer(self._last_snap)
 
-        neb_sw, _ = _make_pill_switcher([("kcal", "kcal/mol"), ("eh", "Eh")], _on_neb_unit, page)
+        neb_sw = self._neb_units = _unit_choice(page, _on_neb_unit)
         self._card_neb_mep = _PlotCard(
             tr("NEB 最小能量路径"), self._neb_mep_plot, unit="kcal/mol", right_widget=neb_sw, parent=page
         )
@@ -1343,7 +1692,7 @@ class JobRunnerWindow(
         return page
 
     def _build_freq_page(self) -> QWidget:
-        page = QWidget(self)
+        page = QWidget(self._stack)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
@@ -1363,7 +1712,9 @@ class JobRunnerWindow(
         self._cp_error = ThresholdMetricPlot(parent=page)
         self._cp_done = ProfileLinePlot(parent=page)
         self._cp_time = ProfileLinePlot(parent=page)
-        self._cp_error_card = _PlotCard(tr("最大残差"), self._cp_error, unit="‖err‖ₘₐₓ · log", parent=page)
+        for plot in (self._cp_done,self._cp_time):
+            plot.setMinimumHeight(67)
+        self._cp_error_card = _PlotCard(tr("最大残差"), self._cp_error, unit="‖err‖ₘₐₓ · lg", parent=page)
         self._cp_done_card = _PlotCard(tr("已收敛方程"), self._cp_done, unit="CP-SCF", parent=page)
         self._cp_time_card = _PlotCard(tr("单次迭代耗时"), self._cp_time, unit="s", parent=page)
         grid.addWidget(self._cp_error_card, 0, 0, 2, 1)
@@ -1382,8 +1733,13 @@ class JobRunnerWindow(
         layout.addWidget(self._freq_idle, 1)
         return page
 
+    def _build_esd_page(self):
+        from .esd_progress import EsdPage
+        self.esd_page = EsdPage(self)
+        return self.esd_page
+
     def _build_tddft_page(self) -> QWidget:
-        page = QWidget(self)
+        page = QWidget(self._stack)
         grid = QGridLayout(page)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(10)
@@ -1392,21 +1748,27 @@ class JobRunnerWindow(
 
         def _on_td_unit(u: str) -> None:
             self._tddft_unit = u
-            self._card_tddft_uv.set_unit("nm" if u == "nm" else "eV")
+            self._card_tddft_uv.set_unit(("nm" if u == "nm" else "eV")+" · f")
             if self._last_snap:
                 self._update_tddft(self._last_snap)
 
         td_sw, _ = _make_pill_switcher([("nm", "nm"), ("ev", "eV")], _on_td_unit, page)
         self._card_tddft_uv = _PlotCard(
-            tr("紫外-可见吸收棒谱"), self._tddft_uv_plot, unit="nm", right_widget=td_sw, parent=page
+            tr("紫外-可见吸收棒谱"), self._tddft_uv_plot, unit="nm · f", right_widget=td_sw, parent=page
         )
         grid.addWidget(self._card_tddft_uv, 0, 0)
 
         self._tddft_table = self._make_table(
-            [tr("态"), tr("能量 (eV)"), tr("波长 (nm)"), tr("振子强度 f")],
-            selectable=False,
-        )
-        self._card_tddft_tbl = _PlotCard(tr("电子激发态列表"), self._tddft_table, unit="", parent=page)
+            [tr("跃迁"),tr("能量 (eV)"),tr("波长 (nm)"),tr("振子强度 f")],selectable=True)
+        self._td_tables = QComboBox(page)
+        self._td_tables.setAccessibleName(tr("吸收表"))
+        self._td_tables.currentIndexChanged.connect(self._td_change_table)
+        self._td_tables.hide()
+        self._tddft_table.cellClicked.connect(lambda i,_: self._td_select(i))
+        self._tddft_uv_plot._selectable = True
+        self._tddft_uv_plot.pointSelected.connect(self._td_select)
+        self._card_tddft_tbl = _PlotCard(tr("电子激发态列表"), self._tddft_table,
+                                        right_widget=self._td_tables, parent=page)
         grid.addWidget(self._card_tddft_tbl, 1, 0)
 
         self._wire_sync_group([self._tddft_uv_plot])
@@ -1416,7 +1778,7 @@ class JobRunnerWindow(
         return page
 
     def _build_md_page(self) -> QWidget:
-        page = QWidget(self)
+        page = QWidget(self._stack)
         grid = QGridLayout(page)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(10)
@@ -1427,18 +1789,12 @@ class JobRunnerWindow(
         self._md_ekin_plot = ProfileLinePlot(x_integer=False, empty_msg=tr("等待分子动力学步输出…"), parent=page)
 
         def _on_md_unit(u: str) -> None:
-            unit_lbl = "kcal/mol" if u == "kcal" else "Eh"
-            for plt, card in (
-                (self._md_etot_plot, self._card_md_etot),
-                (self._md_epot_plot, self._card_md_epot),
-                (self._md_ekin_plot, self._card_md_ekin),
-            ):
-                plt.set_unit(u)
-                card.set_unit(unit_lbl)
+            for plot in (self._md_etot_plot, self._md_epot_plot, self._md_ekin_plot):
+                plot.set_unit(u)
             if self._last_snap:
-                self._refresh_md_readouts(self._last_snap)
+                self._update_md(self._last_snap)
 
-        md_sw, _ = _make_pill_switcher([("kcal", "kcal/mol"), ("eh", "Eh")], _on_md_unit, page)
+        md_sw = self._md_units = _unit_choice(page,_on_md_unit)
         self._card_md_etot = _PlotCard(
             tr("总能量 (Etot)"), self._md_etot_plot, unit="kcal/mol", right_widget=md_sw, parent=page
         )
@@ -1460,7 +1816,7 @@ class JobRunnerWindow(
 
     def _build_scf_page(self) -> QWidget:
         """SCF 迭代 2×2 四联实时监控视图（自动与几何优化所选步同步，也支持手动前后切轮）。"""
-        page = QWidget(self)
+        page = QWidget(self._stack)
         grid = QGridLayout(page)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(10)
@@ -1492,16 +1848,16 @@ class JobRunnerWindow(
         self._scf_res_plot = ScfSinglePlot("residual", page)
 
         self._card_scf_e = _PlotCard(
-            tr("SCF 能量"), self._scf_energy_plot, unit="Eh · log", right_widget=cyc_bar, parent=page
+            tr("SCF 能量"), self._scf_energy_plot, unit="|E−Eₙ| · Eh · lg", right_widget=cyc_bar, parent=page
         )
         self._card_scf_de = _PlotCard(
-            tr("能量变化 |ΔE|"), self._scf_de_plot, unit="Eh · log", parent=page
+            tr("能量变化 |ΔE|"), self._scf_de_plot, unit="Eh · lg", parent=page
         )
         self._card_scf_dp = _PlotCard(
-            tr("密度变化"), self._scf_dp_plot, unit="log", parent=page
+            tr("密度变化"), self._scf_dp_plot, unit="lg", parent=page
         )
         self._card_scf_res = _PlotCard(
-            tr("收敛残差"), self._scf_res_plot, unit="log", parent=page
+            tr("收敛残差"), self._scf_res_plot, unit="lg", parent=page
         )
 
         grid.addWidget(self._card_scf_e, 0, 0)
@@ -1521,7 +1877,7 @@ class JobRunnerWindow(
 
     def _build_resources_page(self) -> QWidget:
         """2×2 实时资源监控视图。"""
-        page = QWidget(self)
+        page = QWidget(self._stack)
         grid = QGridLayout(page)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(10)
@@ -1531,14 +1887,14 @@ class JobRunnerWindow(
         grid.addWidget(self._card_cpu, 0, 0)
 
         self._mem_plot = ResourceLinePlot("mem", page)
-        self._card_mem = _PlotCard(tr("内存占用"), self._mem_plot, unit=tr("左:% · 右:MB"), parent=page)
+        self._card_mem = _PlotCard(tr("内存占用"), self._mem_plot, unit=tr("左侧 % · 右侧 MiB"), parent=page)
         grid.addWidget(self._card_mem, 0, 1)
 
         self._scr_plot = ResourceLinePlot("disk_io", page)
         self._card_scr = _PlotCard(
             tr("ORCA 磁盘使用量"),
             self._scr_plot,
-            unit=tr("左:MB/s · 右:MB"),
+            unit=tr("速率 MiB/s · 累计 MiB"),
             parent=page,
         )
         grid.addWidget(self._card_scr, 1, 0)
@@ -1549,8 +1905,8 @@ class JobRunnerWindow(
         self._proc_table = QTableWidget(0, 8, self._mod_stack)
         self._proc_table.setObjectName("jmTable")
         self._proc_table.setHorizontalHeaderLabels([
-            "PID", tr("进程"), tr("独占内存 MB"), "CPU%",
-            tr("读速 MB/s"), tr("写速 MB/s"), tr("累计读 MB"), tr("累计写 MB"),
+            "PID", tr("进程"), tr("私有提交量 MiB") if os.name == "nt" else "RSS (MiB)", tr("全机 CPU %"),
+            tr("读速 MiB/s"), tr("写速 MiB/s"), tr("累计读 MiB"), tr("累计写 MiB"),
         ])
         self._proc_table.verticalHeader().setVisible(False)
         self._proc_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -1560,11 +1916,17 @@ class JobRunnerWindow(
         self._mod_stack.addWidget(self._proc_table)
 
         mod_sw, _ = _make_pill_switcher(
-            [("mod", tr("模块峰值内存")), ("proc", tr("活跃进程"))],
+            [("mod", tr("模块")), ("proc", tr("进程"))],
             lambda k: self._mod_stack.setCurrentIndex(0 if k == "mod" else 1),
             page,
         )
-        self._card_mod = _PlotCard(tr("ORCA 内存与进程"), self._mod_stack, unit="MB", right_widget=mod_sw, parent=page)
+        self._card_mod = _PlotCard(tr("内存"), self._mod_stack, unit="MB", right_widget=mod_sw, parent=page)
+        self._mod_stack.currentChanged.connect(lambda *_: self._resource_summary(
+            self._last_snap or {}, self._last_res or {}))
+        self._mem_plot.memory_kind = tr("私有提交量") if os.name == "nt" else "RSS"
+        if self.remote:
+            for card in (self._card_cpu, self._card_mem, self._card_scr):
+                card.set_readout("—", sub=tr("远程资源采样不可用"))
         grid.addWidget(self._card_mod, 1, 1)
 
         self._wire_sync_group([self._cpu_plot, self._mem_plot, self._scr_plot])
@@ -1576,7 +1938,7 @@ class JobRunnerWindow(
 
     def _build_log_page(self) -> QWidget:
         """类 IDE 语义代码高亮的实时输出日志控制台卡片（纯白通透 + 1px 发丝隔线）。"""
-        card = QFrame(self)
+        card = QFrame(self._stack)
         card.setObjectName("jmCard")
         v = QVBoxLayout(card)
         v.setContentsMargins(0, 0, 0, 0)
@@ -1640,7 +2002,7 @@ class JobRunnerWindow(
         snap = self._last_snap or {}
         cycles = snap.get("opt_cycles") or []
         if cycles:
-            return [int(c["cycle"]) for c in cycles]
+            return sorted({int(c["cycle"]) for c in cycles} | (self.energy_plot.final_steps if "opt" in self._view_index else set()))
         n = len(snap.get("energies") or [])
         return list(range(1, n + 1))
 
@@ -1651,8 +2013,12 @@ class JobRunnerWindow(
         for idx, blk in enumerate(blocks):
             if blk.get("opt_cycle") == int(step):
                 return idx
-        if 1 <= int(step) <= len(blocks):
-            return int(step) - 1
+        for idx, blk in enumerate(blocks):
+            if blk.get("phase") == "final" and int(step) == max(
+                    (item.get("opt_cycle") or 0 for item in blocks),default=0)+1:
+                return idx
+        if not any(b.get("opt_cycle") for b in blocks) and 1 <= int(step) <= len(blocks):
+            return int(step)-1
         return None
 
     def _on_opt_point_clicked(self, step: int) -> None:
@@ -1798,6 +2164,11 @@ class JobRunnerWindow(
 
     def select_opt_step(self, step: int | None) -> None:
         """选中（或取消选中）指定几何优化步：同步高亮全部 6 图、更新数值，并切换对应 SCF 轮次。"""
+        if "opt" not in self._view_index:
+            if step is None:
+                return
+            self._ensure_analysis("opt")
+            self._update_opt(self._last_snap)
         self._selected_opt_step = int(step) if step is not None else None
         sel_x = float(self._selected_opt_step) if self._selected_opt_step is not None else None
 
@@ -1816,7 +2187,8 @@ class JobRunnerWindow(
         self._relayout_header()
         if snap:
             self._refresh_opt_readouts(snap)
-            self._update_scf(snap)
+            if self._active_tab=="scf" or not self._managed:
+                self._update_scf(snap)
             self._update_selected_footer(snap)
         if (
             self._linked_to_main
@@ -1831,15 +2203,23 @@ class JobRunnerWindow(
             return
         steps = self._available_opt_steps()
         tot = f" / {steps[-1]}" if steps else ""
-        self._btn_step_chip.setText(f"Step {self._selected_opt_step}{tot}  ×")
+        self._btn_step_chip.setText(self.energy_plot.label(self._selected_opt_step) + ("" if self._selected_opt_step in self.energy_plot.final_steps else tot) + "  ×")
         self._btn_step_chip.show()
 
     def _set_footer_text(self, text: str) -> None:
         self._footer_raw_text = text
         self._lbl_hover.setToolTip(text)
-        w = max(200, self._lbl_hover.contentsRect().width() - 4)
-        elided = self._lbl_hover.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, w)
-        self._lbl_hover.setText(elided)
+        extra=self._jobs_button.sizeHint().width()+8 if not self._jobs_button.isHidden() else 0
+        room = max(120,self.width()-58-extra)
+        fm = self._lbl_hover.fontMetrics()
+        info = getattr(self,"_footer_meta","")
+        full = fm.horizontalAdvance(text)
+        space = room - full - 12
+        if space < 118:
+            space = 0
+        self._lbl_meta.setVisible(space>0)
+        self._lbl_meta.setText(self._lbl_meta.fontMetrics().elidedText(info,Qt.ElideRight,max(0,space)))
+        self._lbl_hover.setText(fm.elidedText(text, Qt.ElideRight, room))
 
     def _default_footer_for_tab(self) -> str:
         if self._active_tab == "log":
@@ -1859,17 +2239,17 @@ class JobRunnerWindow(
                 self._set_footer_text(self._default_footer_for_tab())
                 return
             step = self._selected_opt_step
-            parts = [f"Cycle {step}"]
+            parts = [self.energy_plot.label(step)]
             ev = self.energy_plot.value_at_step(step)
             if ev is not None:
                 e, de_k = ev
                 parts.append(f"E {e:.6f} Eh")
                 if de_k is not None:
-                    parts.append(f"ΔE {de_k:+.2f} kcal/mol")
+                    parts.append(f"ΔE {fmt(de_k,5,signed=True)} {SYMBOL[self.energy_plot._unit]}")
             rg = self._opt_plots["rms_grad"].value_at_step(step)
             mg = self._opt_plots["max_grad"].value_at_step(step)
             if rg is not None and mg is not None:
-                parts.append(f"Grad {rg[0]:.1e}/{mg[0]:.1e}")
+                parts.append(f"Grad {rg[0]:.3e}/{mg[0]:.3e} {self._opt_plots['rms_grad']._unit}")
             blocks = snap.get("scf_blocks") or []
             scf_i = self._find_scf_block_index(blocks, step)
             if scf_i is not None:
@@ -1881,19 +2261,19 @@ class JobRunnerWindow(
             res = self._irc_energy_plot.value_at_step(self._selected_irc_step)
             if res is not None:
                 pt, yv = res
-                self._set_footer_text(str(pt.get("hover") or f"{pt.get('label', '')} · {yv:.4f}"))
+                self._set_footer_text(self._irc_energy_plot.hover_text(pt,yv))
                 return
         if self._active_tab == "scan" and self._selected_scan_step is not None:
             res = self._scan_pes_plot.value_at_step(self._selected_scan_step)
             if res is not None:
                 pt, yv = res
-                self._set_footer_text(str(pt.get("hover") or f"Step {self._selected_scan_step} · {yv:.4f}"))
+                self._set_footer_text(self._scan_pes_plot.hover_text(pt,yv))
                 return
         if self._active_tab == "neb" and self._selected_neb_img is not None:
             res = self._neb_mep_plot.value_at_step(self._selected_neb_img)
             if res is not None:
                 pt, yv = res
-                self._set_footer_text(str(pt.get("hover") or f"Image {self._selected_neb_img} · {yv:.4f}"))
+                self._set_footer_text(self._neb_mep_plot.hover_text(pt,yv))
                 return
         self._set_footer_text(self._default_footer_for_tab())
 
@@ -1912,6 +2292,7 @@ class JobRunnerWindow(
         self._switch_view(key)
 
     def _switch_view(self, key: str, *, _auto: bool = False) -> None:
+        self._ensure_analysis(key)
         if key not in self._view_index:
             return
         if not _auto:
@@ -1934,17 +2315,23 @@ class JobRunnerWindow(
             self._update_scan(self._last_snap)
         elif key == "neb" and self._last_snap:
             self._update_neb(self._last_snap)
+        elif key in ("nmr","response") and self._last_snap:
+            self._update_property(self._last_snap)
         elif key == "freq" and self._last_snap:
             self._update_freq(self._last_snap)
+        elif key == "esd" and self._last_snap:
+            self.esd_page.refresh(self._last_snap)
         elif key == "tddft" and self._last_snap:
             self._update_tddft(self._last_snap)
         elif key == "md" and self._last_snap:
             self._update_md(self._last_snap)
         elif key == "resources" and self._last_snap:
-            running = self._is_running()
-            root_pid = self._proc.pid if running else None
-            ext_watch = (not running) and (not self._last_snap.get("terminated")) and (not self._last_snap.get("error_terminated"))
-            self._sample_resources(root_pid, ext_watch)
+            root_pid,ext_watch = self._sample_target(self._last_snap)
+            if self._managed:
+                self._flush_samples()
+            if not self._resource_finished(self._last_snap):
+                self._sample_resources(root_pid, ext_watch)
+            self._resource_summary(self._last_snap, self._last_res)
             self.memory_plot.update_memory(self._last_snap.get("memory") or [], maxcore_mb=self._last_snap.get("maxcore_mb"))
         if self._last_snap:
             self._update_selected_footer(self._last_snap)
@@ -1964,6 +2351,9 @@ class JobRunnerWindow(
             self._scf_block_idx = nxt
             oc = blocks[nxt].get("opt_cycle")
             if oc is not None and self._selected_opt_step is not None:
+                if "opt" not in self._view_index:
+                    self._ensure_analysis("opt")
+                    self._update_opt(self._last_snap)
                 self._selected_opt_step = int(oc)
                 self.energy_plot.set_selected_x(float(oc))
                 for plt in self._opt_plots.values():
@@ -1986,13 +2376,16 @@ class JobRunnerWindow(
         self._log_view.ensureCursorVisible()
 
 
-    def _read_inp_route(self) -> str | None:
+    def _read_inp_route(self):
         if not os.path.isfile(self.inp_path):
             return None
         try:
-            with open(self.inp_path, "r", encoding="utf-8", errors="replace") as fh:
-                raw = fh.read(16384)
-            return detect_input_hints(raw) or extract_route(raw)
+            if (not self.is_inp and os.path.isfile(self.output_path)
+                    and os.stat(self.inp_path).st_mtime_ns>os.stat(self.output_path).st_mtime_ns):
+                return None
+            with open(self.inp_path, "r", encoding="utf-8-sig", errors="replace") as fh:
+                raw = fh.read(65536)
+            return local_hints(raw)
         except OSError:
             return None
 
@@ -2039,20 +2432,20 @@ class JobRunnerWindow(
             btn.setToolTip(tr("仅控制本地读取，不会启动或停止远程作业。"))
 
         if hasattr(self, "btn_open_3d"):
-            can_open = os.path.isfile(self.output_path)
+            can_open = os.path.isfile(self.output_path) and self._has_current_output()
             self.btn_open_3d.setEnabled(can_open)
             self.btn_open_3d.setIcon(make_nav_icon("cube", T.TEXT_2 if can_open else T.TEXT_MUTED, 13))
         if hasattr(self, "btn_sync"):
-            can_sync = os.path.isfile(self.output_path) or self.is_inp
+            can_sync = (os.path.isfile(self.output_path) and self._has_current_output()) or self.is_inp
             self.btn_sync.setEnabled(can_sync)
             sync_col = T.SUCCESS_HOVER if (can_sync and self._live_sync) else (T.TEXT_2 if can_sync else T.TEXT_MUTED)
             self.btn_sync.setIcon(make_nav_icon("sync", sync_col, 13))
 
-    def start_orca(self, *, raise_error: bool = False) -> None:
-        if self.remote or self._is_running():
+    def start_orca(self, *, raise_error: bool = False, process=None) -> None:
+        if self.remote or not self.is_inp or self._is_running():
             return
         try:
-            self._proc = runner.launch(self.inp_path)
+            self._proc = process if process is not None else runner.launch(self.inp_path)
             self._started_at = time.monotonic()
             self._t0 = self._started_at
             self._2mkl_started = False
@@ -2073,10 +2466,12 @@ class JobRunnerWindow(
                 setattr(self._proc, "_orca_job_handle", None)
             if self._sampling is self._res_mon:
                 self._res_mon = runner.JobResourceMonitor(self.job_dir, self.job_stem)
+            self._resource_pending.clear()
             self._res_mon.reset_io_totals(job_handle=jh)
-            self._cpu_plot.reset_series()
-            self._mem_plot.reset_series()
-            self._scr_plot.reset_series()
+            if "resources" in self._view_index:
+                self._cpu_plot.reset_series()
+                self._mem_plot.reset_series()
+                self._scr_plot.reset_series()
             self._monitor = OutMonitor(self.output_path, tail_limit=512_000)
             self._log_request += 1
             self._last_snap = {}
@@ -2086,23 +2481,26 @@ class JobRunnerWindow(
             self._sync_buttons()
             if raise_error:
                 raise
-            QMessageBox.warning(self, "启动 ORCA 失败", str(exc))
+            QMessageBox.warning(self, tr("启动 ORCA 失败"), str(exc))
             return
         self._sync_buttons()
 
     def _confirm_stop(self) -> None:
-        """停止按钮：终止进程树前确认，默认焦点为「取消」，避免误触毁掉长时间计算。"""
-        if not self._is_running():
+        if self.remote or not self.is_inp or not self._is_running():
             return
-        ans = QMessageBox.question(
-            self, tr("终止计算"), tr("确定终止当前 ORCA 计算吗？已运行的计算进度将丢失。"),
+        proc = self._proc
+        answer = QMessageBox.question(
+            self, tr("终止计算"),
+            tr("确定终止本机计算 {name} 吗？\n{path}\n进程号 {pid}\n尚未写出的进度将丢失。",
+               name=Path(self.output_path).name,path=self.inp_path,pid=proc.pid),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel)
-        if ans == QMessageBox.StandardButton.Yes:
+        # A modal question continues to process timer events.
+        if answer==QMessageBox.StandardButton.Yes and not self._closed and self._proc is proc:
             self.stop_orca()
 
     def stop_orca(self) -> None:
-        if not self._is_running():
+        if self.remote or not self.is_inp or not self._is_running():
             return
         proc = self._proc
         pid = getattr(proc, "pid", None)
@@ -2149,54 +2547,77 @@ class JobRunnerWindow(
         md_info = snap.get("md_data") or {}
         has_md = bool(task == "md" or md_info.get("steps"))
 
-        tabs: list[str] = []
-        primary = "scf"
-        if task == "irc" or (has_irc and task not in ("neb", "scan")):
-            tabs.append("irc")
-            primary = "irc"
-            if has_freq:
-                tabs.append("freq")
-        elif task == "scan" or (has_scan and task != "neb"):
-            tabs.append("scan")
-            primary = "scan"
-            if has_freq:
-                tabs.append("freq")
-        elif task == "neb" or has_neb:
-            tabs.append("neb")
-            primary = "neb"
-            if has_freq:
-                tabs.append("freq")
-        elif task == "md" or has_md:
-            tabs.append("md")
-            primary = "md"
-        elif task == "opt" or (has_opt and task not in ("freq", "tddft", "sp")):
-            tabs.append("opt")
-            primary = "opt"
-            if has_freq:
-                tabs.append("freq")
-            if has_tddft:
-                tabs.append("tddft")
-        elif task == "freq" or (has_freq and task != "tddft"):
-            if has_opt:
-                tabs.append("opt")
-                primary = "opt"
-            tabs.append("freq")
-            if primary != "opt":
-                primary = "freq"
-        elif task == "tddft" or has_tddft:
-            if has_opt:
-                tabs.append("opt")
-                primary = "opt"
-            tabs.append("tddft")
-            if primary != "opt":
-                primary = "tddft"
-        else:
-            primary = "scf"
-
-        if primary == "opt" and "freq" in tabs and freq_info.get("phase") and snap.get("converged"):
+        has_nmr = bool(snap.get("has_nmr") or task=="nmr")
+        has_response = bool(snap.get("has_response") or task=="response")
+        tabs = [key for key,enabled in (("irc",has_irc),("scan",has_scan),("neb",has_neb),
+                ("md",has_md),("opt",task=="opt" or has_opt and not (has_irc or has_scan or has_neb)),
+                ("freq",has_freq),("nmr",has_nmr),("response",has_response),("tddft",has_tddft)) if enabled]
+        primary = tabs[0] if tabs else "scf"
+        if not snap.get("active_property") and task=="tddft" and not has_opt:
+            primary = "tddft"
+        active = snap.get("active_property")
+        if active=="electric":
+            active = "response"
+        if active in tabs and primary not in ("neb","scan","irc","md") and (primary!="opt" or snap.get("converged") or
+                               not has_opt or freq_info.get("phase") in ("output","written")):
+            primary = active
+        elif not active and primary=="opt" and has_freq and freq_info.get("phase") and snap.get("converged"):
             primary = "freq"
-        tabs.extend(("scf", "resources", "log"))
-        return tuple(dict.fromkeys(tabs)), primary
+        if (snap.get("esd") or {}).get("kind"):
+            tabs.insert(0, "esd")
+            primary = "esd"
+        return tuple(tabs+["scf","resources","log"]),primary
+
+    def _update_history(self,snap):
+        available = bool(snap.get("history") or snap.get("job_count",1)>1 or len(snap.get("responses",[]))>1)
+        self._jobs_button.setVisible(available)
+        if available:
+            label = (tr("作业 {n}",n=snap.get("job",1))+"/"+str(snap["job_count"])
+                     if snap.get("job_count",1)>1 else tr("作业历史"))
+            self._jobs_button.setText(label+"  ▾")
+
+    def _show_history(self):
+        from .response_page import history_dialog
+        if self._last_snap:
+            self._history_window = history_dialog(self,self._last_snap)
+
+    def _result_ready(self,snap):
+        if self._scheduled and self._scheduled.status!="done":
+            return False
+        if self.remote and (self._transport_issue or self._remote_paused):
+            return False
+        if (not snap.get("terminated") or snap.get("error_terminated")
+                or not snap.get("properties_complete",True) or self._is_running()):
+            return False
+        if self._proc is not None and self._proc.poll() not in (0,None):
+            return False
+        job = getattr(self,"_scheduler_job",None)
+        if job and job.state!="COMPLETED":
+            return False
+        if self.remote:
+            if getattr(self,"_queue_job_id",None) and not job:
+                return False
+            return bool(getattr(self,"_remote_output_stable",False))
+        return True
+
+    def _show_property_result(self):
+        if not self._result_ready(self._last_snap):
+            return
+        if self._on_sync_result:
+            self._sync_to_main_viewer()
+        else:
+            self._open_in_main_viewer()
+
+    def _update_property(self,snap):
+        page = self._response_pages.get(self._active_tab)
+        if page is not None:
+            from core.cluster_jobs import FAILURES
+            job = getattr(self,"_scheduler_job",None)
+            failed = bool(job and job.state in FAILURES or self._proc and self._proc.poll() not in (0,None)
+                          or self._scheduled and self._scheduled.status in ("failed","cancelled"))
+            can_open = bool(self._result_ready(snap) and (self._on_open_result or self._on_sync_result))
+            elapsed = time.monotonic()-self._started_at if self._started_at is not None else None
+            page.refresh(snap,can_open,failed,elapsed,self._result_ready(snap))
 
     def _apply_task_mode(self, snap: dict) -> None:
         visible, primary = self._task_tabs_for_snap(snap)
@@ -2229,13 +2650,50 @@ class JobRunnerWindow(
             self._nav_track.adjustSize()
             self._relayout_header()
 
+    def _resource_finished(self, snap):
+        if self._scheduled:
+            return self._scheduled.status in ("done", "failed", "cancelled")
+        if self._proc is not None:
+            return self._proc.poll() is not None
+        return bool(snap.get("terminated") or snap.get("error_terminated"))
+
+    def _sample_target(self, snap):
+        if self._scheduled:
+            proc = self._scheduled._proc if self._scheduled.status == "running" else None
+            return getattr(proc, "pid", None), False
+        running = self._is_running()
+        external = (
+            not self.is_inp
+            and not self._ever_launched_local
+            and not running
+            and not snap.get("terminated")
+            and not snap.get("error_terminated")
+        )
+        return (self._proc.pid if running else None), external
+
+    def _flush_samples(self):
+        # Up to 300 distinct samples per job. Rebuild each plot only once on reveal.
+        if not self._resource_pending:
+            return
+        plots = self._cpu_plot, self._mem_plot, self._scr_plot
+        for plot in plots:
+            plot.host_only = not self._last_res.get("attributed", True)
+        while self._resource_pending:
+            t, cpu, ram, disk = self._resource_pending.popleft()
+            for plot, values in zip(plots, (cpu, ram, disk)):
+                plot.append_point(t, *values, redraw=not self._resource_pending)
+        self._update_resources(self._last_snap, self._last_res, update_memory=False, append=False)
+
     def _sample_resources(self, root_pid, ext_watch):
-        if self.remote:
+        if (self.remote or self._closed or self._resource_finished(self._last_snap)
+                or not (root_pid or ext_watch)):
             return
         monitor = self._res_mon
         if self._sampling is monitor:
             return
         self._sampling = monitor
+        reader = self._monitor
+        self._last_sample = time.monotonic()
 
         def ready(res, err):
             if self._sampling is monitor:
@@ -2244,20 +2702,49 @@ class JobRunnerWindow(
             if self._closed or not isValid(self) or self._res_mon is not monitor:
                 monitor.close()
                 return
+            # A background sample may return after the final line was read.
+            if self._resource_finished(self._last_snap) or self._monitor is not reader:
+                return
             if err is None:
                 self._last_res = res
-                self._update_resources(self._last_snap, res, update_memory=False)
+                if self._managed:
+                    self._resource_pending.append(
+                        (
+                            time.monotonic() - self._t0,
+                            (res.get("host_cpu_pct") or 0.0, res.get("orca_cpu_machine_pct") or 0.0),
+                            (res.get("host_ram_pct") or 0.0, res.get("orca_private_mb") or 0.0),
+                            tuple(
+                                res.get(k) or 0.0
+                                for k in (
+                                    "orca_disk_read_mb_s",
+                                    "orca_disk_write_mb_s",
+                                    "orca_disk_read_total_mb",
+                                    "orca_disk_write_total_mb",
+                                )
+                            ),
+                        )
+                    )
+                    if self._presented and self._active_tab == "resources":
+                        self._flush_samples()
+                    self.monitor_updated.emit()
+                elif self._presented:
+                    self._update_resources(self._last_snap, res, update_memory=False)
 
         run_in_background(lambda: monitor.sample(root_pid=root_pid, monitor_external_orca=ext_watch),
                           on_done=ready, control=True)
 
     def _tick(self) -> None:
+        if self._closed:
+            return
         if self.remote:
             self._remote_tick()
             return
-        monitor, hint = self._monitor, self._task_hint
-        if self._closed:
+        if not self._scheduled_path():
+            self._render_snapshot(False,self._monitor.snapshot(include_details=False))
             return
+        monitor, hint = self._monitor, self._task_hint
+        exited = (self._proc is not None and not self._is_running()) or (
+             self._scheduled is not None and self._scheduled.status in ("done","failed","cancelled"))
         if self._reading is monitor:
             self._read_again = True
             return
@@ -2266,7 +2753,9 @@ class JobRunnerWindow(
         def read():
             changed = monitor.read_new(cancelled=lambda: self._closed or self._monitor is not monitor,
                                        max_bytes=65536 if small else None)
-            return changed, monitor.snapshot(task_hint=hint, include_details=False)
+            terminal = exited or not changed and monitor.terminal_tail
+            snap = monitor.snapshot(task_hint=hint,include_details=False,finalize=terminal)
+            return changed or snap is not self._last_snap,snap
 
         def ready(result, err):
             if self._reading is monitor:
@@ -2284,41 +2773,84 @@ class JobRunnerWindow(
             small = max(monitor.offset, os.path.getsize(self.output_path)) <= 65536
         except OSError:
             small = not monitor.offset
-        if small:
+        if small and (not self._managed or self._presented):
             ready(read(), None)
         else:
             self._reading = monitor
             run_in_background(read, on_done=ready)
 
     def _render_snapshot(self, new_data, snap):
+        if self._last_snap and any(self._last_snap.get(k)!=snap.get(k) for k in ("job","file_revision","start_line")):
+            self._user_picked_tab = False
+            self._auto_opened_out = self._2mkl_started = False
+            self._last_synced_sig = None
+            self._monitor_saw_running = False
+            self._selected_opt_step = self._selected_scan_step = self._selected_irc_step = None
+            self._selected_neb_img = self._scf_block_idx = None
+            self._has_rendered_snap = False
+            self._received_once = False
+            self._last_growth = float("-inf")
+            self._last_received = self._observed_offset = None
+            self._reset_plot_selection = True
+        if new_data and self._monitor.offset and self._monitor.offset != self._observed_offset:
+            if self._received_once:
+                self._last_growth = time.monotonic()
+            self._last_received = time.time()
+        self._observed_offset = self._monitor.offset
         self._last_snap = snap
 
         running = self._is_running()
         if running:
             self._monitor_saw_running = True
-        elif not self.remote and not self._has_rendered_snap and os.path.isfile(self.output_path):
+        elif not self.remote and not self.is_inp and not self._received_once and os.path.isfile(self.output_path):
             # 打开一个尚未结束的外部 .out 文件进行实时跟踪时，完成后同样允许自动打开最新结果
             if not snap.get("terminated") and not snap.get("error_terminated"):
                 self._monitor_saw_running = True
-        root_pid = self._proc.pid if running else None
-        ext_watch = (
-            (not self.is_inp)
-            and (not self._ever_launched_local)
-            and (not running)
-            and (not snap.get("terminated"))
-            and (not snap.get("error_terminated"))
-        )
-        need_res = running or ext_watch or self._active_tab == "resources" or not self._has_rendered_snap
-        if need_res:
+        self._received_once = True
+        root_pid,ext_watch=self._sample_target(snap)
+        # The module peak is part of the saved output. Preserve it and existing
+        # traces while stopping all process/host sampling, even on tab re-entry.
+        need_res = bool(root_pid or ext_watch or self._active_tab == "resources" or not self._has_rendered_snap)
+        if (root_pid or ext_watch) and not self._resource_finished(snap) and (
+            self._presented or time.monotonic() - self._last_sample >= 5.0
+        ):
             self._sample_resources(root_pid, ext_watch)
+        if self._managed:
+            self.monitor_updated.emit()
+        if self._presented:
+            self._render_view(new_data, snap, running, need_res)
+        else:
+            self._display_dirty |= new_data or not self._has_rendered_snap
+        self._follow_output(new_data, snap, running)
+
+    def _render_view(self, new_data, snap, running, need_res):
+        if getattr(self, "_reset_plot_selection", False):
+            self._reset_plot_selection = False
+            for name in (
+                "energy_plot",
+                "_scan_pes_plot",
+                "_irc_energy_plot",
+                "_irc_grad_plot",
+                "_neb_mep_plot",
+            ):
+                if (plot := getattr(self, name, None)) is not None:
+                    plot.set_selected_x(None)
+            for plot in getattr(self, "_opt_plots", {}).values():
+                plot.set_selected_x(None)
         res = self._last_res
 
         self._sync_buttons()
+        old_tab=self._active_tab
         self._apply_task_mode(snap)
-        if new_data or need_res or not self._has_rendered_snap:
+        just_switched = not self._has_rendered_snap or old_tab!=self._active_tab
+        if self._managed and self._active_tab=="resources":
+            self._flush_samples()
+        self._update_property(snap)
+        if new_data or need_res or not self._has_rendered_snap or not running:
+            self._update_history(snap)
             self._update_header_footer(snap, res, running)
-        if new_data or not self._has_rendered_snap:
-            vis = {self._active_tab} if self._has_rendered_snap else set(self._visible_nav_keys)
+        if (new_data or not self._has_rendered_snap) and not (just_switched and self._managed):
+            vis = {self._active_tab} if self._managed or self._has_rendered_snap else set(self._visible_nav_keys)
             if "opt" in vis:
                 self._update_opt(snap)
             if "irc" in vis:
@@ -2329,74 +2861,101 @@ class JobRunnerWindow(
                 self._update_neb(snap)
             if "freq" in vis:
                 self._update_freq(snap)
+            if "esd" in vis:
+                self.esd_page.refresh(snap)
             if "tddft" in vis:
                 self._update_tddft(snap)
             if "md" in vis:
                 self._update_md(snap)
-            if self._active_tab == "scf" or not self._has_rendered_snap:
+            if self._active_tab == "scf" or not self._managed and not self._has_rendered_snap:
                 self._update_scf(snap)
-        if need_res and (new_data or not self._has_rendered_snap):
+        if need_res and (not self._managed or self._active_tab=="resources") and (new_data or not self._has_rendered_snap):
             self.memory_plot.update_memory(snap.get("memory") or [], maxcore_mb=snap.get("maxcore_mb"))
+            self._resource_summary(snap, res)
         self._has_rendered_snap = True
 
-        if self._active_tab == "log" and (new_data or self._log_last_len < 0):
+        if self._active_tab == "log" and not just_switched and (new_data or self._log_last_len < 0):
             self._refresh_log(force=False)
 
-        if self._live_sync and os.path.isfile(self.output_path):
+    def _follow_output(self, new_data, snap, running):
+        # A background reader may refresh an already linked document but never open
+        # or select a different molecule. Explicit Main window and sync buttons still work.
+        if self._live_sync and self._has_current_output() and os.path.isfile(self.output_path):
             cur_sig = self._sync_signature(snap)
-            sig_changed = new_data and cur_sig != self._last_synced_sig and any(cur_sig)
+            # Keep the latest step even when the next poll brings no new bytes.
+            if new_data and cur_sig != self._last_synced_sig and any(cur_sig):
+                self._live_sync_pending = True
             now_m = time.monotonic()
-            due = bool(snap.get("terminated") and cur_sig != self._last_synced_sig) or (now_m - self._last_live_sync_ts >= 1.2)
-            if (sig_changed or self._live_sync_pending) and due:
+            due = bool(snap.get("terminated") and cur_sig != self._last_synced_sig) or (
+                now_m - self._last_live_sync_ts >= 1.2
+            )
+            if self._live_sync_pending and due:
                 accepted = self._sync_to_main_viewer(
                     target_step=self._selected_opt_step,
                     live_banner=True,
+                    background=self._managed,
                 )
-                if accepted is False:
-                    self._live_sync_pending = True
-                else:
+                if accepted is not False:
                     self._live_sync_pending = False
                     self._last_synced_sig = cur_sig
                     self._last_live_sync_ts = now_m
 
-        if not running and snap.get("terminated"):
-            if self.is_inp and not self._2mkl_started:
+        if not running and self._result_ready(snap):
+            if self.is_inp and self._ever_launched_local and not self._2mkl_started:
                 self._2mkl_started = True
                 mode = settings.get("auto_molden", "molden")
                 if mode:
                     from core.cancellation import CancellationToken
                     from core import wave
                     from shiboken6 import isValid
+
                     self._wave_token = token = CancellationToken()
 
                     def converted(pair, error):
                         if not isValid(self) or self._closed or self._wave_token is not token:
                             return
                         if not pair:
-                            pair = (wave.Request(str(Path(self.inp_path).with_suffix(".gbw"))),
-                                    wave.Result(category="invalid"))
+                            pair = (
+                                wave.Request(str(Path(self.inp_path).with_suffix(".gbw"))),
+                                wave.Result(category="invalid"),
+                            )
                         self.wave_result = pair
                         result = pair[1]
-                        self.wave_button.setText(tr("查看轨道") if result.ok else tr("转换未完成 · 重试"))
-                        self.wave_button.setToolTip(tr("查看轨道") if result.ok else wave.message(result.category))
+                        self.wave_button.setText(
+                            tr("查看轨道") if result.ok else tr("转换未完成 · 重试")
+                        )
+                        self.wave_button.setToolTip(
+                            tr("查看轨道") if result.ok else wave.message(result.category)
+                        )
                         self.wave_button.show()
 
-                    run_in_background(runner.run_orca_2mkl, (self.inp_path,),
-                                      kwargs={"molden_mode": mode, "detailed": True}, token=token, on_done=converted)
+                    run_in_background(
+                        runner.run_orca_2mkl,
+                        (self.inp_path,),
+                        kwargs={"molden_mode": mode, "detailed": True},
+                        token=token,
+                        on_done=converted,
+                    )
             if (
                 self._monitor_saw_running
                 and not self._auto_opened_out
                 and os.path.isfile(self.output_path)
             ):
-                self._auto_opened_out = True
-                if self._on_sync_result is not None:
-                    self._sync_to_main_viewer()
-                elif self._on_open_result is not None:
-                    self._open_in_main_viewer()
+                # An enabled live link already handles the terminal step and any
+                # retries. A second reload would discard its selected frame.
+                if self._live_sync:
+                    self._auto_opened_out = not self._live_sync_pending
+                elif (self._on_background_sync if self._managed else self._on_sync_result) is not None:
+                    accepted = self._sync_to_main_viewer(background=self._managed)
+                    self._auto_opened_out = accepted is not False
+                else:
+                    self._auto_opened_out = True
+                    if self._on_open_result is not None and not self._managed:
+                        self._open_in_main_viewer()
 
     def _update_header_footer(self, snap: dict, res: dict, running: bool) -> None:
         terminated = bool(snap.get("terminated"))
-        err_term = bool(snap.get("error_terminated"))
+        err_term = bool(snap.get("error_terminated") or self._proc and self._proc.poll() not in (None,0))
         converged = bool(snap.get("converged"))
 
         elapsed_tag = ""
@@ -2411,26 +2970,60 @@ class JobRunnerWindow(
         if job:
             from core.cluster_jobs import FAILURES, status_text
             err_term = err_term or job.state in FAILURES
-        if job and job.state in FAILURES:
+        if self._scheduled and self._scheduled.status in ("queued", "running", "cancelled", "failed"):
+            from core.orca_scheduler import get_shared_scheduler
+
+            err_term = self._scheduled.status in ("cancelled", "failed")
+            tone = T.DANGER if err_term else T.ACCENT
+            dot, txt, fg, bg, bd = (
+                tone,
+                get_shared_scheduler().status_text(self._scheduled),
+                tone,
+                T.SURFACE,
+                tone,
+            )
+        elif job and job.state in FAILURES:
             dot, txt, fg, bg, bd = (T.DANGER, status_text(job.state), T.DANGER, T.SURFACE, T.DANGER)
-        elif job and job.state in {"PENDING", "RUNNING", "SUSPENDED", "FINISHING"}:
+        elif self.remote and (self._transport_issue == "disconnected" or self._remote_paused is True):
+            label = tr("已暂停读取") if self._remote_paused else tr("连接中断")
+            dot, txt, fg, bg, bd = T.TEXT_3, label, T.TEXT_2, T.SURFACE_SUNKEN, T.LINE
+        elif (
+            self.remote
+            and not err_term
+            and (
+                (job is None and getattr(self, "_queue_job_id", ""))
+                or (job and job.state == "UNKNOWN")
+                or (
+                    getattr(getattr(self, "_queue_feed", None), "warning", "")
+                    and (not job or job.state != "COMPLETED")
+                )
+            )
+        ):
+            dot, txt, fg, bg, bd = T.TEXT_3, tr("状态待核实"), T.TEXT_2, T.SURFACE_SUNKEN, T.LINE
+        elif job and job.state in {"PENDING", "RUNNING", "SUBMITTED", "SUSPENDED", "FINISHING"}:
             label = status_text(job.state)
             if terminated or err_term:
                 label += tr(" · 待核对输出")
             dot, txt, fg, bg, bd = (T.ACCENT, label, T.TEXT, T.ACCENT_SOFT, T.ACCENT_BORDER)
         elif job and not err_term and not terminated:
-            dot, txt, fg, bg, bd = (T.ACCENT, status_text(job.state), T.TEXT, T.ACCENT_SOFT, T.ACCENT_BORDER)
+            label = tr("调度已结束 · 待核对输出") if job.state=="COMPLETED" and snap else status_text(job.state)
+            dot, txt, fg, bg, bd = (T.ACCENT, label, T.TEXT, T.ACCENT_SOFT, T.ACCENT_BORDER)
         elif running:
             dot, txt, fg, bg, bd = (T.TEXT, tr("运行中") + elapsed_tag, T.TEXT_2, T.SURFACE_SUNKEN, T.LINE)
         elif err_term:
             dot, txt, fg, bg, bd = (T.DANGER, tr("错误终止"), T.DANGER_TEXT, T.DANGER_SOFT, T.DANGER_BORDER)
+        elif terminated and not snap.get("properties_complete",True):
+            dot, txt, fg, bg, bd = (T.WARNING, tr("输出不完整"), T.WARNING_TEXT, T.WARNING_SOFT, T.WARNING_BORDER)
+        elif terminated and not self._result_ready(snap):
+            dot, txt, fg, bg, bd = (T.ACCENT, tr("待核对输出"), T.TEXT, T.ACCENT_SOFT, T.ACCENT_BORDER)
         elif terminated:
             done_ok = True
             done_lbl = tr("✓ 已完成") + elapsed_tag
             dot, txt, fg, bg, bd = (T.SUCCESS, done_lbl, T.SUCCESS_HOVER, T.SUCCESS_SOFT, T.SUCCESS_BORDER)
-        elif converged and not snap.get("has_freq"):
-            done_ok = True
-            dot, txt, fg, bg, bd = (T.SUCCESS, tr("✓ 已收敛"), T.SUCCESS_HOVER, T.SUCCESS_SOFT, T.SUCCESS_BORDER)
+        elif self._proc is not None and not running:
+            dot, txt, fg, bg, bd = (T.WARNING,tr("输出不完整"),T.WARNING_TEXT,T.WARNING_SOFT,T.WARNING_BORDER)
+        elif converged and snap.get("task")=="opt" and not snap.get("active_property"):
+            dot, txt, fg, bg, bd = (T.ACCENT,tr("优化已收敛 · 监控中"),T.TEXT,T.ACCENT_SOFT,T.ACCENT_BORDER)
         elif self.is_inp and not os.path.isfile(self.output_path):
             dot, txt, fg, bg, bd = (T.TEXT_3, tr("待启动"), T.TEXT_2, T.SURFACE_SUNKEN, T.LINE)
         elif res.get("orca_alive"):
@@ -2463,6 +3056,7 @@ class JobRunnerWindow(
         )
         self._lbl_status_pill.setFixedHeight(24 if done_ok else 22)
         self._lbl_status_pill.setText(txt)
+        self._lbl_status_pill.setToolTip(txt)
         pill_pad = "0px 12px" if done_ok else "0px 9px"
         pill_bd_w = "1.2px" if done_ok else "1px"
         self._lbl_status_pill.setStyleSheet(
@@ -2480,7 +3074,7 @@ class JobRunnerWindow(
         if meta.get("nprocs"):
             parts.append(tr("{n} 核", n=meta['nprocs']))
         if meta.get("maxcore_mb"):
-            parts.append(tr("{mb:.0f} MB/核", mb=meta['maxcore_mb']))
+            parts.append(tr("MaxCore {mb:.0f} MB/进程", mb=meta['maxcore_mb']))
         if res.get("orca_alive"):
             o_mb = float(res.get("orca_private_mb") or 0.0)
             dr = float(res.get("orca_disk_read_mb_s") or 0.0)
@@ -2489,23 +3083,51 @@ class JobRunnerWindow(
             dw_tot = float(res.get("orca_disk_write_total_mb") or 0.0)
             parts.append(tr("内存 {m}").format(m=_fmt_mb(o_mb)))
             parts.append(
-                tr("ORCA磁盘 读{r:.1f}/写{w:.1f} MB/s · 累计 {rt}/{wt}").format(
+                tr("ORCA 磁盘 读{r:.1f}/写{w:.1f} MiB/s · 累计 {rt}/{wt}").format(
                     r=dr, w=dw, rt=_fmt_mb(dr_tot), wt=_fmt_mb(dw_tot),
                 )
             )
-        self._lbl_meta.setText(" · ".join(parts))
+        self._footer_meta = " · ".join(parts)
+        self._lbl_meta.setToolTip(self._footer_meta)
         self._set_footer_text(self._footer_raw_text)
         self._relayout_header()
 
     def _update_opt(self, snap: dict) -> None:
         cycles = snap.get("opt_cycles") or []
-        energies = snap.get("energies") or []
-        cyc_nums = [int(c["cycle"]) for c in cycles] if len(cycles) == len(energies) else None
-        self.energy_plot.update_energies(energies, cycles=cyc_nums)
-
+        energies, ids = [], []
+        self.energy_plot.final_steps.clear()
+        if cycles:
+            for c in cycles:
+                if c.get("energy") is not None:
+                    ids.append(int(c["cycle"]))
+                    energies.append(c["energy"])
+            last = max(int(c["cycle"]) for c in cycles)
+            for point in snap.get("opt_points", ()):
+                if point["phase"]=="final":
+                    last += 1
+                    ids.append(last)
+                    energies.append(point["energy"])
+                    self.energy_plot.final_steps.add(last)
+        else:
+            energies = snap.get("energies") or []
+        unit = self._opt_unit.currentData()
+        mode = self._opt_ref.currentData()
+        ratios = self._opt_raw.currentData()=="ratio"
+        self.energy_plot.configure(unit,mode,self._opt_log)
+        self.energy_plot.update_energies(energies, cycles=ids)
+        self._card_energy.set_unit(f"{self.energy_plot.ordinate()} · {SYMBOL[unit]}")
+        self._card_energy.lbl_title.setText(tr("能量"))
+        signed = bool(energies and self._opt_log and self.energy_plot._y_mode=="linear")
+        cartesian = bool(cycles and all(c.get("coord_system")=="cartesian" for c in cycles))
         for key, plt in self._opt_plots.items():
+            plt.configure(unit,self._opt_log,ratios,cartesian)
             plt.update_cycles(cycles)
-
+            signed |= bool(plt._display and self._opt_log and plt._y_mode=="linear")
+            ordinate = "|v|/tol" if ratios else plt._unit
+            self._opt_cards[key].set_unit(ordinate if not self._opt_log or not plt._display or plt._y_mode=="log_sci" else f"{ordinate} · Linear")
+        hint = tr("负值用线性轴") if signed else ""
+        self._opt_warning.setText(hint)
+        self._opt_warning.setToolTip(hint)
         if self._selected_opt_step is not None:
             self.energy_plot.set_selected_x(float(self._selected_opt_step))
             for plt in self._opt_plots.values():
@@ -2517,6 +3139,15 @@ class JobRunnerWindow(
     def _update_irc(self, snap: dict) -> None:
         irc = snap.get("irc_data") or {}
         path = irc.get("path") or []
+        labels = irc.get("coord_labels") or []
+        plot = self._irc_energy_plot
+        unit = plot.unit_text
+        self._card_irc_e.set_unit(f"E−Eₘᵢₙ · {unit}")
+        self._card_irc_tbl.set_unit("")
+        self._irc_table.setColumnCount(6+len(labels))
+        self._irc_table.setHorizontalHeaderLabels([
+            tr("编号"),tr("方向"),tr("步数"),f"ΔE ({unit})", "E (Eh)", "Max G (Eh/Bohr)",
+            *[f"{name} {coordinate_unit(name)}".strip() for name in labels]])
         valid_e = [float(p["energy"]) for p in path if p.get("energy") is not None]
         ref_e = min(valid_e) if valid_e else 0.0
 
@@ -2533,19 +3164,18 @@ class JobRunnerWindow(
                 continue
             is_ts = bool(pt.get("is_ts"))
             lbl = str(pt.get("label") or f"#{sid}")
-            de_rel = (float(e_val) - ref_e) * _EH_TO_KCAL
+            coord = _coord_values(labels,pt)
             pts.append({
                 "x": float(sid),
                 "step": sid,
                 "raw_eh": float(e_val),
-                "label": lbl,
+                "label": lbl, "detail": coord,
                 "short_lbl": lbl,
                 "is_ts": is_ts,
                 "highlight": is_ts,
                 "vline": "TS" if is_ts else None,
                 "vline_color": COL_ROSE if is_ts else None,
                 "marker_color": COL_ROSE if is_ts else (COL_BLUE if pt.get("direction") == "Forward" else COL_SLATE),
-                "hover": f"{lbl} ({pt.get('direction', '')}) · {float(e_val):.6f} Eh · {de_rel:+.2f} kcal/mol",
             })
             mg = pt.get("max_grad")
             rg = pt.get("rms_grad")
@@ -2568,6 +3198,7 @@ class JobRunnerWindow(
             hlines.append((tol_mg, COL_ROSE, f"Max Tol {tol_mg:.1e}"))
         if tol_rg:
             hlines.append((tol_rg, COL_BLUE, f"RMS Tol {tol_rg:.1e}"))
+        self._irc_grad_plot.quantity_unit = "Eh/Bohr"
         self._irc_grad_plot.set_metrics(specs, hlines=hlines, show_legend=len(specs) > 1)
 
         if self._selected_irc_step is not None:
@@ -2584,14 +3215,15 @@ class JobRunnerWindow(
                 sid = int(pt["step"])
                 raw = raw_by_sid.get(sid, {})
                 d_str = dir_map.get(str(raw.get("direction") or ""), str(raw.get("direction") or "—"))
-                de_rel = (float(pt["raw_eh"]) - ref_e) * _EH_TO_KCAL
+                de_rel = difference(float(pt["raw_eh"]), ref_e, plot._unit)
                 vals = [
                     pt["label"],
                     d_str,
                     str(raw.get("step", sid)),
-                    f"{de_rel:+.2f}",
+                    fmt(de_rel,6 if plot._unit=="eh" else 4,signed=True),
                     f"{float(pt['raw_eh']):.6f}",
                     _fmt_val(raw.get("max_grad")),
+                    *[fmt(val,4) for val in raw.get("coords",())[:len(labels)]],
                 ]
                 for c_i, text in enumerate(vals):
                     prior=self._irc_table.item(r_i,c_i)
@@ -2623,29 +3255,35 @@ class JobRunnerWindow(
             return
 
         sel = self._selected_irc_step
+        plot = self._irc_energy_plot
+        conv = bool(irc.get("converged"))
         if sel is not None:
-            got = self._irc_energy_plot.value_at_step(sel)
+            got = plot.value_at_step(sel)
             if got is not None:
                 pt, yv = got
-                lbl = pt.get("label") or f"#{sel}"
-                self._card_irc_e.set_readout(f"{lbl}  {float(pt['raw_eh']):.6f} Eh", "blue", sub=f"Rel {yv:+.2f}")
+                self._card_irc_e.set_readout(f"{pt['label']}  {pt['raw_eh']:.7f} Eh",
+                                             "blue",sub="ΔE "+plot.rel_text(yv))
+            else:
+                self._card_irc_e.set_readout("—")
         else:
             ts_e = irc.get("ts_energy")
             es = [float(p["energy"]) for p in path if p.get("energy") is not None]
             if ts_e is not None and es:
-                bar_fwd = (ts_e - fwd[-1]["energy"]) * _EH_TO_KCAL if fwd and fwd[-1].get("energy") is not None else None
-                bar_bwd = (ts_e - bwd[-1]["energy"]) * _EH_TO_KCAL if bwd and bwd[-1].get("energy") is not None else None
-                if bar_fwd is not None and bar_bwd is not None:
-                    sub = tr("正向 {f:+.2f} · 反向 {r:+.2f}").format(f=bar_fwd, r=bar_bwd)
-                else:
-                    sub = tr("最高能垒 {b:+.2f} kcal/mol").format(b=(max(es) - min(es)) * _EH_TO_KCAL)
-                self._card_irc_e.set_readout(f"TS {ts_e:.6f} Eh", "blue", sub=sub)
+                barriers = []
+                for label, branch in ((tr("正向"),fwd), (tr("反向"),bwd)):
+                    if branch and branch[-1].get("energy") is not None:
+                        de = difference(ts_e,branch[-1]["energy"],plot._unit)
+                        barriers.append(f"{label} {plot.rel_text(de)}")
+                sub = " · ".join(barriers) if barriers else (
+                    tr("能量跨度")+" "+plot.rel_text(difference(max(es),min(es),plot._unit)))
+                if barriers and not conv:
+                    sub = tr("暂估")+" · "+sub
+                self._card_irc_e.set_readout(f"TS {ts_e:.7f} Eh","blue",sub=sub)
             elif es:
-                span = (max(es) - min(es)) * _EH_TO_KCAL
-                self._card_irc_e.set_readout(f"{es[-1]:.6f} Eh", "blue", sub=tr("跨度 {span:.2f} kcal/mol").format(span=span))
-
-        conv = bool(irc.get("converged"))
-        last_g = next((p for p in reversed(path) if p.get("max_grad") is not None), None)
+                span = difference(max(es), min(es), plot._unit)
+                self._card_irc_e.set_readout(f"{es[-1]:.7f} Eh","blue",sub=tr("能量跨度")+" "+plot.rel_text(span))
+        last_g = next((p for p in reversed(path) if p.get("max_grad") is not None
+                       and (sel is None or p.get("idx")==sel)),None)
         if last_g:
             tol = irc.get("tol_max_g")
             ok = conv or (tol is not None and last_g["max_grad"] <= tol)
@@ -2670,6 +3308,12 @@ class JobRunnerWindow(
         # Signed scan coordinates remain in the tooltip and table. Plot by step
         # when a dihedral would otherwise fall outside the nonnegative axis.
         use_int = any(s.get("coord_val") is None or s["coord_val"] < 0 for s in steps)
+        plot = self._scan_pes_plot
+        unit, cu = plot.unit_text, coordinate_unit(coord_lbl)
+        axis = tr("扫描步") if use_int else f"{coord_lbl} {cu}".strip()
+        self._card_scan_pes.set_unit(f"E−Eₘᵢₙ · {unit} · x {axis}")
+        self._scan_table.setHorizontalHeaderLabels([
+            tr("扫描步"), f"{coord_lbl} {cu}".strip(), "E (Eh)", f"ΔE ({unit})", tr("优化步 / 状态")])
         valid_e = [float(s["energy"]) for s in steps if s.get("energy") is not None]
         ref_e = min(valid_e) if valid_e else 0.0
         pts: list[dict] = []
@@ -2680,17 +3324,15 @@ class JobRunnerWindow(
             step_no = int(s.get("step", idx_i))
             cv = s.get("coord_val")
             xv = float(step_no) if use_int or cv is None else float(cv)
-            de_rel = (float(e_val) - ref_e) * _EH_TO_KCAL
-            cv_txt = f"{cv:.4g}" if isinstance(cv, (int, float)) else f"#{step_no}"
+            cv_txt = f"{cv:.5g} {cu}".strip() if isinstance(cv, (int, float)) else f"#{step_no}"
             conv = bool(s.get("converged", True))
             pts.append({
                 "x": xv,
                 "step": step_no,
                 "raw_eh": float(e_val),
-                "label": f"Step {step_no} ({cv_txt})",
+                "label": f"#{step_no} · {coord_lbl} {cv_txt}",
                 "short_lbl": cv_txt,
                 "marker_color": COL_EMERALD if conv else COL_AMBER,
-                "hover": f"Scan #{step_no} ({coord_lbl}={cv_txt}) · {float(e_val):.6f} Eh · {de_rel:+.2f} kcal/mol",
             })
         self._scan_pes_plot.set_profile(pts, series_name="Scan PES", val_label="E", ref_mode="min", x_integer=use_int)
         if self._selected_scan_step is not None:
@@ -2707,7 +3349,7 @@ class JobRunnerWindow(
                 step_no = int(s.get("step", r_i + 1))
                 cv = s.get("coord_val")
                 e_val = s.get("energy")
-                de_txt = f"{(float(e_val) - ref_e) * _EH_TO_KCAL:+.2f}" if e_val is not None else "—"
+                de_txt = fmt(difference(e_val,ref_e,plot._unit),6 if plot._unit=="eh" else 4,signed=True)
                 if mode == "rigid":
                     st_txt = f"{int(s.get('scf_iters') or 0)} SCF · " + (tr("已收敛") if s.get("converged", True) else tr("进行中"))
                 else:
@@ -2759,13 +3401,16 @@ class JobRunnerWindow(
 
         self._scan_sub_stack.setCurrentIndex(0)
         self._card_scan_sub.lbl_title.setText(tr("步内几何优化收敛"))
-        self._card_scan_sub.set_unit("Eh/Bohr")
+        self._card_scan_sub.set_unit("a.u.")
         by_step = sd.get("opt_cycles_by_step") or {}
         if not by_step:
             self._scan_opt_plot.set_metrics([])
             return
-        target = self._selected_scan_step if (self._selected_scan_step in by_step) else max(by_step.keys())
+        target = self._selected_scan_step if self._selected_scan_step is not None else max(by_step.keys())
         cycs = by_step.get(target) or []
+        self._scan_opt_plot.quantity_unit = ("Eh/Bohr" if cycs and
+            all(c.get("coord_system")=="cartesian" for c in cycs) else "a.u.")
+        self._card_scan_sub.set_unit(self._scan_opt_plot.quantity_unit)
         xs = [float(i) for i in range(1, len(cycs) + 1)]
         sids = list(range(1, len(cycs) + 1))
         mg_vals = [(c.get("criteria") or {}).get("max_grad", {}).get("value") for c in cycs]
@@ -2794,23 +3439,28 @@ class JobRunnerWindow(
             self._card_scan_sub.set_readout("—")
             self._card_scan_tbl.set_readout("—")
             return
+        plot = self._scan_pes_plot
         es = [float(s["energy"]) for s in steps if s.get("energy") is not None]
         if self._selected_scan_step is not None:
             got = self._scan_pes_plot.value_at_step(self._selected_scan_step)
             if got is not None:
                 pt, yv = got
-                self._card_scan_pes.set_readout(f"#{self._selected_scan_step}  {float(pt['raw_eh']):.6f} Eh", "blue", sub=f"Rel {yv:+.2f}")
+                self._card_scan_pes.set_readout(f"#{self._selected_scan_step}  {float(pt['raw_eh']):.6f} Eh", "blue", sub="ΔE "+plot.rel_text(yv))
+            else:
+                self._card_scan_pes.set_readout("—")
         elif es:
-            span = (max(es) - min(es)) * _EH_TO_KCAL
-            self._card_scan_pes.set_readout(f"{es[-1]:.6f} Eh", "blue", sub=tr("跨度 {span:.2f} kcal/mol").format(span=span))
+            span = difference(max(es),min(es),plot._unit)
+            self._card_scan_pes.set_readout(f"{es[-1]:.6f} Eh", "blue", sub=tr("能量跨度")+" "+plot.rel_text(span))
 
         if mode == "rigid":
             iters = [int(s.get("scf_iters") or 0) for s in steps]
-            self._card_scan_sub.set_readout(f"{iters[-1]} SCF", "blue", sub=tr("最高 {m} 轮").format(m=max(iters)) if iters else "")
+            active_iters = next((int(r.get("scf_iters") or 0) for r in steps
+                                 if r["step"] == self._selected_scan_step),iters[-1])
+            self._card_scan_sub.set_readout(f"{active_iters} SCF", "blue", sub=tr("最高 {m} 轮").format(m=max(iters)) if iters else "")
         else:
             by_step = sd.get("opt_cycles_by_step") or {}
             if by_step:
-                target = self._selected_scan_step if (self._selected_scan_step in by_step) else max(by_step.keys())
+                target = self._selected_scan_step if self._selected_scan_step is not None else max(by_step.keys())
                 cycs = by_step.get(target) or []
                 last_c = cycs[-1] if cycs else {}
                 mg = (last_c.get("criteria") or {}).get("max_grad") or {}
@@ -2838,7 +3488,12 @@ class JobRunnerWindow(
         valid_e = [float(im["energy"]) for im in images if im.get("energy") is not None]
         ref_e = valid_e[0] if valid_e else 0.0
 
-        use_int = all(im.get("dist") is None for im in images)
+        use_int = any(im.get("dist") is None for im in images)
+        plot = self._neb_mep_plot
+        unit = plot.unit_text
+        self._card_neb_mep.set_unit(f"E−E₀ · {unit} · x " + (tr("像点") if use_int else "Å"))
+        self._neb_table.setHorizontalHeaderLabels(
+            [tr("像点"),tr("距离 (Å)"), f"ΔE ({unit})","E (Eh)","Max|Fp| (Eh/Bohr)"])
         pts: list[dict] = []
         for idx_i, im in enumerate(images):
             e_val = im.get("energy")
@@ -2849,19 +3504,17 @@ class JobRunnerWindow(
             xv = float(im_no) if (use_int or dist is None) else float(dist)
             is_ts = bool(im.get("is_ts") or im.get("is_ci"))
             lbl = str(im.get("label") or f"Img {im_no}")
-            de_rel = (float(e_val) - ref_e) * _EH_TO_KCAL
             pts.append({
                 "x": xv,
                 "step": im_no,
                 "raw_eh": float(e_val),
-                "label": lbl,
+                "label": lbl, "detail": f"{dist:.5g} Å" if dist is not None else "",
                 "short_lbl": lbl,
                 "is_ts": is_ts,
                 "highlight": is_ts,
                 "vline": lbl if is_ts else None,
                 "vline_color": COL_ROSE if is_ts else None,
                 "marker_color": COL_ROSE if is_ts else (COL_BLUE if idx_i in (0, len(images) - 1) else T.ACCENT),
-                "hover": f"{lbl} · {float(e_val):.6f} Eh · {de_rel:+.2f} kcal/mol",
             })
         self._neb_mep_plot.set_profile(pts, series_name="NEB MEP", val_label="E", ref_mode="first", x_integer=use_int)
         if self._selected_neb_img is not None:
@@ -2883,6 +3536,7 @@ class JobRunnerWindow(
             hlines.append((tol_fp, COL_BLUE, f"Tol Fp {tol_fp:.1e}"))
         if tol_fci:
             hlines.append((tol_fci, COL_ROSE, f"Tol FCI {tol_fci:.1e}"))
+        self._neb_force_plot.quantity_unit = "Eh/Bohr"
         self._neb_force_plot.set_metrics(specs, hlines=hlines, show_legend=len(specs) > 1)
 
         self._neb_table.setUpdatesEnabled(False)
@@ -2898,11 +3552,11 @@ class JobRunnerWindow(
                     lbl = f"{lbl} (CI)"
                 dist = im.get("dist")
                 e_val = im.get("energy")
-                de_rel = (float(e_val) - ref_e) * _EH_TO_KCAL if e_val is not None else None
+                de_rel = difference(e_val,ref_e,plot._unit)
                 vals = [
                     lbl,
                     f"{dist:.3f}" if isinstance(dist, (int, float)) else "—",
-                    f"{de_rel:+.2f}" if de_rel is not None else "—",
+                    fmt(de_rel,6 if plot._unit=="eh" else 4,signed=True),
                     f"{float(e_val):.6f}" if e_val is not None else "—",
                     _fmt_val(im.get("max_fp")),
                 ]
@@ -2929,16 +3583,22 @@ class JobRunnerWindow(
         images = nb.get("images") or []
         iters = nb.get("iters") or []
         es = [float(im["energy"]) for im in images if im.get("energy") is not None]
+        plot = self._neb_mep_plot
         if len(es) >= 2:
             e_max = max(es)
-            fwd_b = (e_max - es[0]) * _EH_TO_KCAL
-            rev_b = (e_max - es[-1]) * _EH_TO_KCAL
-            hei_idx = max(range(len(images)), key=lambda i: images[i].get("energy") or -1e99)
-            self._card_neb_mep.set_readout(
-                f"Ea+ {fwd_b:.2f} kcal/mol",
-                "blue",
-                sub=tr("前垒 {f:.2f} · 逆垒 {r:.2f} kcal/mol").format(f=fwd_b, r=rev_b),
-            )
+            fwd_b = difference(e_max,es[0],plot._unit)
+            rev_b = difference(e_max,es[-1],plot._unit)
+            hei_idx = max((i for i,im in enumerate(images) if im.get("energy") is not None),
+                          key=lambda i:images[i]["energy"])
+            chosen = plot.value_at_step(self._selected_neb_img) if self._selected_neb_img is not None else None
+            if chosen:
+                point,value = chosen
+                self._card_neb_mep.set_readout(f"{point['label']} · {point['raw_eh']:.7f} Eh","blue",
+                                               sub="ΔE "+plot.rel_text(value))
+            else:
+                label = tr("能垒") if nb.get("converged") else tr("暂估能垒")
+                sub = f"{tr('正向')} {plot.rel_text(fwd_b)} · {tr('反向')} {plot.rel_text(rev_b)}"
+                self._card_neb_mep.set_readout(label,"blue",sub=sub)
             self._card_neb_tbl.set_readout(
                 f"{len(images)} images",
                 "neutral",
@@ -2966,7 +3626,7 @@ class JobRunnerWindow(
         else:
             self._card_neb_f.set_readout("—")
 
-    def _update_freq(self, snap: dict) -> None:
+    def _update_freq(self, snap: dict, *, status_only=False) -> None:
         fq = snap.get("freq") or {}
         rows = fq.get("iterations") or []
         phase = fq.get("phase")
@@ -2978,10 +3638,27 @@ class JobRunnerWindow(
             "hessian": tr("组装 Hessian 矩阵"), "diagonalize": tr("求解简正模式"),
             "output": tr("写入频率"), "written": tr("频率已输出"),
         }.get(phase, tr("等待频率计算"))
-        if snap.get("error_terminated"):
+        from core.cluster_jobs import FAILURES
+
+        job = getattr(self, "_scheduler_job", None)
+        failed = bool(
+            snap.get("error_terminated")
+            or job
+            and job.state in FAILURES
+            or self._scheduled
+            and self._scheduled.status in ("cancelled", "failed")
+            or self._proc
+            and self._proc.poll() not in (None, 0)
+        )
+        ready = self._result_ready(snap)
+        if failed:
             stage = tr("计算异常结束")
-        elif snap.get("terminated") and (phase == "written" or fq.get("found")):
+        elif self.remote and (self._remote_paused or self._transport_issue):
+            stage = tr("已暂停读取") if self._remote_paused else tr("连接中断")
+        elif ready and (phase=="written" or fq.get("found")):
             stage = tr("已完成")
+        elif snap.get("terminated") and not ready:
+            stage = tr("待核对输出")
         last = rows[-1] if rows else {}
         total = last.get("total") if rows else fq.get("numfreq_total")
         count = last.get("done") if rows else current
@@ -2998,8 +3675,10 @@ class JobRunnerWindow(
             self._freq_progress.show()
             self._freq_progress.setRange(0, total)
             self._freq_progress.setValue(min(total, completed))
-        tone = "err" if snap.get("error_terminated") else "ok" if snap.get("terminated") else "blue"
+        tone = "err" if failed else "ok" if ready else "blue"
         self._freq_status.set_readout(stage, tone, sub=summary)
+        if status_only:
+            return
         self._freq_charts.setVisible(bool(rows))
         show_grid = bool(numerical and total and current is not None)
         self._displacement_card.setVisible(show_grid)
@@ -3033,176 +3712,168 @@ class JobRunnerWindow(
                                   f'‖err‖ max {r["error"]:.4e} · {r["seconds"]:.1f} s')) for r in rows]
             plot.set_profile(points, val_label=key)
 
-    def _update_tddft(self, snap: dict) -> None:
-        states = snap.get("tddft") or []
-        use_ev = self._tddft_unit == "ev"
-        sticks: list[dict] = []
-        for st in states:
-            xv = st.get("energy_ev") if use_ev else st.get("wavelength_nm")
-            fosc = st.get("fosc")
-            if xv is None or fosc is None:
-                continue
-            sticks.append({
-                "x": float(xv),
-                "y": float(fosc),
-                "color": COL_INDIGO,
-                "hover": f"S{st['state']} · {float(st.get('wavelength_nm') or 0):.1f} nm ({float(st.get('energy_ev') or 0):.3f} eV) · f = {float(fosc):.4f}",
-            })
-        self._tddft_uv_plot.set_sticks(sticks)
+    def _td_change_table(self, index):
+        if index < 0:
+            return
+        self._td_user_table = index
+        self._td_selected = None
+        self._update_tddft(self._last_snap or {})
 
+    def _td_select(self, index):
+        if not 0 <= index < self._tddft_table.rowCount():
+            return
+        self._td_selected = index
+        self._tddft_table.selectRow(index)
+        self._tddft_uv_plot.set_selected_x(index)
+        item = self._tddft_table.item(index,0)
+        if item:
+            self._set_footer_text(item.toolTip())
+
+    def _update_tddft(self, snap: dict) -> None:
+        tables = snap.get("absorption_tables") or []
+        job = snap.get("job",1)
+        if self._td_key and self._td_key[0] != job:
+            self._td_user_table = None
+        selected = self._td_user_table
+        if selected is None or selected >= len(tables):
+            selected = len(tables)-1
+        key = (job,selected)
+        if self._td_key != key:
+            self._td_selected = None
+            self._td_key = key
+            self._tddft_table.clearSelection()
+            self._tddft_uv_plot.set_selected_x(None)
+        self._td_tables.blockSignals(True)
+        try:
+            if self._td_tables.count() != len(tables):
+                self._td_tables.clear()
+                for label in tables:
+                    self._td_tables.addItem(tr("吸收表")+" "+str(label["table"]))
+            self._td_tables.setCurrentIndex(selected)
+            self._td_tables.setVisible(len(tables)>1)
+        finally:
+            self._td_tables.blockSignals(False)
+        states = tables[selected]["rows"] if tables else (snap.get("tddft") or [])
+        use_ev = self._tddft_unit == "ev"
+        sticks, conflicts = [], 0
         self._tddft_table.setUpdatesEnabled(False)
         try:
             self._tddft_table.setRowCount(len(states))
-            mono = _ui_font(8.3, mono=True)
-            for r_i, st in enumerate(states):
-                ev = st.get("energy_ev")
-                wl = st.get("wavelength_nm")
-                fosc = st.get("fosc")
-                cells = [
-                    f"S{st['state']}",
-                    f"{float(ev):.4f}" if ev is not None else "—",
-                    f"{float(wl):.2f}" if wl is not None else "—",
-                    f"{float(fosc):.5f}" if fosc is not None else "—",
-                ]
-                for c_i, text in enumerate(cells):
-                    prior=self._tddft_table.item(r_i,c_i)
-                    if (prior is not None and prior.text()==text and
-                            (c_i!=0 or prior.data(Qt.UserRole)==None) and
-                            bool(prior.foreground().style()!=Qt.NoBrush)==bool(False)):
-                        continue
-                    it = QTableWidgetItem(text)
-                    if c_i in (1, 2, 3):
-                        it.setFont(mono)
-                    self._tddft_table.setItem(r_i, c_i, it)
+            for index, state in enumerate(states):
+                ev,wl,fosc = (state.get(k) for k in ("energy_ev","wavelength_nm","fosc"))
+                name = f"S{state['state']}"
+                if state.get("final_spin"):
+                    name = (f"{state['initial']}-{state['initial_spin']} → "
+                            f"{state['state']}-{state['final_spin']}")
+                desc = f"{name} · {fmt(ev,6)} eV · {fmt(wl,2)} nm · f = {fmt(fosc,8)}"
+                if state.get("inconsistent"):
+                    conflicts += 1
+                    desc += " · "+tr("能量与波长不符")
+                xv = ev if use_ev else wl
+                if xv is not None and fosc is not None:
+                    sticks.append(dict(x=xv,y=fosc,color=COL_AMBER if state.get("inconsistent")
+                                       else COL_INDIGO,hover=desc,step=index,label=name))
+                for col,text in enumerate((name,fmt(ev,6),fmt(wl,2),fmt(fosc,9))):
+                    cell = self._tddft_table.item(index,col)
+                    if cell is None:
+                        cell = QTableWidgetItem()
+                        self._tddft_table.setItem(index,col,cell)
+                    cell.setText(text)
+                    cell.setToolTip(desc)
+                    cell.setForeground(QColor(COL_AMBER if state.get("inconsistent") else T.TEXT))
         finally:
             self._tddft_table.setUpdatesEnabled(True)
-
-        with_f = [st for st in states if st.get("fosc") is not None and st.get("wavelength_nm") is not None]
-        count_label = tr("1 个态") if len(states) == 1 else tr("共 {n} 态", n=len(states))
-        if with_f:
-            strongest = max(with_f, key=lambda s: float(s["fosc"]))
-            self._card_tddft_uv.set_readout(
-                count_label,
-                "blue",
-                sub=tr("最强峰 {wl:.1f} nm").format(wl=float(strongest["wavelength_nm"])),
-            )
-            self._card_tddft_tbl.set_readout(
-                tr("主跃迁 S0 → S{st}").format(st=strongest["state"]),
-                "neutral",
-                sub=f"f = {float(strongest['fosc']):.4f}",
-            )
-        elif states:
-            self._card_tddft_uv.set_readout(count_label, "blue")
-            self._card_tddft_tbl.set_readout(count_label, "neutral")
+        self._tddft_uv_plot.set_sticks(sticks,bar_width=.06 if use_ev else 12.)
+        if self._td_selected is not None:
+            self._td_select(self._td_selected)
+        strongest = max(sticks,key=lambda st:st["y"],default=None)
+        summary = tr("共 {n} 态",n=len(states))
+        if strongest and strongest["y"]>0:
+            axis = "eV" if use_ev else "nm"
+            peak = tr("最强峰")+" "+fmt(strongest["x"],4 if use_ev else 1)+" "+axis
+            self._card_tddft_uv.set_readout(summary,"blue",sub=peak)
+            self._card_tddft_tbl.set_readout(strongest["label"],"neutral",sub=f"f = {strongest['y']:.7g}")
         else:
-            self._card_tddft_uv.set_readout("—")
-            self._card_tddft_tbl.set_readout("—")
+            self._card_tddft_uv.set_readout(summary if states else "—","blue")
+            self._card_tddft_tbl.set_readout(summary if states else "—")
+        if conflicts:
+            self._card_tddft_tbl.set_readout(tr("能量与波长不符"),"warn",badge=str(conflicts))
 
     def _update_md(self, snap: dict) -> None:
         md = snap.get("md_data") or {}
         steps = md.get("steps") or []
-        pts_etot: list[dict] = []
-        pts_epot: list[dict] = []
-        pts_temp: list[dict] = []
-        pts_ekin: list[dict] = []
-
-        for idx_i, s in enumerate(steps, 1):
-            t_fs = float(s.get("time_fs") if s.get("time_fs") is not None else idx_i)
-            st_no = int(s.get("step", idx_i))
-            if s.get("e_tot") is not None:
-                pts_etot.append({"x": t_fs, "step": st_no, "raw_eh": float(s["e_tot"]), "label": f"{t_fs:.1f} fs"})
-            if s.get("e_pot") is not None:
-                pts_epot.append({"x": t_fs, "step": st_no, "raw_eh": float(s["e_pot"]), "label": f"{t_fs:.1f} fs"})
-            if s.get("temp_k") is not None:
-                pts_temp.append({"x": t_fs, "step": st_no, "y": float(s["temp_k"]), "label": f"{t_fs:.1f} fs", "marker_color": COL_AMBER})
-            if s.get("e_kin") is not None:
-                pts_ekin.append({"x": t_fs, "step": st_no, "raw_eh": float(s["e_kin"]), "label": f"{t_fs:.1f} fs", "marker_color": COL_TEAL})
-
-        self._md_etot_plot.set_profile(pts_etot, series_name="Etot", val_label="Etot", ref_mode="first", x_integer=False)
-        self._md_epot_plot.set_profile(pts_epot, series_name="Epot", val_label="Epot", ref_mode="first", x_integer=False)
-        self._md_temp_plot.set_profile(pts_temp, series_name="T", val_label="T (K)", x_integer=False)
-        self._md_ekin_plot.set_profile(pts_ekin, series_name="Ekin", val_label="Ekin", ref_mode="first", x_integer=False)
-        self._refresh_md_readouts(snap)
+        timed = bool(steps and all(s.get("time_fs") is not None and s["time_fs"]>=0 for s in steps))
+        x_unit = "fs" if timed else tr("步号")
+        for plot,card,key,label in (
+            (self._md_etot_plot,self._card_md_etot,"e_tot","Etot"),
+            (self._md_epot_plot,self._card_md_epot,"e_pot","Epot"),
+            (self._md_ekin_plot,self._card_md_ekin,"e_kin","Ekin"),
+            (self._md_temp_plot,self._card_md_temp,"temp_k","T")):
+            thermal = key=="temp_k"
+            pts = []
+            for entry in steps:
+                value = entry.get(key)
+                if value is None:
+                    continue
+                step = entry["step"]
+                t = entry["time_fs"] if timed else step
+                desc = f"#{step}" + (f" · {t:.7g} fs" if timed else "")
+                point = dict(x=t,step=step,label=desc)
+                if thermal:
+                    point.update(y=value,marker_color=COL_AMBER,hover=f"{desc} · T = {value:.4g} K")
+                else:
+                    point["raw_eh"] = value
+                pts.append(point)
+            plot.set_profile(pts,series_name=label,val_label=label,ref_mode="first",x_integer=not timed)
+            units = "K" if thermal else plot.unit_text
+            card.set_unit(f"{units} · x {x_unit}")
+            if not thermal:
+                ref = tr("相对首帧") if not steps or steps[0].get(key) is not None else tr("相对首个有效值")
+                card.lbl_title.setText(f"Δ{label} · {ref}")
+            if not steps or steps[-1].get(key) is None:
+                unknown = bool(steps and key in steps[-1].get("raw",{}))
+                card.set_readout("—",sub=tr("单位未识别") if unknown else "")
+            elif thermal:
+                avg = sum(p["y"] for p in pts)/len(pts)
+                card.set_readout(f"{pts[-1]['y']:.2f} K","warn",sub=tr("均值 {t:.1f} K",t=avg))
+            else:
+                last = pts[-1]
+                dy = difference(last["raw_eh"],pts[0]["raw_eh"],plot._unit)
+                card.set_readout(plot.rel_text(dy),"blue",sub=f"{last['label']} · {last['raw_eh']:.7f} Eh")
 
     def _refresh_md_readouts(self, snap: dict) -> None:
-        md = snap.get("md_data") or {}
-        steps = md.get("steps") or []
-        if not steps:
-            for c in (self._card_md_etot, self._card_md_epot, self._card_md_temp, self._card_md_ekin):
-                c.set_readout("—")
-            return
-        last = steps[-1]
-        planned = md.get("planned_steps")
-        cnt_sub = f"Step {last.get('step', len(steps))}" + (f" / {planned}" if planned else "")
-        if last.get("e_tot") is not None:
-            self._card_md_etot.set_readout(f"{float(last['e_tot']):.6f} Eh", "blue", sub=cnt_sub)
-        if last.get("e_pot") is not None:
-            self._card_md_epot.set_readout(f"{float(last['e_pot']):.6f} Eh", "neutral")
-        temps = [float(s["temp_k"]) for s in steps if s.get("temp_k") is not None]
-        if temps:
-            mean_t = sum(temps) / len(temps)
-            self._card_md_temp.set_readout(f"{temps[-1]:.1f} K", "warn", sub=tr("均值 {t:.1f} K").format(t=mean_t))
-        if last.get("e_kin") is not None:
-            self._card_md_ekin.set_readout(f"{float(last['e_kin']):.6f} Eh", "neutral")
+        self._update_md(snap)
 
     def _refresh_opt_readouts(self, snap: dict) -> None:
-        energies = snap.get("energies") or []
         sel = self._selected_opt_step
-
-        if sel is not None:
-            ev = self.energy_plot.value_at_step(sel)
-            if ev is not None:
-                e, de_k = ev
-                sub = tr("较上步 {de:+.2f} kcal/mol", de=de_k) if de_k is not None else tr("起始构型")
-                self._card_energy.set_readout(f"#{sel}  {e:.6f} Eh", "blue", sub=sub)
-            elif energies:
-                self._card_energy.set_readout(f"#{len(energies)}  {energies[-1]:.6f} Eh", "blue")
-            else:
-                self._card_energy.set_readout("—")
-        elif energies:
-            last_step = self.energy_plot._cycles[-1] if self.energy_plot._cycles else len(energies)
-            ev = self.energy_plot.value_at_step(last_step)
-            sub = (
-                tr("较上步 {de:+.2f} kcal/mol", de=ev[1])
-                if (ev is not None and ev[1] is not None)
-                else tr("共 {n} 步", n=len(energies))
-            )
-            self._card_energy.set_readout(f"#{last_step}  {energies[-1]:.6f} Eh", "blue", sub=sub)
-        else:
+        energy = self.energy_plot
+        step = sel if sel is not None else (energy._cycles[-1] if energy._cycles else None)
+        entry = energy.value_at_step(step)
+        if entry is None:
             self._card_energy.set_readout("—")
-
+        else:
+            e, de = entry
+            adj = ("ΔE " + fmt(de,5,signed=True) + " " + SYMBOL[energy._unit]
+                   if de is not None else tr("起始构型"))
+            self._card_energy.set_readout(f"{energy.label(step)}  {e:.7f} Eh","blue",sub=adj)
+            self._card_energy.lbl_sub.setToolTip(tr("相邻步") + " · " + adj)
         cycles = snap.get("opt_cycles") or []
-        for key, plt in self._opt_plots.items():
+        criterion = sel if sel is not None else (cycles[-1]["cycle"] if cycles else None)
+        for key, plot in self._opt_plots.items():
             card = self._opt_cards[key]
-            if sel is not None:
-                v = plt.value_at_step(sel)
-                if v is not None:
-                    val, tol, ok = v
-                    card.set_readout(
-                        _fmt_val(val),
-                        "ok" if ok else "warn",
-                        badge=("YES" if ok else "NO"),
-                        sub=tr("阈值 {value:.1e}", value=tol),
-                    )
-                    continue
-            latest = None
-            for c in reversed(cycles):
-                info = (c.get("criteria") or {}).get(key)
-                if info and info.get("value") is not None:
-                    latest = info
-                    break
-            if latest is not None:
-                ok = bool(latest.get("converged"))
-                tol = latest.get("tol")
-                sub = tr("阈值 {value:.1e}", value=tol) if tol is not None else ""
-                card.set_readout(
-                    _fmt_val(latest["value"]),
-                    "ok" if ok else "warn",
-                    badge=("YES" if ok else "NO"),
-                    sub=sub,
-                )
-            else:
-                card.set_readout("—")
+            data = plot.value_at_step(criterion)
+            if data is None:
+                card.set_readout("—", sub=tr("无对应判据") if sel is not None else "")
+                continue
+            value, tol, passed = data
+            text = fmt(value,sci=True) + " " + plot._unit
+            badge = "—" if passed is None else "YES" if passed else "NO"
+            sub = tr("阈值") + " " + fmt(tol,sci=True)
+            if sel is None and step in energy.final_steps:
+                sub = f"#{criterion} · " + sub
+            card.set_readout(text, "neutral" if passed is None else "ok" if passed else "warn",
+                             badge=badge, sub=sub)
+            card.lbl_sub.setToolTip(f"{sub} {plot._unit} · |v|/tol {fmt(ratio(value,tol),5)}")
 
     def _update_scf(self, snap: dict) -> None:
         blocks = snap.get("scf_blocks") or []
@@ -3257,7 +3928,7 @@ class JobRunnerWindow(
             tol_e = blk_tols.get("tol_e")
             de_sub = tr("Iter {i} · 阈值 {tol:.0e}", i=last['iter'], tol=tol_e) if tol_e else f"Iter {last['iter']}"
             self._card_scf_de.set_readout(
-                _fmt_val(last.get("delta_e")),
+                fmt(abs(last["delta_e"]) if last.get("delta_e") is not None else None,sci=True) + " Eh",
                 "blue",
                 sub=de_sub,
             )
@@ -3267,10 +3938,11 @@ class JobRunnerWindow(
                 sub=(f"Max {_fmt_val(last.get('max_dp'))}" if last.get("max_dp") is not None else ""),
             )
             is_diis = last.get("diis_err") is not None
-            res_lbl = "DIISErr" if is_diis else "MaxGrad"
+            res_lbl = "DIISErr" if is_diis else "MaxGrad" if last.get("max_grad") is not None else "—"
             res_val = last.get("diis_err") if is_diis else last.get("max_grad")
             res_tol = blk_tols.get("tol_diis" if is_diis else "tol_grad")
-            res_sub = tr("{name} · 阈值 {tol:.0e}", name=res_lbl, tol=res_tol) if res_tol else res_lbl
+            res_sub = (tr("{name} · 阈值 {tol:.0e}", name=res_lbl, tol=res_tol)
+                       if res_tol and res_val is not None else res_lbl)
             self._card_scf_res.set_readout(
                 _fmt_val(res_val),
                 "neutral",
@@ -3278,6 +3950,9 @@ class JobRunnerWindow(
             )
 
     def _update_resources(self, snap: dict, res: dict, *, update_memory: bool = True, append=True) -> None:
+        if self.remote:
+            self._resource_summary(snap, {})
+            return
         t = time.monotonic() - self._t0
         meta = snap.get("job_meta") or {}
         h_cpu = res.get("host_cpu_pct") or 0.0
@@ -3292,31 +3967,35 @@ class JobRunnerWindow(
 
         if append:
             self._cpu_plot.append_point(t, h_cpu, o_cpu)
-            self._mem_plot.set_budget(meta.get("maxcore_mb"), meta.get("nprocs"))
             self._mem_plot.append_point(t, h_ram, o_mb)
             self._scr_plot.append_point(t, disk_r, disk_w, disk_r_tot, disk_w_tot)
 
         self._card_cpu.set_readout(
-            f"{h_cpu:.0f}%",
+            f"ORCA {o_cpu:.1f}%",
             "blue" if res.get("orca_alive") else "neutral",
-            sub=f"ORCA {res.get('orca_cpu_pct', 0.0):.0f}%",
+            sub=tr("整机") + f" {h_cpu:.1f}%",
         )
         self._card_mem.set_readout(
             f"{h_ram:.0f}%",
             "blue" if res.get("orca_alive") else "neutral",
             sub=(
-                f"ORCA {_fmt_mb(o_mb)}"
+                f"{self._mem_plot.memory_kind} {_fmt_mb(o_mb)}"
                 if res.get("orca_alive")
-                else f"{res.get('host_ram_used_gb', 0.0):.1f} / {res.get('host_ram_total_gb', 0.0):.0f} GB"
+                else f"{res.get('host_ram_used_gb', 0.0):.1f} / {res.get('host_ram_total_gb', 0.0):.0f} GiB"
             ),
         )
         self._card_scr.set_readout(
             tr("读 {r:.2f} / 写 {w:.2f}").format(r=disk_r, w=disk_w),
             "blue" if (disk_r > 0.01 or disk_w > 0.01 or disk_r_tot > 0.01 or disk_w_tot > 0.01) else "neutral",
-            sub=tr("累计 读 {rt} / 写 {wt}").format(
+            sub=tr("累计 R {rt} / W {wt}").format(
                 rt=_fmt_mb(disk_r_tot), wt=_fmt_mb(disk_w_tot),
             ),
         )
+
+        if self._managed and res.get("attributed") is False:
+            self._card_cpu.set_readout("—",sub=tr("整机") + f" {h_cpu:.1f}%")
+            self._card_mem.set_readout(f"{h_ram:.0f}%",sub=tr("无法确认此任务的进程"))
+            self._card_scr.set_readout("—",sub=tr("未关联进程"))
 
         if update_memory:
             self.memory_plot.update_memory(snap.get("memory") or [], maxcore_mb=snap.get("maxcore_mb"))
@@ -3331,7 +4010,7 @@ class JobRunnerWindow(
                     str(pr["pid"]),
                     str(pr["name"]),
                     f"{pr['private_mb']:.1f}",
-                    f"{pr['cpu_pct']:.1f}%",
+                    f"{pr.get('cpu_machine_pct',pr.get('cpu_pct',0.) / max(1,res.get('cpu_count',1))):.1f}%",
                     f"{pr.get('disk_read_mb_s', 0.0):.2f}",
                     f"{pr.get('disk_write_mb_s', 0.0):.2f}",
                     f"{pr.get('disk_read_total_mb', 0.0):.1f}",
@@ -3350,22 +4029,49 @@ class JobRunnerWindow(
         finally:
             self._proc_table.setUpdatesEnabled(True)
 
+        self._resource_summary(snap,res)
+
+    def _resource_summary(self, snap, res):
+        procs = res.get("processes") or []
+        o_mb = res.get("orca_private_mb") or 0.
         peak_m = snap.get("memory_mb")
-        if procs:
+        process = self._mod_stack.currentWidget() is self._proc_table
+        self._card_mod.set_unit("MiB" if process else "MB")
+        if self._resource_finished(snap):
+            hint = tr("最后一次采样") if res else tr("任务已结束，无采样记录")
+            for card in (self._card_cpu, self._card_mem, self._card_scr):
+                card.set_readout("—", sub=hint)
+            if res:
+                self._card_cpu.set_readout(
+                    f"{res['host_cpu_pct']:.1f}%" if res.get("host_cpu_pct") is not None else "—",
+                    sub=tr("整机") + " · " + hint,
+                )
+                self._card_mem.set_readout(
+                    f"{res['host_ram_pct']:.1f}%" if res.get("host_ram_pct") is not None else "—",
+                    sub=tr("整机") + " · " + hint,
+                )
+            self._proc_table.setRowCount(0)
+            if process:
+                self._card_mod.set_readout("—", sub=tr("任务已结束"))
+                return
+        if process and self.remote:
+            self._card_mod.set_readout("—", sub=tr("远程资源采样不可用"))
+        elif process and procs:
             self._card_mod.set_readout(tr("{n} 进程", n=len(procs)), "blue", sub=_fmt_mb(o_mb))
-        elif peak_m is not None:
-            self._card_mod.set_readout(_fmt_mb(peak_m), "neutral", sub=tr("模块峰值"))
+        elif not process and peak_m is not None:
+            self._card_mod.set_readout(f"{peak_m:.1f} MB","neutral",sub=tr("模块峰值"))
         else:
             self._card_mod.set_readout("—")
 
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        self._closed = False
+        if not self._managed:
+            self._closed = False
         self._relayout_header()
         if getattr(self, "_footer_raw_text", ""):
-            QTimer.singleShot(0, lambda: self._set_footer_text(self._footer_raw_text))
-        if hasattr(self, "_timer") and not self._timer.isActive():
+            QTimer.singleShot(0, self, lambda: self._set_footer_text(self._footer_raw_text))
+        if not self._managed and not self._closed and not self._remote_paused and hasattr(self, "_timer") and not self._timer.isActive():
             self._tick()
             self._timer.start()
 
@@ -3376,26 +4082,10 @@ class JobRunnerWindow(
             self._set_footer_text(self._footer_raw_text)
 
     def closeEvent(self, event) -> None:
-        if (
-            self._is_running()
-            and self.isVisible()
-            and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
-        ):
-            box = QMessageBox(self)
-            box.setWindowTitle(tr("作业仍在运行"))
-            box.setIcon(QMessageBox.Icon.Question)
-            box.setText(tr("当前 ORCA 计算尚未结束，关闭监控窗口前请选择处理方式："))
-            btn_bg = box.addButton(tr("保持后台运行"), QMessageBox.ButtonRole.AcceptRole)
-            btn_stop = box.addButton(tr("终止计算并关闭"), QMessageBox.ButtonRole.DestructiveRole)
-            btn_cancel = box.addButton(tr("取消"), QMessageBox.ButtonRole.RejectRole)
-            box.setDefaultButton(btn_bg)
-            box.exec()
-            clicked = box.clickedButton()
-            if clicked is btn_cancel:
-                event.ignore()
-                return
-            if clicked is btn_stop:
-                self.stop_orca()
+        # Closing a viewer must never terminate a job it launched.
+        if self._closed:
+            event.accept()
+            return
         self._closed = True
         if getattr(self, "_wave_token", None):
             self._wave_token.cancel()
@@ -3408,6 +4098,7 @@ class JobRunnerWindow(
         elif self._sampling is not self._res_mon:
             self._res_mon.close()
         super().closeEvent(event)
+        self.monitor_closed.emit()
 
 
 def open_window(

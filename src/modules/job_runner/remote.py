@@ -33,6 +33,7 @@ class RemoteOutput:
         self.mtime = None
         self.total = 0
         self.failures = 0
+        self._waiting = False
         self._verify_at = 0
         self._final_at = 0
         self._pending = None
@@ -90,6 +91,16 @@ class RemoteOutput:
         return (self.offset <= len(self.head)
                 or io.read(handle, self.offset - len(self.tail), len(self.tail)) == self.tail)
 
+    def transfer_label(self):
+        """Translate the current transfer state without contacting the server."""
+        if self._waiting:
+            return tr("正在等待远程输出文件…")
+        if self._pending and self._final_at and self.offset:
+            return tr("正在核对远程输出 {pct}%",pct=int(self._final_at*100/self.offset))
+        if self.offset<self.total:
+            return tr("正在同步 {pct}%",pct=int(self.offset*100/self.total))
+        return tr("已连接 · 已同步 {size} MiB", size=f"{self.total/1048576:.2f}")
+
     def pull(self):
         """Fetch a bounded increment, restarting for truncation or path replacement."""
         with self.transport.operation() as io:
@@ -101,7 +112,9 @@ class RemoteOutput:
                     self.local.write_bytes(b"")
                     self.offset = self.total = self._verify_at = self._final_at = 0
                 self.failures = 0
-                return tr("正在等待远程输出文件…"), False
+                self._waiting=True
+                return self.transfer_label(),False
+            self._waiting=False
             revision=(self.offset,size,mtime)
             pending=self._pending
             if pending is None or pending[0]!=revision:
@@ -135,7 +148,7 @@ class RemoteOutput:
                             raise SSHError(tr("连接已取消。"))
                         self._pending=(revision,block)
                         self._final_at=start+length
-                        return tr("正在核对远程输出 {pct}%",pct=int(self._final_at*100/offset)),True
+                        return self.transfer_label(),True
                     # Confirm once after the prefix scan, even on servers with
                     # one-second timestamps. Never publish an old pending tail.
                     if consistent and pending:
@@ -166,6 +179,4 @@ class RemoteOutput:
             self.tail = (self.tail + block)[-self.SAMPLE:]
         self.mtime, self.offset, self.total = mtime, offset + len(block), size
         self.failures = 0
-        if self.offset < self.total:
-            return tr("正在同步 {pct}%", pct=int(self.offset * 100 / self.total)), True
-        return tr("已连接 · 已同步 {size} MiB", size=f"{size / 1048576:.2f}"), False
+        return self.transfer_label(), self.offset < self.total

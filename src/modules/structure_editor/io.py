@@ -83,17 +83,59 @@ def read_xyz(text: str) -> Structure:
 
 
 
-def _replace_geometry(text, struct, ext, frame_index):
+def geometry_snapshot(struct, meta=None):
+    """The displayed structure at Save may differ from an edited INP preview."""
+    info = meta or {}
+    return (tuple((a.symbol,*a.position) for a in struct.atoms),
+            info.get("charge"),info.get("multiplicity"))
+
+
+def _replace_geometry(text, struct, ext, frame_index, *, previous=None, meta=None):
     """Replace only plain, unambiguous coordinates. Preserve headers, comments and other frames."""
     lines = text.splitlines(keepends=True)
     nl = "\r\n" if "\r\n" in text else "\n"
+    factor = 1.0
     if ext == ".inp":
         blocks = [i for i, line in enumerate(lines)
                   if re.match(r"(?i)^\s*\*\s*xyz\s+[-+]?\d+\s+\d+\s*(?:#.*)?$", line)]
         if len(blocks) != 1 or re.search(r"(?im)^\s*(?:\$new_job|\*\s*(?:xyzfile|int)|%coords\b)", text):
             raise ValueError
         start = blocks[0] + 1
+        if previous is not None and meta:
+            # Only replace fields changed in the model. Never reset a manually
+            # chosen spin or charge to an unmodified document default.
+            def electronic(m):
+                q,mult = meta.get("charge"),meta.get("multiplicity")
+                charge = str(int(q)) if q is not None and q!=previous[1] else m[2]
+                spin = str(int(mult)) if mult is not None and mult!=previous[2] else m[4]
+                return m[1]+charge+m[3]+spin
+            lines[start-1] = re.sub(r"(?i)^(\s*\*\s*xyz\s+)([+-]?\d+)(\s+)(\d+)",
+                                    electronic,lines[start-1])
         end = next(i for i in range(start, len(lines)) if lines[i].strip().startswith("*"))
+        from core.orca_coordinates import replace_xyz, scale, inline
+
+        current = "".join(lines)
+        before = previous[0] if previous is not None else None
+        original = inline(current)
+        if before is not None and [c.symbol for c in original] != [b[0] for b in before]:
+            raise ValueError
+        if hasattr(struct, "input_metadata") and any(
+            c.ghost or c.fragment is not None or c.annotation for c in original
+        ):
+            from core.orca_coordinates import editor_metadata
+
+            fields_now = editor_metadata(struct, meta)
+            if fields_now.get("xyz_labels") != [c.label for c in original] or fields_now.get(
+                "xyz_annotations"
+            ) != [c.annotation for c in original]:
+                raise ValueError
+        patched = replace_xyz(
+            current, [a.symbol for a in struct.atoms], [a.position for a in struct.atoms], before
+        )
+        if patched is not None:
+            return patched
+        # Rebuilding a different atom list is safe only for plain Cartesian rows.
+        factor = scale(current)
     elif ext == ".xyz":
         frames = []
         i = 0
@@ -106,7 +148,9 @@ def _replace_geometry(text, struct, ext, frame_index):
                 raise ValueError
             frames.append(i)
             i += 2+n
-        idx = frames[frame_index if frame_index is not None else -1]
+        # A structure extracted from frame N of an OUT can be saved as a
+        # single-frame XYZ. Its only frame is independent of the OUT index.
+        idx = frames[0] if len(frames) == 1 else frames[frame_index if frame_index is not None else -1]
         start, end = idx+2, idx+2+int(lines[idx])
     else:
         raise ValueError
@@ -117,11 +161,21 @@ def _replace_geometry(text, struct, ext, frame_index):
         raise ValueError
     same = len(rows) == struct.n_atoms and all(
         m[1].strip().split("(")[0].lower() == a.symbol.lower() for m,a in zip(matches, struct.atoms))
+    before = previous[0] if previous is not None and ext==".inp" else None
+    if before is not None and (len(before)!=len(rows) or any(
+            m[1].strip().split("(")[0].casefold()!=b[0].casefold() for m,b in zip(matches,before))):
+        # The preview itself changed the nuclei. No safe atom mapping remains.
+        raise ValueError
     if same:
-        for i,m,a in zip(rows,matches,struct.atoms):
-            if any(abs(float(m[k+2].replace("D","E").replace("d","e"))-v)>1e-12
-                   for k,v in enumerate(a.position)):
-                lines[i] = m[1] + "  ".join(f"{v:.10f}" for v in a.position) + m[5]
+        for index,(i,m,a) in enumerate(zip(rows,matches,struct.atoms)):
+            edits = []
+            for k,v in enumerate(a.position):
+                if before is not None and abs(v-before[index][k+1])<1.e-8:
+                    continue
+                if abs(float(m[k+2].replace("D","E").replace("d","e"))-v)>1.e-12:
+                    edits.append((*m.span(k+2),f"{v:.10f}"))
+            for left,right,value in reversed(edits):
+                lines[i] = lines[i][:left] + value + lines[i][right:]
     else:
         if len(rows) != end-start or any("(" in m[1] or "#" in m[5] for m in matches):
             raise ValueError
@@ -131,21 +185,27 @@ def _replace_geometry(text, struct, ext, frame_index):
             if len(frames) > 1:
                 raise ValueError
             lines[idx] = str(struct.n_atoms)+nl
-        lines[start:end] = [f"{a.symbol}  {a.x:.10f}  {a.y:.10f}  {a.z:.10f}{nl}" for a in struct.atoms]
+        lines[start:end] = [f"{a.symbol}  {a.x/factor:.10f}  {a.y/factor:.10f}  {a.z/factor:.10f}{nl}" for a in struct.atoms]
     return "".join(lines)
 
 
-def save_structure(struct, target, source, meta=None, frame_index=None):
+def save_structure(struct, target, source, meta=None, frame_index=None, *, previous=None):
     import file_output
     target = Path(target)
     ext = target.suffix.lower()
+    if ext == ".xyz":
+        from core.orca_coordinates import editor_metadata, ghost
+
+        info = editor_metadata(struct, meta)
+        if any(ghost(x) for x in info.get("xyz_labels", ())):
+            raise ValueError(tr("XYZ 无法保留虚中心，请保存为 INP。"))
     original = Path(source) if source else None
     if original and original.is_file() and ext == original.suffix.lower() and ext in (".inp", ".xyz"):
         overwrite_source = target.resolve() == original.resolve()
         try:
             raw = original.read_bytes()
             text = raw.decode("utf-8")
-            updated = _replace_geometry(text.removeprefix("\ufeff"), struct, ext, frame_index)
+            updated = _replace_geometry(text.removeprefix("\ufeff"), struct, ext, frame_index,previous=previous,meta=meta)
             if text.startswith("\ufeff"):
                 updated = "\ufeff" + updated
         except (ValueError, StopIteration, IndexError):
@@ -168,10 +228,8 @@ def write_xyz(struct: Structure, path: str | Path, comment: str = "") -> None:
     file_output.export_text(path, struct.to_xyz(comment), overwrite=True).require_success()
 
 
-def write_inp(struct: Structure, path: str | Path,
-              parse_data: dict | None = None) -> None:
-    """导出标准 ORCA 输入文件 (.inp)，经 file_output 写出并自动保留路线/电荷/多重度。"""
-    import file_output
+def render_inp(struct: Structure, parse_data: dict | None = None) -> str:
+    """Make exactly the text that is shown in the editable save preview."""
     pd = parse_data if isinstance(parse_data, dict) else {}
     route = (pd.get("route") or "").strip()
     if route.startswith("!"):
@@ -183,16 +241,44 @@ def write_inp(struct: Structure, path: str | Path,
     charge = 0 if charge is None else int(charge)
     mult = 1 if mult is None else int(mult)
 
-    lines = [
-        f"! {route}",
-        "",
-        f"* xyz {charge} {mult}",
-    ]
-    for a in struct.atoms:
-        lines.append(f"{a.symbol:<3s}  {a.x:14.8f}  {a.y:14.8f}  {a.z:14.8f}")
+    from core.save_locations import resources
+    cores, memory = resources()
+    lines = [f"! {route}", ""]
+    if not re.search(r"(?i)\bPAL\d+\b", route):
+        lines.extend(["%pal", f"  nprocs {cores}", "end", ""])
+    lines.extend([f"%maxcore {memory}", "", f"* xyz {charge} {mult}"])
+    from core.orca_coordinates import fields, scale
+    from core.orca_coordinates import editor_metadata
+
+    info = editor_metadata(struct, pd)
+    labels, annotations = fields(info, [a.symbol for a in struct.atoms])
+    factor = scale(lines[0])
+    for a, label, suffix in zip(struct.atoms, labels, annotations, strict=True):
+        lines.append(
+            f"{label:<3s}  {a.x / factor:14.8f}  {a.y / factor:14.8f}  {a.z / factor:14.8f}"
+            + (" " + suffix if suffix else "")
+        )
     lines.append("*")
     lines.append("")
-    file_output.export_inp(path, "\n".join(lines), overwrite=True).require_success()
+    return "\n".join(lines)
+
+
+def preview_inp(struct, source=None, meta=None, frame_index=None, *, previous=None):
+    """Return text and whether the original can safely be overwritten."""
+    if source and Path(source).suffix.lower() == ".inp" and Path(source).is_file():
+        try:
+            original = Path(source).read_bytes().decode("utf-8")
+            text = _replace_geometry(original.removeprefix("\ufeff"), struct, ".inp", frame_index,previous=previous,meta=meta)
+            return ("\ufeff" if original.startswith("\ufeff") else "") + text, True
+        except (ValueError, StopIteration, IndexError):
+            return render_inp(struct, meta), False
+    return render_inp(struct, meta), True
+
+
+def write_inp(struct: Structure, path: str | Path, parse_data: dict | None = None) -> None:
+    import file_output
+    file_output.export_inp(path, render_inp(struct, parse_data), overwrite=True).require_success()
+
 
 
 # ── ORCA .out 几何 ────────────────────────────────────────────────────
@@ -242,36 +328,8 @@ def _parse_cartesian_block(block: str, bohr: bool = False) -> Structure:
 
 # ── .molden [Atoms] ───────────────────────────────────────────────────
 def read_molden_atoms(text: str) -> Structure:
-    """解析 .molden 的 [Atoms] 块。单位缺省 Å；AU/Bohr 自动换算。
-
-    molden 原子行形如：  C   6   0   0.000   0.000   0.000
-    第一列是元素符号，最后三列是坐标，中间可能夹原子序数/电荷。
-    """
-    m = re.search(r"\[Atoms\]\s*([^\n]*)", text, re.I)
-    if not m:
-        raise ValueError("molden 文件中没有 [Atoms] 块")
-    unit_line = m.group(1).strip().lower()
-    bohr = "bohr" in unit_line or unit_line == "au"
-    factor = BOHR_TO_ANGSTROM if bohr else 1.0
-
-    tail = text[m.end():]
-    tail = re.split(r"\[", tail, maxsplit=1)[0]  # 到下一个 [区块 为止
-    atoms: list[Atom] = []
-    for line in tail.splitlines():
-        parts = line.split()
-        if len(parts) < 4:
-            continue
-        if not _is_element_token(parts[0]):
-            continue
-        try:
-            x, y, z = (float(parts[-3].replace("D", "E").replace("d", "e")),
-                       float(parts[-2].replace("D", "E").replace("d", "e")),
-                       float(parts[-1].replace("D", "E").replace("d", "e")))
-        except ValueError:
-            continue
-        atoms.append(Atom(_norm_sym(parts[0]), x * factor, y * factor, z * factor))
-    if not atoms:
-        raise ValueError("molden [Atoms] 块中没有解析到原子")
+    from core.molden_records import read_atoms
+    atoms = [Atom(_norm_sym(a.symbol), a.x, a.y, a.z) for a in read_atoms(text)]
     return Structure(atoms)
 
 
@@ -281,49 +339,11 @@ _INP_XYZ_HEAD = re.compile(
     re.I | re.M)
 
 
-def read_orca_inp(text: str, base_dir: Path | None = None) -> Structure:
-    """解析 ORCA 输入文件（支持 `* xyz` 内联坐标块与 `* xyzfile` 外链 .xyz）。"""
-    m = _INP_XYZ_HEAD.search(text)
-    if not m:
-        raise ValueError("ORCA 输入文件中未找到 * xyz / * xyzfile 坐标块")
-    if m.group(1).lower() == "xyzfile":
-        ref = (m.group(4) or "").split("#", 1)[0].strip().strip('"').strip("'")
-        if not ref:
-            raise ValueError("* xyzfile 缺少外部坐标文件名")
-        p = Path(ref)
-        if not p.is_absolute() and base_dir is not None:
-            p = base_dir / p
-        if not p.is_file():
-            raise ValueError(f"未找到 * xyzfile 指定的坐标文件：{p}")
-        return read_xyz(_read_text(p))
+def read_orca_inp(text: str, base_dir: Path | None = None, *, replacement=None) -> Structure:
+    from core.orca_coordinates import attach, read_centers
 
-    route_low = " ".join(
-        ln.split("#", 1)[0].lower() for ln in text.splitlines() if ln.lstrip().startswith("!")
-    )
-    bohr = bool(re.search(r"\bbohrs?\b", route_low))
-    factor = BOHR_TO_ANGSTROM if bohr else 1.0
-
-    atoms: list[Atom] = []
-    for raw in text[m.end():].splitlines():
-        ln = raw.split("#", 1)[0].strip()
-        if not ln:
-            continue
-        if ln.startswith("*"):
-            break
-        parts = ln.split()
-        if len(parts) < 4:
-            continue
-        sym_tok = parts[0].rstrip(":")
-        if not _is_element_token(sym_tok):
-            continue
-        try:
-            x, y, z = (float(parts[i].replace("D", "E").replace("d", "e")) for i in (1, 2, 3))
-        except ValueError:
-            continue
-        atoms.append(Atom(_norm_sym(sym_tok), x * factor, y * factor, z * factor))
-    if not atoms:
-        raise ValueError("ORCA 输入文件 * xyz 块中没有解析到原子坐标")
-    return Structure(atoms)
+    centers = read_centers(text, base_dir, replacement=replacement)
+    return attach(Structure([Atom(c.symbol, *c.xyz) for c in centers]), centers)
 
 
 def read_bare_coords(text: str) -> Structure:
@@ -359,7 +379,7 @@ def load(path: str | Path) -> Structure:
         parsed = parse_structure_file(p)
         ats = (parsed.get("frames") or [{}])[-1].get("atoms") or []
         return Structure([Atom(_norm_sym(a["symbol"]), a["x"], a["y"], a["z"]) for a in ats])
-    if p.stat().st_size <= 5 * 1024 * 1024:
+    if p.suffix.lower()==".inp" or p.stat().st_size <= 5 * 1024 * 1024:
         return _load_text(_read_text(p), base_dir=p.parent, ext=p.suffix, name=p.name)
     return _load_large(p)
 
@@ -367,18 +387,21 @@ def load(path: str | Path) -> Structure:
 def _load_text(text: str, base_dir: Path | None = None, ext: str = "", name: str = "") -> Structure:
     if "Program Version" in text or "* O   R   C   A *" in text:
         return read_orca_geometry(text)
-    if "[Molden Format]" in text or "[Atoms]" in text:
+    if re.search(r"\[(?:molden format|atoms)\]", text, re.I):
         return read_molden_atoms(text)
     if _INP_XYZ_HEAD.search(text):
         return read_orca_inp(text, base_dir=base_dir)
-    from parsing.structure_formats import parse_structure_text
+    from parsing.structure_formats import parse_structure_text, UnsupportedElement
     try:
         parsed = parse_structure_text(text, ext=ext, name=name)
         ats = (parsed.get("frames") or [{}])[-1].get("atoms") or []
         if ats:
             return Structure([Atom(_norm_sym(a["symbol"]), a["x"], a["y"], a["z"]) for a in ats])
+    except UnsupportedElement:
+        raise
     except ValueError:
-        pass
+        if ext.lower() in (".gjf",".com",".sdf",".mol",".mol2",".pdb",".ent"):
+            raise
     try:
         return read_xyz(text)
     except ValueError:
@@ -408,7 +431,8 @@ def _load_large(p: Path) -> Structure:
                 raise ValueError("ORCA 输出中没有找到 CARTESIAN COORDINATES 几何块")
             block = mm[pos:pos + 4 * 1024 * 1024].decode(enc, errors="replace")
             return _parse_cartesian_block(block, bohr=bohr)
-        mpos = mm.find(eb("[Atoms]"))
+        mpos = next((i for marker in ("[Atoms]", "[ATOMS]", "[atoms]")
+                     if (i := mm.find(eb(marker))) >= 0), -1)
         if mpos != -1:
             chunk = mm[mpos:mpos + 2 * 1024 * 1024].decode(enc, errors="replace")
             return read_molden_atoms(chunk)

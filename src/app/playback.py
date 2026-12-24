@@ -66,6 +66,12 @@ class PlaybackMixin:
     def _update_frame_label(self):
         opt = getattr(self, "_opt_win", None)
         doc = self._doc_by_path(None) or {}
+        md = doc.get("md_widget")
+        if md is not None:
+            from shiboken6 import isValid
+
+            if isValid(md):
+                md.highlight(self._frame_idx)
         if opt is not None and doc.get("opt_widget") is opt:
             if doc.get("curve_frames"):
                 opt.highlight(self._frame_idx)

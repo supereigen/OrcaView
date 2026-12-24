@@ -21,13 +21,16 @@ class DocumentTabsMixin:
             "ORCA / 结构文件 (*.out *.inp *.xyz *.trj *.mol *.sdf *.sd *.mol2 *.pdb *.ent "
             "*.cif *.mmcif *.cml *.gjf *.com *.mae *.c3xml *.c3d *.c3t *.cc1 *.cc2 "
             "*.alc *.ct *.mcm *.msm *.smd *.sml *.mop *.mopin *.int *.gro *.vasp "
-            "*.cdxml *.cdx *.molden *.cube *.gbw *.hess *.log *.txt);;所有文件 (*)")
+            "*.cdxml *.cdx *.molden *.cube *.gbw *.hess *.spectrum *.spectrum.root* *.log *.txt);;所有文件 (*)")
         if paths:
             self.open_files(paths)
 
     def _add_file_tab(self, path: str) -> int | None:
         """为文件创建（或定位已有）标签页，不立即触发载入，供批量拖入与单文件打开复用。"""
         kind = sniff.sniff(path)
+        if kind == sniff.KIND_ESD:
+            self._open_sampled_spectrum(path)
+            return None
         if kind == sniff.KIND_UNKNOWN:
             self.lbl_status.setText(tr("无法识别文件类型：{name}", name=os.path.basename(path)))
             return None
@@ -49,6 +52,29 @@ class DocumentTabsMixin:
                 break
         self._docs.append(doc)
         return self._add_chrome_tab(doc["title"], key)
+
+    def _open_sampled_spectrum(self, path):
+        from pathlib import Path
+        from shiboken6 import isValid
+        from core.esd import read_spectrum
+        from core.tasks import run_in_background
+        from modules.spectrum_viewer import build_specs, open_window
+
+        def ready(curve, error):
+            if not isValid(self) or getattr(self, "_closing", False):
+                return
+            if error:
+                self.lbl_status.setText(tr("读取失败：{error}", error=error))
+                return
+            # A standalone Energy/TotalSpectrum table does not identify the process.
+            specs = build_specs(dict(esd=dict(kind="", state="ready"), esd_curves=[curve]))
+            win = open_window(specs, parent=self, start="ESD")
+            win.setWindowTitle(Path(path).name)
+            win.btn_calc_spec.hide()
+            self._track_child_window(win)
+            self.lbl_status.setText(tr("已载入光谱 {file}", file=curve["file"]))
+
+        run_in_background(read_spectrum, (path,), on_done=ready)
 
     def open_file(self, path: str):
         # Do not tear down the current editor until a supported tab exists.
@@ -273,9 +299,7 @@ class DocumentTabsMixin:
         bundle = doc.get("spectra_bundle")
         if bundle is not None:
             if getattr(self, "_v2_priority_panel", None) is not None:
-                for tid in ("vib", "nmr", "raman", "uvvis"):
-                    w_tab = bundle.get({"vib": "vib_panel", "nmr": "nmr_table",
-                                        "raman": "raman_table", "uvvis": "uv_table"}[tid])
+                for w_tab in (bundle.get("vib_panel"), *bundle.get("spectrum_pages", {}).values()):
                     if w_tab is not None:
                         idx_t = self._v2_priority_panel.tabs.indexOf(w_tab)
                         if idx_t >= 0:
@@ -287,8 +311,7 @@ class DocumentTabsMixin:
                     bundle["body"].deleteLater()
                 except Exception:  # noqa: BLE001
                     swallowed("app.main._dispose_doc_widgets")
-            for k in ("vib_panel", "nmr_table", "raman_table", "uv_table", "thermo_table"):
-                w_sub = bundle.get(k)
+            for w_sub in (bundle.get("vib_panel"), bundle.get("thermo_table"), *bundle.get("spectrum_pages", {}).values()):
                 if w_sub is not None:
                     try:
                         w_sub.setParent(None)
@@ -436,6 +459,7 @@ class DocumentTabsMixin:
             self.nmr_table = None
             self.raman_table = None
             self.uv_table = None
+            self._spectrum_pages = {}
             self.thermo_table = None
             self._current_path = None
             self._meta = {}

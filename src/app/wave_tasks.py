@@ -36,6 +36,28 @@ def remote_dialog(host, doc=None, *, cluster=None, output=""):
     start(host, req, doc=doc, manual=not existing, fixed_site=config)
 
 
+def prepare_wave(m, output=""):
+    """Resolve orbital centres in the loader thread, before creating any widgets."""
+    from types import SimpleNamespace
+    from core.gaussian_basis import inspect_basis
+    from modules.structure_viewer.esp_centers import resolve
+    if m is None or not hasattr(m, "shells"):
+        return
+    if m.source:
+        try:
+            opts = SimpleNamespace(output=str(output or ""), net=None, orbitals=())
+            centers = resolve(m.source, m, opts, m.coords, sum(o.occupation for o in m.orbitals))
+            if centers.source == "xtb_step":
+                m.evaluation_coords = centers.xyz
+                m.center_stamp = centers.revision
+                m.center_fingerprint = centers.fingerprint
+        except (ValueError, OSError):
+            # A missing ECP record is relevant to the potential, not an MO.
+            # The original centres still have to pass the independent AO check.
+            pass
+    inspect_basis(m)
+
+
 def association(host, doc, parsed):
     symbols, coords = host._extract_last_step_geometry(doc)
     if symbols and not host._orbital_geometry_matches(symbols, coords, parsed):
@@ -147,7 +169,18 @@ class WaveTask(QObject):
                 self.sent = now
                 if isValid(self):
                     self.changed.emit(stage, pct, done, total)
-        run_in_background(convert, (self.req, report), on_done=self.done, token=self.token,
+        output = (self.doc or {}).get("path", "")
+        if not str(output).lower().endswith((".out", ".log")):
+            output = ""
+
+        def checked_conversion(req, callback):
+            from vendor.orcaview import iso_native as _native
+            result = convert(req, callback)
+            if not result.category and result.parsed is not None:
+                prepare_wave(result.parsed, output)
+            return result
+
+        run_in_background(checked_conversion, (self.req, report), on_done=self.done, token=self.token,
                           ssh=bool(self.req.tool and self.req.tool.mode == "ssh"))
 
     def progress(self, stage, pct, done, total):

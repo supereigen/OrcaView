@@ -336,6 +336,7 @@ def _parse_single_job_section(
 
     # 2) 解析 `!` 关键词行
     task_flags: set[str] = set()
+    task_words = []
     extra_kws: list[str] = []
     found_method = False
     found_basis = False
@@ -386,6 +387,7 @@ def _parse_single_job_section(
         if up in ("OPT", "OPTTS", "COPT", "L-OPT", "L-OPTH", "SCANTS", "CI-OPT", "OPTCI", "OPTMECP",
                   "FREQ", "ANFREQ", "NUMFREQ", "IRC", "NEB-TS", "NEB-CI", "NEB", "NMR", "GOAT", "SP"):
             task_flags.add(up)
+            task_words.append(tok)
             continue
         if up in ("LOOSESCF", "NORMALSCF", "TIGHTSCF", "VERYTIGHTSCF", "EXTREMESCF"):
             cfg["scf"] = {
@@ -502,8 +504,8 @@ def _parse_single_job_section(
             cfg["aux_basis"] = "def2/J"
 
     # 3) 解析 `%` 块
-    work = section
-    m_pal_inline = re.search(r"(?is)%pal\b[\s\S]*?\bnprocs\s+(\d+)\b[\s\S]*?\bend\b", work)
+    work = re.sub(r"(?m)^([ \t]*)%[ \t]+(?=[a-zA-Z])",r"\1%",section)
+    m_pal_inline = re.search(r"(?is)%pal\b[\s\S]*?\bnprocs(?:_world)?(?:\s*=\s*|\s+)(\d+)\b[\s\S]*?\bend\b", work)
     if m_pal_inline:
         cfg["nprocs"] = max(1, int(m_pal_inline.group(1)))
         work = re.sub(r"(?is)^[ \t]*%pal\b[\s\S]*?\bend\b[ \t]*\r?\n?", "", work, flags=re.M)
@@ -564,6 +566,17 @@ def _parse_single_job_section(
         if re.search(r"\bDoNTO\s+true\b", tddft_body, re.I):
             cfg["tddft_donto"] = True
 
+        # Keep every TD directive not explicitly represented by a control.
+        # A simultaneous Opt/Freq job still needs this block in its entirety.
+        if task_flags - {"TDDFT", "SP"}:
+            cfg["tddft_block"] = tddft_body.strip()
+        else:
+            residue = re.sub(
+                r"(?i)\b(?:nroots|iroot|maxdim)\s+\d+\b|\btda\s+(?:true|false)\b|\b(?:triplets|donto)\s+true\b",
+                "",
+                tddft_body,
+            )
+            cfg["tddft_extra"] = "\n".join(ln.strip() for ln in residue.splitlines() if ln.strip())
     geom_body, work = _extract_block(work, "geom")
     if geom_body.strip():
         m_mi = re.search(r"\bMaxIter\s+(\d+)", geom_body, re.I)
@@ -766,7 +779,11 @@ def _parse_single_job_section(
 
     cfg["task"] = tk
     cfg["task_keyword"] = _TASK_KW_BY_KEY.get(tk, "")
-    cfg["extra_keywords"] = " ".join(extra_kws)
+    represented = set(cfg["task_keyword"].upper().split())
+    for word in task_words:
+        if word.upper() not in represented and word.upper() not in {"SP", "ANFREQ"}:
+            extra_kws.append(word)
+    cfg["extra_keywords"] = " ".join(dict.fromkeys(extra_kws))
     if two_step:
         cfg.update(method="WB97M(2)", task="sp", task_keyword="",dispersion="")
     if re.search(r"(?im)^\s*# ORCAVIEW-DRAFT PM6", section):

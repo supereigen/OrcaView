@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from core.cancellation import checkpoint
 
+import math
+import re
 from functools import lru_cache
 from collections import Counter
 
@@ -145,17 +147,41 @@ def _geometry_distance_rmsd(geom_a: list[dict], geom_b: list[dict]) -> float:
     return _aligned_rmsd(_geometry_key(geom_a), _geometry_key(geom_b))
 
 
+def _trusted(doc):
+    energy = doc.get("final_energy")
+    return (
+        doc.get("terminated_normally") is True
+        and not doc.get("vibration_pending")
+        and not doc.get("error_terminated")
+        and not doc.get("_quick_preview")
+        and doc.get("charge") is not None
+        and bool(doc.get("multiplicity"))
+        and isinstance(energy, (int, float))
+        and math.isfinite(energy)
+    )
+
+
+def _medium(doc):
+    sol = doc.get("solvation") or {}
+    route = re.search(r"(?i)\b(CPCM|SMD|COSMO|ALPB)\s*(?:\(([^)]+)\))?", doc.get("route") or "")
+    model = sol.get("model") or (route[1] if route else "")
+    solvent = sol.get("solvent") or (route[2] if route else "")
+    return " ".join(str(p) for p in (model, solvent, sol.get("epsilon")) if p) or "—"
+
+
 def compute_composite(low_doc: dict, high_doc: dict, geom_rmsd: float) -> dict | None:
     """用低级别 Opt+Freq 的热化学校正与高级别 SP 电子能计算组合热力学。"""
     thermos = low_doc.get("thermochemistry") or []
     e_high = high_doc.get("final_energy")
-    if not thermos or e_high is None:
+    if not thermos or not _trusted(low_doc) or not _trusted(high_doc):
+        return None
+    if any(low_doc[k]!=high_doc[k] for k in ("charge","multiplicity")):
         return None
     t_low = thermos[-1]
     e_low = t_low.get("electronic_energy_eh")
     if e_low is None:
         e_low = low_doc.get("final_energy")
-    if e_low is None:
+    if e_low is None or not math.isfinite(e_low) or abs(low_doc["final_energy"]-e_low)>1e-6:
         return None
 
     zpe = t_low.get("zpe_eh")
@@ -177,6 +203,13 @@ def compute_composite(low_doc: dict, high_doc: dict, geom_rmsd: float) -> dict |
 
     return {
         "formula": _doc_formula(low_doc),
+        "low_medium": _medium(low_doc),
+        "high_medium": _medium(high_doc),
+        "reference": t_low,
+        "low_geometry": low_doc["geometry"],
+        "frequencies": low_doc.get("frequencies", []),
+        "multiplicity": low_doc["multiplicity"],
+        "masses": low_doc.get("atomic_masses"),
         "temperature_k": t_low.get("temperature_k"),
         "pressure_atm": t_low.get("pressure_atm"),
         "low_level_file": low_doc.get("source_file"),
@@ -200,8 +233,8 @@ def compute_composite(low_doc: dict, high_doc: dict, geom_rmsd: float) -> dict |
     }
 
 
-def detect_composite_pairs(docs: list[dict], *, rmsd_tol: float = 0.35,
-                           single_point_only: bool = False) -> list[dict]:
+def detect_composite_pairs(docs: list[dict], *, rmsd_tol: float = 0.05,
+                           single_point_only: bool = False, explicit=False) -> list[dict]:
     """从一组已解析文档中自动识别热力学组合计算配对（低级 Opt+Freq + 高级 SP）。
 
     返回匹配到的组合热力学结果列表，并把结果挂回对应文档的
@@ -210,8 +243,8 @@ def detect_composite_pairs(docs: list[dict], *, rmsd_tol: float = 0.35,
     if len(docs) < 2:
         return []
 
-    low_cands = [d for d in docs if (d.get("thermochemistry") or []) and d.get("geometry")]
-    sp_cands = [d for d in docs if d.get("final_energy") is not None and d.get("geometry")]
+    low_cands = [d for d in docs if d.get("thermochemistry") and d.get("geometry") and _trusted(d)]
+    sp_cands = [d for d in docs if _trusted(d) and d.get("geometry")]
     if single_point_only:
         sp_cands = [d for d in sp_cands if d.get("task") == "sp"]
 
@@ -247,7 +280,14 @@ def detect_composite_pairs(docs: list[dict], *, rmsd_tol: float = 0.35,
             high_has_freq = bool(high.get("thermochemistry"))
             high_score = sum(_route_level_score(high.get("route")))
             same_route = (low.get("route") or "").strip().lower() == (high.get("route") or "").strip().lower()
-            if high_has_freq and high_score <= low_score:
+            if not explicit and (
+                high_score <= low_score
+                or _medium(high).casefold() != _medium(low).casefold()
+                or not low.get("route")
+                or not high.get("route")
+            ):
+                continue
+            if high_has_freq or high.get("is_opt") or high.get("frequencies") or high.get("is_md"):
                 continue
             if same_route and high_has_freq:
                 continue

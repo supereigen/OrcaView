@@ -22,7 +22,7 @@ DRAFT = set("CC2 CC3 CCSDT MP4 CISDT CPF RASSCF ORMAS DMRG MRCI DDCI3 MR-EOM-CC 
 def labels(language=None):
     return {
         "DFT":"DFT", "HF":"HF", "post":tr("后 HF", _lang=language), "multi":tr("多参考", _lang=language),
-        "composite":tr("复合", _lang=language), "semi":tr("半经验与紧束缚", _lang=language), "ff":tr("力场", _lang=language),
+        "composite":tr("复合", _lang=language), "semi":tr("半经验", _lang=language), "ff":tr("力场", _lang=language),
         "hyb":tr("杂化 GGA", _lang=language), "mhyb":tr("杂化 meta-GGA", _lang=language), "range":tr("范围分离杂化", _lang=language),
         "double":tr("全局双杂化", _lang=language), "rdouble":tr("范围分离双杂化", _lang=language), "pert":tr("微扰", _lang=language),
         "cluster":tr("耦合簇", _lang=language), "ci":tr("组态相互作用", _lang=language), "pair":tr("电子对方法", _lang=language),
@@ -178,7 +178,8 @@ def issue(m, version, cfg=None):
     if m == "PM6":
         return tr("需外部程序。请配置 MOPAC 外部接口或改用 PM3。")
     if not version_supports(version, METHOD_MIN_VERSION.get(m)):
-        return tr("需要 ORCA {v} 或更高版本。", v=METHOD_MIN_VERSION[m])
+        from .data import version_message
+        return version_message(m, version, METHOD_MIN_VERSION[m])
     if m in DRAFT:
         return tr("此方法需要专用输入块，暂不支持直接运行。")
     if cfg is None:

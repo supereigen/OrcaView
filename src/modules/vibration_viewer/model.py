@@ -30,6 +30,7 @@ class Mode:
     kind: str = "vibration"    # "translation" | "rotation" | "vibration"
 
     has_vectors: bool = True
+    ir_t2: float | None = None
 
     @property
     def can_animate(self) -> bool:
@@ -73,7 +74,7 @@ def build_modes(data: dict) -> list[Mode]:
         cart = vec / peak if has_vectors else np.zeros_like(vec)
         out.append(Mode(index=idx,
                         freq=float(f.get("freq", 0.0)),
-                        intensity=f.get("intensity"),
+                        intensity=f.get("intensity"),ir_t2=f.get("ir_t2"),
                         imaginary=bool(f.get("imaginary", False)),
                         vectors=cart,
                         kind=kind, has_vectors=has_vectors))

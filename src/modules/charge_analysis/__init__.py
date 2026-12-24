@@ -251,7 +251,7 @@ class ChargeAnalysisWidget(QWidget):
         fb_lay.setSpacing(4)
         self._field_group = QButtonGroup(self)
         self.btn_field_charge = QPushButton(tr("电荷 q (e)"))
-        self.btn_field_spin = QPushButton(tr("自旋密度 ρ_s"))
+        self.btn_field_spin = QPushButton(tr("自旋布居"))
         for b, fk in ((self.btn_field_charge, "charge"), (self.btn_field_spin, "spin")):
             b.setCheckable(True)
             b.setFixedHeight(24)
@@ -284,7 +284,7 @@ class ChargeAnalysisWidget(QWidget):
         chk_row.setContentsMargins(0, 0, 0, 0)
         chk_row.setSpacing(6)
         self.chk_show_numbers = QCheckBox(tr("数值标签"))
-        self.chk_show_numbers.setToolTip(tr("在三维视图中于每个原子旁显示对应的电荷或自旋密度数值"))
+        self.chk_show_numbers.setToolTip(tr("在原子旁显示电荷或自旋布居"))
         self.chk_show_numbers.setStyleSheet(f"font-size: 11px; color: {T.TEXT}; font-weight: 500;")
         self.chk_show_numbers.toggled.connect(self._on_show_numbers_toggled)
         chk_row.addWidget(self.chk_show_numbers)
@@ -314,6 +314,8 @@ class ChargeAnalysisWidget(QWidget):
         rng_row.setSpacing(4)
         self._lbl_range = QLabel(tr("范围"))
         self._lbl_range.setStyleSheet(f"font-size: 8.5pt; color: {T.TEXT_MUTED};")
+        self._lbl_range.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        self._lbl_range.setMinimumHeight(30)
         rng_row.addWidget(self._lbl_range)
 
         self.spin_vmin = QDoubleSpinBox()
@@ -321,12 +323,14 @@ class ChargeAnalysisWidget(QWidget):
         self.spin_vmin.setSingleStep(0.05)
         self.spin_vmin.setDecimals(3)
         self.spin_vmin.setValue(-1.0)
-        self.spin_vmin.setFixedHeight(26)
+        self.spin_vmin.setMinimumHeight(30)
         self.spin_vmin.valueChanged.connect(self._on_vmin_changed)
         rng_row.addWidget(self.spin_vmin, 1)
 
         self._lbl_to = QLabel(tr("至"))
         self._lbl_to.setStyleSheet(f"font-size: 8.5pt; color: {T.TEXT_MUTED};")
+        self._lbl_to.setAlignment(Qt.AlignCenter)
+        self._lbl_to.setMinimumHeight(30)
         rng_row.addWidget(self._lbl_to)
 
         self.spin_vmax = QDoubleSpinBox()
@@ -334,7 +338,7 @@ class ChargeAnalysisWidget(QWidget):
         self.spin_vmax.setSingleStep(0.05)
         self.spin_vmax.setDecimals(3)
         self.spin_vmax.setValue(1.0)
-        self.spin_vmax.setFixedHeight(26)
+        self.spin_vmax.setMinimumHeight(30)
         self.spin_vmax.valueChanged.connect(self._on_vmax_changed)
         rng_row.addWidget(self.spin_vmax, 1)
 
@@ -468,7 +472,7 @@ class ChargeAnalysisWidget(QWidget):
         self.table = ValueTable(4)
         from display.ui_kit import ValueColorDelegate
         self.table.setItemDelegate(ValueColorDelegate(self.table))
-        self.table.setHorizontalHeaderLabels([tr("原子"), tr("元素"), tr("电荷 (e)"), tr("自旋")])
+        self.table.setHorizontalHeaderLabels([tr("原子"), tr("元素"), tr("电荷 (e)"), tr("自旋布居")])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
@@ -491,9 +495,9 @@ class ChargeAnalysisWidget(QWidget):
         self._lbl_scheme.setText(tr("方案"))
         self.colorbar.setToolTip(tr("双击编辑色标样式、翻转正负颜色与范围"))
         self.btn_field_charge.setText(tr("电荷 q (e)"))
-        self.btn_field_spin.setText(tr("自旋密度 ρ_s"))
+        self.btn_field_spin.setText(tr("自旋布居"))
         self.chk_show_numbers.setText(tr("数值标签"))
-        self.chk_show_numbers.setToolTip(tr("在三维视图中于每个原子旁显示对应的电荷或自旋密度数值"))
+        self.chk_show_numbers.setToolTip(tr("在原子旁显示电荷或自旋布居"))
         self.chk_color_atoms.setText(tr("按值着色"))
         self.chk_color_atoms.setToolTip(tr("按下方色标范围将电荷/自旋数值实时映射到 3D 原子与相连化学键颜色"))
         self.chk_pin.setText(tr("叠加显示"))
@@ -511,7 +515,7 @@ class ChargeAnalysisWidget(QWidget):
             if i < self.combo_dipole_origin.count():
                 self.combo_dipole_origin.setItemText(i, tr(olbl))
         self.btn_calc_input.setText(tr("生成输入文件计算…"))
-        self.table.setHorizontalHeaderLabels([tr("原子"), tr("元素"), tr("电荷 (e)"), tr("自旋")])
+        self.table.setHorizontalHeaderLabels([tr("原子"), tr("元素"), tr("电荷 (e)"), tr("自旋布居")])
         cur_key = self._current_key()
         self.combo.blockSignals(True)
         label_map = dict(CHARGE_SCHEMES)
@@ -683,7 +687,7 @@ class ChargeAnalysisWidget(QWidget):
         self._update_colorbar()
 
     def _update_colorbar(self):
-        unit = "e" if self._field == "charge" else "μ_B"
+        unit = "e" if self._field == "charge" else ""
         _k, rows = self._current_rows()
         self.colorbar.set_range(
             self.spin_vmin.value(), self.spin_vmax.value(),

@@ -128,13 +128,39 @@ def parse_casscf(text: str) -> dict | None:
             trans.append({"state": int(m.group(1)), "root": int(m.group(2)),
                           "mult": int(m.group(3)), "de_eh": _f(m.group(4)),
                           "de_ev": _f(m.group(5)), "de_cm": _f(m.group(6))})
-    occ = None
-    m = re.search(r"N\(occ\)=\s*((?:[-+\d.]+\s+)+)", text[max(0, i - 4000):i])
-    if m:
-        occ = [_f(x) for x in m.group(1).split()]
+    # N(occ) is printed at each macroiteration. Do not reuse a previous
+    # CASSCF calculation or a truncated vector from a later iteration.
+    region = text[hits[-2] + len("CASSCF RESULTS") if len(hits) > 1 else 0 : i]
+    region = region[region.rfind("ORCA-CASSCF") :] if "ORCA-CASSCF" in region else region
+
+    def size(field):
+        found = re.findall(r"(?i)Number of active " + field + r"\s*\.+\s*(\d+)", region)
+        return int(found[-1]) if found else None
+
+    count, electrons = size("orbitals"), size("electrons")
+    iterations = region.rsplit("CAS-SCF ITERATIONS", 1)[-1]
+    vectors = []
+    for item in re.finditer(
+        r"(?m)^\s*N\(occ\)\s*=\s*([^\r\n]+(?:\r?\n[ \t]+[+\-\d.eEdD \t]+(?=\r?$))*)", iterations
+    ):
+        try:
+            values = [_f(x) for x in item[1].split()]
+        except ValueError:
+            continue
+        if (
+            (not count or len(values) == count)
+            and all(0 <= v <= 2.00001 for v in values)
+            and (electrons is None or abs(sum(values) - electrons) <= max(1e-4, len(values) * 1e-5))
+        ):
+            vectors.append(values)
+    unconverged = bool(re.search(r"(?i)(?:HAS NOT|DID NOT|NOT) CONVERG|FAILED TO CONVERGE", iterations))
+    converged = not unconverged and bool(energies or re.search(r"HAS CONVERGED", iterations))
+    occ=vectors[-1] if vectors else None
     return {"final_energy_eh": energies[-1] if energies else None,
             "energy_history": energies, "n_results": max(len(hits), len(energies)),
-            "states": states, "transitions": trans, "active_occupations": occ}
+            "states": states, "transitions": trans, "active_occupations": occ if converged else None,
+            "occupations_converged":converged,"iteration_occupations":occ,
+            "active_electrons":electrons,"active_orbitals":count}
 
 
 def parse_nevpt2(text: str) -> dict | None:
@@ -171,17 +197,43 @@ def parse_nevpt2(text: str) -> dict | None:
             entry["energy_eh"] = _f(m.group(1))
             roots.append(entry)
             cur = None
-    trans: list[dict] = []
-    t = seg.find("TRANSITION ENERGIES")
-    if t >= 0:
-        for m in re.finditer(rf"^\s*(\d+):\s+(\d+)\s+(\d+)\s+({_NUM})\s+({_NUM})\s+({_NUM})",
-                             seg[t:t + 20_000], re.M):
-            trans.append({"state": int(m.group(1)), "root": int(m.group(2)),
-                          "mult": int(m.group(3)), "de_eh": _f(m.group(4)),
-                          "de_ev": _f(m.group(5)), "de_cm": _f(m.group(6))})
+
+    def values(title):
+        base = seg.find(title)
+        if base < 0:
+            return []
+        records = []
+        header = False
+        for ln in seg[base + len(title) :].splitlines():
+            if "STATE" in ln and "ROOT" in ln and "MULT" in ln and "DE/eV" in ln:
+                header = True
+                continue
+            if not header:
+                if "NEVPT2" in ln:
+                    break
+                continue
+            m = re.match(rf"^\s*(\d+):\s+(\d+)\s+(\d+)\s+({_NUM})\s+({_NUM})\s+({_NUM})", ln)
+            if not m:
+                if records or ln.strip():
+                    break
+                continue
+            records.append(
+                {
+                    "state": int(m[1]),
+                    "root": int(m[2]),
+                    "mult": int(m[3]),
+                    "de_eh": _f(m[4]),
+                    "de_ev": _f(m[5]),
+                    "de_cm": _f(m[6]),
+                }
+            )
+        return records
+
+    trans = values("TRANSITION ENERGIES")
+    corrections=values("CORRECTION TO THE TRANSITION ENERGY")
     if not roots and not trans:
         return None
-    return {"roots": roots, "transitions": trans}
+    return {"roots":roots,"transitions":trans,"transition_corrections":corrections}
 
 
 # ------------------------------------------------------------------ 多作业
@@ -189,6 +241,7 @@ def parse_nevpt2(text: str) -> dict | None:
 JOB_FLAGS: tuple[tuple[str, str], ...] = (
     ("opt", "GEOMETRY OPTIMIZATION CYCLE"), ("freq", "VIBRATIONAL FREQUENCIES"),
     ("tddft", "ABSORPTION SPECTRUM VIA"), ("nmr", "CHEMICAL SHIELDING SUMMARY"),
+    ("nmr","SUMMARY OF ISOTROPIC COUPLING CONSTANTS"), ("nmr","NMR SPIN-SPIN COUPLING CONSTANTS"),
     ("casscf", "CASSCF RESULTS"), ("thermo", "THERMOCHEMISTRY"),
 )
 
@@ -197,6 +250,7 @@ _ENERGY_RE = re.compile(rf"FINAL SINGLE POINT ENERGY\s+({_NUM})")
 
 def job_bounds(marks):
     """ORCA may print either the first banner or only subsequent job banners."""
+    marks = [entry for i,entry in enumerate(marks) if i==0 or entry[1]!=marks[i-1][1]]
     if marks and marks[0][1] == 1:
         marks = marks[1:]
     return [(0, 1), *marks] if marks else []
@@ -216,7 +270,7 @@ def split_jobs(text: str) -> list[dict]:
         end = bounds[k + 1][0] if k + 1 < len(bounds) else len(text)
         seg = text[start:end]
         energies = _ENERGY_RE.findall(seg)
-        flags = [key for key, pat in JOB_FLAGS if pat in seg]
+        flags = list(dict.fromkeys(key for key,pat in JOB_FLAGS if pat in seg))
         jobs.append({"job": num, "offset": start, "length": end - start,
                      "final_energy": _f(energies[-1]) if energies else None,
                      "n_energies": len(energies), "contains": flags})
@@ -261,34 +315,11 @@ def parse_soc_absorption(text: str) -> list[dict]:
 
 
 def parse_phosphorescence(text: str) -> dict | None:
-    """ESD(PHOSP) 磷光：辐射速率常数（各 Ms 分量与平均）与光谱峰表（若有）。"""
-    marker = re.search(r"PHOSPHORESCENCE|phosphorescence rate constant", text)
-    if not marker:
-        return None
-    i = marker.start()
-    seg = text[i:i + 200_000]
-    rates = [_f(m.group(1)) for m in re.finditer(
-        rf"phosphorescence rate constant(?: is)?\s*:?\s*({_NUM})\s*s-?1", seg, re.I)]
-    avg = None
-    m = re.search(rf"(?:average|mean)[^\n]*rate[^\n]*?({_NUM})\s*s-?1", seg, re.I)
-    if m:
-        avg = _f(m.group(1))
-    peaks: list[dict] = []
-    for line in seg.splitlines():
-        m = re.match(rf"^\s*({_NUM})\s+({_NUM})\s+({_NUM})\s*$", line)
-        if m:
-            x1, x2, inten = _f(m.group(1)), _f(m.group(2)), _f(m.group(3))
-            if inten > 0:
-                peaks.append({"energy_cm": x1, "wavelength_nm": x2, "intensity": inten})
-    if not rates and not peaks and avg is None:
-        return None
-    if avg is None and len(rates) == 3:
-        # 三个 Ms 子能级齐全时才给出平均速率；单个子能级不能代表平均值与辐射寿命
-        avg = sum(rates) / 3.0
-    return {"rates_s": rates, "average_rate_s": avg, "peaks": peaks}
+    from .esd import phosphorescence
+    return phosphorescence(text)
 
 
-def parse_all(text: str) -> dict:
+def parse_all(text: str, *, include_emission=True) -> dict:
     """一次性解析全部附加信息（小文件路径）；大文件路径对拼接窗口调用同一函数。"""
     return {
         "spin_contamination": parse_spin_contamination(text),
@@ -296,5 +327,5 @@ def parse_all(text: str) -> dict:
         "casscf": parse_casscf(text),
         "nevpt2": parse_nevpt2(text),
         "uvvis_soc": parse_soc_absorption(text),
-        "phosphorescence": parse_phosphorescence(text),
+        "phosphorescence": parse_phosphorescence(text) if include_emission else None,
     }

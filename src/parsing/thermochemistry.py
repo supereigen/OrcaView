@@ -42,7 +42,16 @@ def parse_thermochemistry(text: str) -> list[dict]:
             g_corr = gibbs - elec
         h_corr = (enthalpy - elec) if (enthalpy is not None and elec is not None) else None
 
+        flag = re.search(r"(?im)^\s*Quasi[ -]?RRHO\s*\.{2,}\s*(True|False|Yes|No|On|Off)\b", block)
+        quasi = (
+            (flag[1].lower() in ("true", "yes", "on"))
+            if flag
+            else (True if re.search(r"(?i)entropy computed according to the QRRHO", block) else None)
+        )
+        ref=re.search(r"(?i)reference frequency(?: of)?\s*(?:\.{2,}|=)?\s*"+_NUMBER+r"\s*cm",block)
         result = {
+            "qrrho":quasi,"qrrho_reference_cm":float(ref[1]) if ref else None,
+            "cutoff_cm":_find(block,r"Cut[ -]?Off Frequency","cm"),
             "temperature_k": temperature,
             "pressure_atm": _find(block, "Pressure", "atm"),
             "electronic_energy_eh": elec,

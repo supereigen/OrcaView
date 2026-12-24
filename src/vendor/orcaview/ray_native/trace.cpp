@@ -317,21 +317,42 @@ struct Scene {
                 // Analytic studio lobes. Visibility is integrated over a disk
                 // independently of subpixel sampling, so flat areas stay clean.
                 float diffuse=.5f*(nl+std::sqrt(nl*nl+.047f));
-                float bounce=mat.ambient*(.068f+.134f*nv+.144f*facing+.089f*fill);
-                float shade=bounce*occ+.70f*key*diffuse*(.63f+.37f*occ);
-                float outline=1.f-.9f*mat.outline*rim;
                 float hkey=sat(dot(n,unit(light-d)));
                 float gloss=std::max(4.f,a.gloss);
-                float glint=std::pow(hkey,gloss*.82f)+.19f*std::pow(hkey,gloss*.16f);
                 float edge=sat(dot(n,unit(up*.52f+right*.95f+d*.12f)));
-                float sheen=std::pow(edge,16.f)*(.18f+.37f*rim)+.12f*rim*facing;
                 V second=unit(d*(-1.6f)+up*.52f+right*.98f);
                 float fillHighlight=std::pow(sat(dot(n,second)),1.25f*gloss);
-                float spec=a.spec*(.94f*glint*key+.23f*fillHighlight+sheen)*(.32f+.68f*occ);
-                color=(color*shade+V{1,1,1}*spec)*outline;
-                if(opacity<.999f && mat.transmission>0) {
-                    opacity=sat(opacity*(1.f-.25f*mat.transmission*nv*nv)
-                                +opacity*(1.f-opacity)*mat.transmission*rim);
+                if(a.contour() && a.material()==2) {
+                    // High-key map lighting in linear RGB; no extra back layer.
+                    float indirect=mat.ambient*(.355f+.115f*nv+.105f*facing+.07f*dot(n,right));
+                    float lightness=indirect*(.50f+.50f*occ)+.435f*diffuse*(.36f+.64f*key)
+                                    +.065f*fill+.05f*edge;
+                    float falloff=1.f-(.16f+.56f*mat.outline)*rim;
+                    float g=12.f+1.5f*gloss;
+                    float coat=std::sqrt(sat(a.spec/.65f));
+                    float reflection=std::pow(hkey,1.55f*g)+.11f*std::pow(hkey,.26f*g);
+                    float shine=std::min(.82f,.62f*coat*(reflection*key+.18f*fillHighlight)*(.60f+.40f*occ));
+                    float panel=sat(dot(n,unit(right*.81f+up*.42f-d*.40f)));
+                    float glint=.34f*coat*std::pow(panel,18.f+.12f*g)
+                                +.075f*rim*(.4f+.6f*facing)*sat(a.spec*24.f);
+                    color=color*(std::clamp(lightness,.13f,1.02f)*falloff*(1.f-shine))
+                        +V{1,1,1}*shine+V{.79f,.89f,1.f}*glint;
+                    if(opacity<.995f) {
+                        opacity+=opacity*(1.f-opacity)*mat.transmission*(1.24f*(1.f-nv*nv)-.22f);
+                        opacity=sat(opacity+(1.f-opacity)*shine*.53f);
+                    }
+                } else {
+                    float bounce=mat.ambient*(.068f+.134f*nv+.144f*facing+.089f*fill);
+                    float shade=bounce*occ+.70f*key*diffuse*(.63f+.37f*occ);
+                    float outline=1.f-.9f*mat.outline*rim;
+                    float glint=std::pow(hkey,gloss*.82f)+.19f*std::pow(hkey,gloss*.16f);
+                    float sheen=std::pow(edge,16.f)*(.18f+.37f*rim)+.12f*rim*facing;
+                    float spec=a.spec*(.94f*glint*key+.23f*fillHighlight+sheen)*(.32f+.68f*occ);
+                    color=(color*shade+V{1,1,1}*spec)*outline;
+                    if(opacity<.999f && mat.transmission>0) {
+                        opacity=sat(opacity*(1.f-.25f*mat.transmission*nv*nv)
+                                    +opacity*(1.f-opacity)*mat.transmission*rim);
+                    }
                 }
             }
             rgb=rgb+color*(opacity*remain);

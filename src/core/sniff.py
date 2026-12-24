@@ -17,6 +17,7 @@ KIND_MOLDEN = "molden"                # .molden 轨道/密度文件
 KIND_CUBE = "cube"                    # .cube 密度/ESP 格点文件
 KIND_GBW = "gbw"                      # ORCA 波函数二进制（拖入自动 orca_2mkl 转 molden）
 KIND_ORCA_HESS = "orca_hess"          # ORCA 解析 Hessian（.hess：频率、简正模式、IR）
+KIND_ESD = "esd_spectrum"
 KIND_UNKNOWN = "unknown"
 
 _STRUCTURE_3D_EXTS = frozenset({
@@ -75,6 +76,9 @@ def sniff(path: str) -> str:
     # ORCA 输出：需要 ORCA 横幅，或 Program Version 与 ORCA 字样同时出现（避免其他程序日志误判）
     if "* O   R   C   A *" in text or ("Program Version" in text and "ORCA" in text):
         return KIND_ORCA_OUT
+    from core.esd import NAME
+    if NAME.search(base_name):
+        return KIND_ESD
     if "[Molden Format]" in text:
         return KIND_MOLDEN
     # GAMESS $DATA 输入文件优先于 Gaussian cube 与 ORCA .inp 检查

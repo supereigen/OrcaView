@@ -1,7 +1,7 @@
 {
  "app": {
-  "hex_colors": 43,
-  "untranslated_cjk": 196
+  "hex_colors": 42,
+  "untranslated_cjk": 181
  },
  "core": {
   "hex_colors": 1,
@@ -9,7 +9,7 @@
  },
  "display": {
   "hex_colors": 103,
-  "untranslated_cjk": 96
+  "untranslated_cjk": 94
  },
  "file_output": {
   "hex_colors": 1,
@@ -60,12 +60,12 @@
   "untranslated_cjk": 75
  },
  "modules/md_viewer": {
-  "hex_colors": 4,
-  "untranslated_cjk": 25
+  "hex_colors": 0,
+  "untranslated_cjk": 7
  },
  "modules/molecule_info": {
   "hex_colors": 1,
-  "untranslated_cjk": 25
+  "untranslated_cjk": 24
  },
  "modules/optviewer": {
   "hex_colors": 10,
@@ -73,7 +73,7 @@
  },
  "modules/orbital_viewer": {
   "hex_colors": 63,
-  "untranslated_cjk": 67
+  "untranslated_cjk": 46
  },
  "modules/process_manager": {
   "hex_colors": 0,
@@ -84,16 +84,16 @@
   "untranslated_cjk": 12
  },
  "modules/spectrum_viewer": {
-  "hex_colors": 12,
-  "untranslated_cjk": 7
+  "hex_colors": 10,
+  "untranslated_cjk": 6
  },
  "modules/structure_editor": {
   "hex_colors": 122,
-  "untranslated_cjk": 696
+  "untranslated_cjk": 690
  },
  "modules/structure_viewer": {
   "hex_colors": 16,
-  "untranslated_cjk": 39
+  "untranslated_cjk": 29
  },
  "modules/surface_viewer": {
   "hex_colors": 0,

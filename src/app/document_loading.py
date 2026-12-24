@@ -203,6 +203,10 @@ class DocumentLoadingMixin:
                     p,
                     progress=lambda pct, st: self._emit_v2_progress(8 + min(76, int(pct * .76)), st, doc=doc),
                 )
+                from app.wave_tasks import prepare_wave
+                if not parsed._prepared:
+                    self._emit_v2_progress(85, tr("正在校验波函数…"), doc=doc)
+                    prepare_wave(parsed)
                 self._emit_v2_progress(88, f"正在构建分子三维结构网格（{len(parsed.atoms)} 原子）…", doc=doc)
                 pre = precompute_structure_buffers(parsed.symbols, parsed.coords, quality_snap, app_snap)
                 self._emit_v2_progress(97, "正在准备分子轨道面板…", doc=doc)
@@ -444,7 +448,8 @@ class DocumentLoadingMixin:
                     return
                 if (not prepared and error is None and result and result.get("geometry")
                         and self._doc_by_path(None) is doc and not doc.get("spectra_bundle")
-                        and any(result.get(k) for k in ("nmr", "uvvis", "raman", "frequencies", "thermochemistry"))):
+                        and any(result.get(k) for k in ("nmr","nmr_2d","uvvis","uvvis_tables","uvvis_soc","raman","frequencies","thermochemistry",
+                                                    "esd","vcd","ecd","fluorescence","phosphorescence","xps","xas"))):
                     self._prepare_spectra_bundle(doc, result)
                     QTimer.singleShot(1, self, lambda: _full_done(result, error, True))
                     return
@@ -520,12 +525,16 @@ class DocumentLoadingMixin:
                 return data
             ready = self._out_ready
         elif doc["kind"] == sniff.KIND_ORCA_INP:
-            def loader(p):
-                self._emit_v2_progress(35, f"解析 ORCA 输入文件：{os.path.basename(p)}", doc=doc)
-                from modules.structure_viewer.io import _read_text, load as load_structure, read_orca_inp_meta
+            def loader(p, replacement=None):
+                self._emit_v2_progress(35, tr("解析 ORCA 输入文件：{name}",name=os.path.basename(p)), doc=doc)
+                from modules.structure_viewer.io import _read_text, read_orca_inp, read_orca_inp_meta
                 from modules.structure_viewer.viewer import precompute_structure_buffers
-                struct = load_structure(p)
-                meta = read_orca_inp_meta(_read_text(p))
+
+                text = _read_text(p)
+                struct = read_orca_inp(text, Path(p).parent, replacement=replacement)
+                meta = {**read_orca_inp_meta(text), **struct.input_metadata}
+                if replacement:
+                    meta["external_geometry"] = replacement
                 self._emit_v2_progress(75, f"正在构建分子三维结构网格（{len(struct.atoms)} 原子）…", doc=doc)
                 syms = [a.symbol for a in struct.atoms]
                 crds = np.array([[a.x, a.y, a.z] for a in struct.atoms], dtype=np.float64)
@@ -558,7 +567,8 @@ class DocumentLoadingMixin:
                 self._emit_v2_progress(75, f"正在构建分子三维结构网格（{len(struct.atoms)} 原子）…", doc=doc)
                 syms = [a.symbol for a in struct.atoms]
                 crds = np.array([[a.x, a.y, a.z] for a in struct.atoms], dtype=np.float64)
-                pre = precompute_structure_buffers(syms, crds, quality_snap, app_snap)
+                pre = precompute_structure_buffers(syms, crds, quality_snap, app_snap,
+                                                    bond_overrides=getattr(struct,"input_bonds",None))
                 self._emit_v2_progress(97, "上传 GPU 渲染…", doc=doc)
                 return struct, pre, xyz_frames
             ready = self._structure_ready
@@ -568,6 +578,25 @@ class DocumentLoadingMixin:
             if not any(item is doc for item in self._docs):
                 self._sync_v2_progress_visibility()
                 return
+            from core.orca_coordinates import MissingCoordinates
+
+            if isinstance(error, MissingCoordinates):
+                from PySide6.QtWidgets import QFileDialog
+
+                self._hide_loading()
+                self.lbl_status.setText(str(error))
+                xyz, _ = QFileDialog.getOpenFileName(
+                    self,
+                    tr("缺少 {name} · 选择坐标文件", name=error.path.name),
+                    str(error.path.parent if error.path.parent.is_dir() else Path(path).parent),
+                    tr("XYZ 坐标文件 (*.xyz)"),
+                )
+                if not any(item is doc for item in self._docs):
+                    return
+                if xyz:
+                    doc["loading"] = True
+                    run_in_background(loader, (path, xyz), on_done=loaded, token=token)
+                    return
             if error is not None or result is None:
                 self._file_open_failed(doc, tr("解析失败：{err}", err=error or tr("未找到有效的分子结构")))
                 return
@@ -786,16 +815,22 @@ class DocumentLoadingMixin:
         self._meta = dict(meta or {})
         counts = {}
         for a in struct.atoms:
-            counts[a.symbol] = counts.get(a.symbol, 0) + 1
+            if not getattr(getattr(a, "center", None), "ghost", False):
+                counts[a.symbol] = counts.get(a.symbol, 0) + 1
         formula = hill_formula(counts)
         self._set_header(
             formula,
             self._meta.get("charge"),
             self._meta.get("multiplicity"),
             self._meta.get("route") or "",
-            n_atoms=len(struct.atoms),
+            n_atoms=sum(counts.values()),
         )
-        self.lbl_status.setText(tr("{name} · ORCA 输入", name=os.path.basename(path)))
+        label = tr("{name} · ORCA 输入", name=os.path.basename(path))
+        if len(struct.atoms) > sum(counts.values()):
+            label += tr(" · {n} 个虚中心", n=len(struct.atoms) - sum(counts.values()))
+        if self._meta.get("external_geometry"):
+            label += " · " + str(self._meta["external_geometry"])
+        self.lbl_status.setText(label)
         doc = self._doc_by_path(path)
         if doc is not None:
             doc.pop("_opening", None)
@@ -828,6 +863,14 @@ class DocumentLoadingMixin:
                 self._meta = {"charge": charge, "multiplicity": 1 + (electrons % 2)}
             elif len(struct) == 3:
                 struct, precomputed, xyz_frames = struct
+                bonds = getattr(struct, "input_bonds", [])
+                self._meta = dict(getattr(struct, "input_metadata", {}))
+                if "charge" in self._meta and "multiplicity" not in self._meta:
+                    from core.elements import lookup
+
+                    electrons = sum(lookup(a.symbol)["z"] for a in struct.atoms) - self._meta["charge"]
+                    self._meta["multiplicity"] = 1 + (electrons % 2)
+                    self._meta["multiplicity_inferred"] = True
             elif len(struct) == 2:
                 struct, precomputed = struct
             else:
@@ -873,8 +916,9 @@ class DocumentLoadingMixin:
         self._clear_opt_widget()
 
         self.setWindowTitle(f"{APP_NAME} — {os.path.basename(path)}")
-        self._set_header(formula, n_atoms=len(symbols))
-        self.lbl_status.setText(os.path.basename(path))
+        self._set_header(formula, self._meta.get("charge"), self._meta.get("multiplicity"), n_atoms=len(symbols))
+        self.lbl_status.setText(os.path.basename(path) +
+            (tr(" · 多重度由电子数推定，请核对") if self._meta.get("multiplicity_inferred") else ""))
         # 该文档若被编辑过，用编辑结果覆盖刚重载的原始几何
         self._apply_edited_doc(path)
         if doc is not None:

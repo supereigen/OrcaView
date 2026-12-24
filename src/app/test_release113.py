@@ -169,8 +169,9 @@ class Release113(unittest.TestCase):
         from modules.spectrum_viewer import window
         from modules.symmetry_analyzer import detect_point_group
         p=window.SpectrumPlot()
-        p.set_data([(500,1),(700,1.5)])
+        # Autoscaling and painting now share a single cached profile.
         with patch.object(window,"broaden",wraps=window.broaden) as b:
+            p.set_data([(500,1),(700,1.5)])
             for i in range(5):
                 p._hover=i%2
                 p.grab()

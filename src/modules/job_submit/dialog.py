@@ -73,7 +73,7 @@ from .templates import (
 )
 
 TASK_INDEX_BY_KEY = {key: i for i, (_l, _k, key) in enumerate(TASKS)}
-_FGRID_W = 116  # 统一表单左列标签宽度，防止中文/英文关键词标签截断
+_FGRID_W = 116  # Lower bound for a shared, font-dependent label column
 _SPIN_NAMES = {
     1: "单重态", 2: "双重态", 3: "三重态", 4: "四重态",
     5: "五重态", 6: "六重态", 7: "七重态", 8: "八重态",
@@ -115,7 +115,7 @@ def _populate_versioned_combo(
     fell_back = False
     target_idx = -1
     if preserve_data is not None:
-        for i in range(len(compat)):
+        for i in range(combo.count() if fallback_data is None else len(compat)):
             if combo.itemData(i) == preserve_data:
                 target_idx = i
                 break
@@ -325,13 +325,16 @@ class JobSubmitDialog(
 ):
     """ORCA 计算输入生成器：左侧 6 个一级平行标签 + 右侧实时 .inp 预览。"""
 
+    inputSaved = Signal(str)
+
     def __init__(self, structure: dict, parent=None, *, run_requested=None, cluster_monitor=None,
                  pick_atoms=None, initial_tab: str | None = None,
                  memory_path: Path | None = None):
         super().__init__(parent)
         self.setWindowTitle(tr("创建 ORCA 输入文件"))
-        self.resize(1080, 680)
-        self.setMinimumSize(900, 560)
+        usable = self.screen().availableGeometry()
+        self.resize(min(1080, usable.width()-24), min(680, usable.height()-64))
+        self.setMinimumSize(870, 414)
         self.setStyleSheet(
             f"QDialog {{ background: {T.SURFACE}; }}"
             " QWidget#jsTrans { background: transparent; border: none; }"
@@ -350,6 +353,9 @@ class JobSubmitDialog(
             raw_coords if raw_coords is not None else [], dtype=float
         )
         self._coords = self.structure["coords"]
+        raw_geometry = structure.get("restored_input") or structure.get("save_draft")
+        if raw_geometry:
+            self._adopt_cartesian(raw_geometry)
         self.structure["charge"] = int(structure.get("charge") or 0)
         self.structure["mult"] = int(structure.get("mult") or 1)
         self.n_atoms = len(self.structure["symbols"])
@@ -416,6 +422,15 @@ class JobSubmitDialog(
         if initial_tab and initial_tab in self._tab_order:
             self._tabs.set_current(initial_tab, emit=True)
         attach_retranslator(self)
+        self._fit_form_labels()
+
+    def _fit_form_labels(self):
+        from display.ui_kit import align_field_labels
+
+        for i in range(self._stack.count()):
+            page = self._stack.widget(i)
+            labels = [lb for lb in page.findChildren(QLabel) if lb.property("formCaption")]
+            align_field_labels(labels,floor=_FGRID_W,limit=180)
 
     def _set_iteration_hint(self):
         self.geom_maxiter_spin.setToolTip(
@@ -425,6 +440,9 @@ class JobSubmitDialog(
 
     def on_language_changed(self):
         self._help_button.setAccessibleName(tr("使用帮助"))
+        self._fit_form_labels()
+        if getattr(self,"_preview_checked",False):
+            self._check_manual_text(focus=False)
         self.method_options.refresh()
         if self.method_combo.panel is not None and self.method_combo.panel.isVisible():
             self.method_combo.panel.refresh()
@@ -601,21 +619,28 @@ class JobSubmitDialog(
             nuc_lines = "\n".join(f"  Nuclei = all {el} {{ shift, ssall }}" for el in unique_elems)
             _add_block(f"%eprnmr\n{nuc_lines}\nend")
             target_tab = "resources"
-        elif k_low == "spec:fluorescence":
+        elif k_low in ("spec:fluorescence", "spec:phosphorescence", "spec:esd_abs"):
+            from .esd_options import BLOCK
+            task = {"spec:fluorescence":"FLUOR", "spec:phosphorescence":"PHOSP",
+                    "spec:esd_abs":"ABS"}[k_low]
             _set_task("tddft")
-            _add_kw("Freq")
-            _add_kw("ESD(FLUOR)")
-            _add_block('%esd\n  GSHessian "gs.hess"\n  HessFlag VG\n  DoHT true\nend')
-            target_tab = "resources"
-        elif k_low == "spec:phosphorescence":
-            _set_task("tddft")
-            if not self.chk_adv_task.isChecked():
-                self.chk_adv_task.setChecked(True)
+            self.chk_adv_task.setChecked(True)
             self._task_adv_panel.setVisible(True)
-            self.tddft_triplets_check.setChecked(True)
-            _add_kw("ESD(PHOSP)")
-            _add_block("%tddft\n  DoSOC true\nend")
-            _add_block('%esd\n  GSHessian "gs.hess"\n  TSHessian "ts.hess"\n  DoHT true\nend')
+            self.nroots_spin.setValue(max(20 if task=="PHOSP" else 5, self.nroots_spin.value()))
+            self.tddft_iroot_spin.setValue(1)
+            self.tddft_triplets_check.setChecked(task=="PHOSP")
+            self.extra_kw_edit.setText(re.sub(r"(?i)\bESD\((?:FLUOR|PHOSP|ABS)\)", "",
+                                               self.extra_kw_edit.text()).strip())
+            _add_kw(f"ESD({task})")
+            _open_res_adv()
+            raw = BLOCK.sub("", self.extra_blocks_edit.toPlainText()).strip()
+            self.extra_blocks_edit.setPlainText(raw)
+            if task == "PHOSP":
+                self.tda_check.setChecked(False)
+                _add_block('%esd\n  GSHessian "gs.hess"\n  TSHessian "ts.hess"\n  # DELE (cm^-1)\nend')
+            else:
+                _add_block('%esd\n  GSHessian "gs.hess"\n  HessFlag VG\nend')
+            self.esd_options.sync()
             target_tab = "resources"
 
         self._sync_active_job()
@@ -651,7 +676,9 @@ class JobSubmitDialog(
 
         self.preset_combo = QComboBox(top_bar)
         self.preset_combo.setFixedHeight(30)
-        self.preset_combo.setMinimumWidth(240)
+        self.preset_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.preset_combo.setMinimumWidth(145)
+        self.preset_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         tb.addWidget(self.preset_combo)
 
         self.btn_save_tpl = SecondaryButton(tr("存为模板"), top_bar)
@@ -660,7 +687,7 @@ class JobSubmitDialog(
         self.btn_save_tpl.clicked.connect(self._save_current_as_template)
         tb.addWidget(self.btn_save_tpl)
 
-        self.btn_tpl_menu = GhostButton(tr("模板管理 ▾"), top_bar)
+        self.btn_tpl_menu = GhostButton(tr("模板管理"), top_bar)
         self.btn_tpl_menu.setFixedHeight(28)
         self.btn_tpl_menu.setToolTip(tr("从已有 .inp 导入为模板，或删除已保存的个人模板"))
         self.btn_tpl_menu.clicked.connect(self._show_template_menu)
@@ -691,16 +718,15 @@ class JobSubmitDialog(
         root.addWidget(top_bar)
 
         # ---- 2. 左右分栏主工作区（左：5 步标签配置 | 右：实时 .inp 预览） ----
-        splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        splitter.setHandleWidth(1)
-        splitter.setStyleSheet(f"QSplitter::handle {{ background: {T.LINE}; }}")
+        from .preview_splitter import PreviewSplitter
+        splitter = self._preview_splitter = PreviewSplitter(self)
 
         left_pane = QWidget(splitter)
         left_pane.setObjectName("jsLeftPane")
         left_pane.setMinimumWidth(520)
         left_lay = QVBoxLayout(left_pane)
-        left_lay.setContentsMargins(16, 12, 16, 12)
-        left_lay.setSpacing(10)
+        left_lay.setContentsMargins(16, 11, 5, 9)
+        left_lay.setSpacing(7)
 
         from display.ui_kit import draw_line_icon
         self._tabs = SegmentedControl(
@@ -742,7 +768,14 @@ class JobSubmitDialog(
         right_pane = self._build_preview_pane(splitter)
         splitter.addWidget(left_pane)
         splitter.addWidget(right_pane)
-        splitter.setSizes([620, 460])
+        handle = splitter.handle(1)
+        self._btn_to_form = handle.to_form
+        self._btn_resync = handle.to_preview
+        self._btn_resync.setEnabled(False)
+        self._btn_resync.clicked.connect(self._regenerate_preview)
+        self._btn_to_form.setEnabled(False)
+        self._btn_to_form.clicked.connect(self._sync_preview_to_form)
+        splitter.setSizes([608, 448])
         splitter.setStretchFactor(0, 57)
         splitter.setStretchFactor(1, 43)
         root.addWidget(splitter, 1)
@@ -832,7 +865,7 @@ class JobSubmitDialog(
         sc = QScrollArea()
         sc.setWidgetResizable(True)
         sc.setFrameShape(QFrame.Shape.NoFrame)
-        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         sc.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         sc.viewport().setObjectName("jsTrans")
         sc.setWidget(page)
@@ -1431,14 +1464,14 @@ class JobSubmitDialog(
         page = QWidget()
         page.setObjectName("jsTrans")
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(2, 2, 10, 4)
-        lay.setSpacing(8)
+        lay.setContentsMargins(2, 1, 10, 2)
+        lay.setSpacing(4)
         lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         # ---- 顶部单行：按任务类型选择的计算模板（位于电子态上方） ----
         tpl_form = FormGrid(page, label_width=_FGRID_W)
         self.method_template_combo = QComboBox(page)
-        self.method_template_combo.setFixedHeight(30)
+        self.method_template_combo.setFixedHeight(28)
         self.method_template_combo.setToolTip(tr("按任务列出常用的方法与基组，选择后填入表单。"))
         tpl_form.add_row(tr("计算模板"), self.method_template_combo)
         lay.addWidget(tpl_form)
@@ -1454,14 +1487,14 @@ class JobSubmitDialog(
         lbl_q = QLabel(tr("净电荷"), page)
         lbl_q.setStyleSheet(f"color: {T.TEXT_2};")
         self.charge_spin = QSpinBox(page)
-        self.charge_spin.setFixedSize(84, 30)
+        self.charge_spin.setFixedSize(84, 28)
         self.charge_spin.setRange(-20, 20)
         self.charge_spin.setValue(self.structure["charge"])
 
         lbl_m = QLabel(tr("多重度"), page)
         lbl_m.setStyleSheet(f"color: {T.TEXT_2};")
         self.mult_spin = QSpinBox(page)
-        self.mult_spin.setFixedSize(84, 30)
+        self.mult_spin.setFixedSize(84, 28)
         self.mult_spin.setRange(1, 40)
         self.mult_spin.setValue(max(1, self.structure["mult"]))
 
@@ -1484,24 +1517,25 @@ class JobSubmitDialog(
         self._method_ver_hint.setWordWrap(True)
         self._method_ver_hint.setFont(make_font(T.FONT_CAPTION))
         self._method_ver_hint.setStyleSheet(
-            f"background: {T.SURFACE_ALT}; color: {T.TEXT_2}; border-radius: 6px; padding: 5px 9px;"
+            f"background: {T.SURFACE_ALT}; color: {T.TEXT_2}; border-radius: 6px; padding: 3px 9px;"
         )
         lay.addWidget(self._method_ver_hint)
 
         mform = FormGrid(page, label_width=_FGRID_W)
+        mform.layout().setVerticalSpacing(5)
         from .method_picker import MethodCombo, MethodOptions
         self.method_combo = MethodCombo(self, page)
-        self.method_combo.setFixedHeight(30)
+        self.method_combo.setFixedHeight(28)
         self.method_engine = QComboBox(page)
         self.method_engine.addItems([tr("内置"), "LibXC"])
-        self.method_engine.setFixedHeight(30)
+        self.method_engine.setFixedHeight(28)
         self.method_options = MethodOptions(self, page)
         self.method_engine.currentIndexChanged.connect(self.method_options._changed)
         mform.add_row(tr("计算方法"), self.method_combo)
         mform.add_full(self.method_options)
 
         self.dispersion_combo = QComboBox(page)
-        self.dispersion_combo.setFixedHeight(30)
+        self.dispersion_combo.setFixedHeight(28)
         for lbl_dp, key_dp in DISPERSION_OPTIONS:
             self.dispersion_combo.addItem(option_text(lbl_dp), key_dp)
         mform.add_row(tr("色散校正"), self.dispersion_combo)
@@ -1522,19 +1556,20 @@ class JobSubmitDialog(
         self.basis_widget.setObjectName("jsTrans")
         bv = QVBoxLayout(self.basis_widget)
         bv.setContentsMargins(0, 0, 0, 0)
-        bv.setSpacing(8)
+        bv.setSpacing(5)
         bv.addWidget(_hline(self.basis_widget))
         bv.addWidget(_section_label(tr("基组与加速拟合"), self.basis_widget))
 
         bform = FormGrid(self.basis_widget, label_width=_FGRID_W)
+        bform.layout().setVerticalSpacing(5)
         self.family_combo = QComboBox(self.basis_widget)
-        self.family_combo.setFixedHeight(30)
+        self.family_combo.setFixedHeight(28)
         for fi, (fam, _names) in enumerate(BASIS_FAMILIES):
             self.family_combo.addItem(option_text(fam), fi)
         bform.add_row(tr("基组家族"), self.family_combo)
 
         self.basis_combo = QComboBox(self.basis_widget)
-        self.basis_combo.setFixedHeight(30)
+        self.basis_combo.setFixedHeight(28)
         from .basis_panel import BasisPanel
         self.basis_advice = BasisPanel(self)
         bform.add_row(tr("基组"), self.basis_advice)
@@ -1959,9 +1994,8 @@ class JobSubmitDialog(
         lay.setSpacing(8)
         lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        from core import settings as _settings
-        def_nprocs = max(1, min(1024, int(_settings.get("default_nprocs", 16) or 16)))
-        def_maxcore = max(128, min(1_000_000, int(_settings.get("default_maxcore_mb", 1500) or 1500)))
+        from core.save_locations import resources
+        def_nprocs, def_maxcore = resources()
         self._default_nprocs = def_nprocs
         self._default_maxcore = def_maxcore
 
@@ -2044,6 +2078,9 @@ class JobSubmitDialog(
         self.extra_blocks_edit.setFont(_mono_font(8.8))
         self.extra_blocks_edit.setFixedHeight(104)
         self.extra_blocks_edit.setPlaceholderText("%output\n  Print[P_Basis] 2\nend")
+        from .esd_options import EsdOptions
+        self.esd_options = EsdOptions(self.extra_kw_edit, self.extra_blocks_edit, self._res_adv_box)
+        rv.addWidget(self.esd_options)
         rv.addWidget(self.extra_blocks_edit)
         lay.addWidget(self._res_adv_box)
 
@@ -2101,9 +2138,15 @@ class JobSubmitDialog(
         sel_row = QHBoxLayout(sel_wrap)
         sel_row.setContentsMargins(0, 0, 0, 0)
         sel_row.setSpacing(6)
-        self.job_selector = QComboBox(sel_wrap)
-        self.job_selector.setFixedHeight(30)
-        sel_row.addWidget(self.job_selector, 1)
+        self.job_selector = QComboBox(serial_page)
+        self.job_selector.setMinimumHeight(30)
+        self.job_selector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.job_selector.setMinimumContentsLength(12)
+        self.job_selector.currentTextChanged.connect(self.job_selector.setToolTip)
+        self.job_selector.setAccessibleName(tr("当前编辑步骤"))
+        self.job_selector.setProperty("literalText", True)
+        cform.add_row(tr("当前编辑步骤"), self.job_selector)
+        sel_row.addStretch(1)
         self.btn_add_job = SecondaryButton(tr("+ 串联步骤"), sel_wrap)
         self.btn_add_job.setFixedHeight(30)
         self.btn_add_job.setToolTip(tr("在同一份输入文件中追加后续串联步骤"))
@@ -2114,7 +2157,6 @@ class JobSubmitDialog(
         self.btn_remove_job.setEnabled(False)
         self.btn_remove_job.clicked.connect(self._remove_current_job)
         sel_row.addWidget(self.btn_remove_job)
-        cform.add_row(tr("当前编辑步骤"), sel_wrap)
 
         self.chain_preset_combo = QComboBox(serial_page)
         self.chain_preset_combo.setFixedHeight(30)
@@ -2123,6 +2165,7 @@ class JobSubmitDialog(
             self.chain_preset_combo.addItem(option_text(lbl_mp), jobs_mp)
         cform.add_row(tr("串联流程模板"), self.chain_preset_combo)
         slay.addWidget(cform)
+        slay.addWidget(sel_wrap)
 
         slay.addWidget(_section_label(tr("当前串联步骤一览（点击切换正在编辑的步骤）"), serial_page))
         self.serial_step_list = QListWidget(serial_page)
@@ -2411,7 +2454,7 @@ class JobSubmitDialog(
         pane.setObjectName("inpPreviewPane")
         pane.setStyleSheet(f"QFrame#inpPreviewPane {{ background: {T.SURFACE_SUNKEN}; border: none; }}")
         lay = QVBoxLayout(pane)
-        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setContentsMargins(5, 12, 14, 12)
         lay.setSpacing(8)
 
         hdr = QHBoxLayout()
@@ -2441,14 +2484,10 @@ class JobSubmitDialog(
         btn_copy.clicked.connect(self._copy_preview)
         hdr.addWidget(btn_copy)
 
-        self._btn_resync = GhostButton(tr("重新同步"), pane)
-        self._btn_resync.setFixedHeight(26)
-        self._btn_resync.setEnabled(False)
-        self._btn_resync.clicked.connect(self._force_refresh)
-        hdr.addWidget(self._btn_resync)
         lay.addLayout(hdr)
 
-        self.summary_edit = QPlainTextEdit(pane)
+        from .preview_edit import PreviewEdit
+        self.summary_edit = PreviewEdit(pane)
         self.summary_edit.setFont(_mono_font(9.2))
         self.summary_edit.setStyleSheet(
             f"QPlainTextEdit {{ background: {T.SURFACE}; color: {T.TEXT};"
@@ -2669,15 +2708,25 @@ class JobSubmitDialog(
 
     def _show_method_version(self):
         ver = self.current_orca_version()
-        if version_supports(ver, DEFAULT_ORCA_VERSION):
-            msg = tr("目标版本 ORCA 7.0")
-        else:
-            msg = tr("目标版本 ORCA {ver} · 基组可保留，运行前检查兼容性").format(ver=ver)
-            if getattr(self, "_version_fell_back", False):
-                msg += tr(" · 已自动切换不兼容选项")
-        self._method_ver_hint.setText(msg)
+        warning = getattr(self, "_preview_version_note", "")
+        msg = tr("目标版本 ORCA {ver}", ver=ver)
+        if getattr(self, "_version_fell_back", False):
+            msg += tr(" · 已自动切换不兼容选项")
+        self._method_ver_hint.setText(warning or msg)
+        self._method_ver_hint.setToolTip(warning)
+        if not hasattr(self,"_version_hint_style"):
+            self._version_hint_style = self._method_ver_hint.styleSheet()
+        self._method_ver_hint.setStyleSheet(
+            f"background:{T.WARNING_SOFT};color:{T.WARNING_TEXT};border-radius:5px;padding:4px 7px;"
+            if warning else self._version_hint_style)
 
     def _on_orca_version_changed(self, *_a) -> None:
+        if self._summary_user_edited:
+            self._refresh_version_constraints(allow_fallback=False)
+            self._refresh_task_method_templates()
+            self._check_manual_text(focus=False)
+            self._btn_to_form.setEnabled(True)
+            return
         self._refresh_version_constraints(allow_fallback=True)
         self._on_method_changed()
         self._on_task_changed()
@@ -2778,11 +2827,40 @@ class JobSubmitDialog(
                 f"background: {T.ACCENT_SOFT}; color: {T.ACCENT}; border-radius: 9px; padding: 1px 7px;"
             )
             self._btn_resync.setEnabled(True)
+            self._btn_to_form.setEnabled(True)
         else:
             self._force_refresh()
         return True
 
     def _initial_sync(self) -> None:
+        import re
+        seed = self.structure.get("save_draft")
+        if seed:
+            # A save preview supplies editable defaults and geometry, not an
+            # output-file echo. Keep the usual split form and geometry card.
+            try:
+                jobs = parse_inp_to_jobs(seed, default_nprocs=self._default_nprocs,
+                                         default_maxcore=self._default_maxcore)
+            except (ValueError, IndexError, TypeError, OverflowError):
+                jobs = []
+            simple = re.search(r"(?ims)^[ \t]*\*[ \t]*xyz[ \t]+[+-]?\d+[ \t]+\d+[^\n]*\n"
+                               r"(.*?)^[ \t]*\*[ \t]*(?:#[^\n]*)?$", seed)
+            if jobs:
+                self._apply_restored_memory_state({"jobs":jobs})
+            if jobs and len(jobs)==1 and simple and not re.search(r"(?im)^\s*\$new_job\b", seed):
+                self._update_geom_preview(self.collect_settings())
+                if self.structure.get("draft_edited"):
+                    original = (seed[:simple.start()]+seed[simple.end():]).strip()
+                    # Preserve comments, custom blocks and manual spelling on subsequent edits.
+                    self.summary_edit.setPlainText(original)
+                    self._sync_preview_to_form()
+                return
+            self.summary_edit.setPlainText(seed)
+            self._verbatim_input = True
+            self._geom_card.hide()
+            self._sync_preview_to_form()
+            return
+
         # An explicit handoff takes precedence over a previous calculation on this document.
         original = self.structure.get("restored_input")
         if original:
@@ -2855,8 +2933,10 @@ class JobSubmitDialog(
             src_p = Path(self._memory_source_path)
             if src_p.suffix.lower() == ".inp" and src_p.is_file():
                 try:
+                    from core.textio import read_text
+                    inp_source=read_text(src_p)[0].lstrip("\ufeff")
                     parsed_jobs = parse_inp_to_jobs(
-                        src_p.read_text(encoding="utf-8", errors="replace"),
+                        inp_source,
                         default_nprocs=self._default_nprocs,
                         default_maxcore=self._default_maxcore,
                     )
@@ -2864,10 +2944,17 @@ class JobSubmitDialog(
                     parsed_jobs = []
                 if parsed_jobs:
                     from .builder import with_current_coordinates
-                    try:
-                        raw = src_p.read_text(encoding="utf-8-sig")
-                    except (OSError, UnicodeError):
-                        raw = ""
+
+                    raw = inp_source
+                    if self.structure.get("external_geometry"):
+                        # A user-selected replacement is authoritative. Inline the
+                        # verified coordinates, never write the original missing path.
+                        from core.orca_coordinates import HEADER
+                        from .builder import build_geometry
+
+                        head = HEADER.search(raw)
+                        if head and head[1].lower() == "xyzfile":
+                            raw=raw[:head.start()]+"\n".join(build_geometry(parsed_jobs[0],self.structure))+raw[head.end():]
                     if re.search(r"(?im)^[ \t]*\*[ \t]*(?:xyz|xyzfile|int|gzmt)\b", raw):
                         raw = with_current_coordinates(raw, self.structure)
                     else:
@@ -3069,6 +3156,7 @@ class JobSubmitDialog(
                 f"background: {T.ACCENT_SOFT}; color: {T.ACCENT}; border-radius: 9px; padding: 1px 7px;"
             )
             self._btn_resync.setEnabled(True)
+            self._btn_to_form.setEnabled(True)
             return
 
         tpl_jobs = tpl.get("jobs") or []
@@ -3423,6 +3511,14 @@ class JobSubmitDialog(
         self._refresh_solvent_card_meta()
 
     def _on_seg_coord(self, key: str) -> None:
+        if key == "int" and (
+            self.structure.get("xyz_labels", self.structure["symbols"]) != self.structure["symbols"]
+            or any(self.structure.get("xyz_annotations", []))
+        ):
+            self._seg_coord.set_current("xyz", emit=False)
+            self.rb_none.setChecked(True)
+            QMessageBox.warning(self, tr("坐标格式"), tr("片段、虚中心或同位素需要笛卡尔坐标。"))
+            return
         if key == "int":
             self.rb_int.setChecked(True)
         else:
@@ -3436,15 +3532,35 @@ class JobSubmitDialog(
 
     def _update_mol_badge(self) -> None:
         syms = self.structure["symbols"]
-        formula = hill_formula(Counter(syms)) if syms else tr("空结构")
-        ne = n_electrons(syms, self.charge_spin.value())
+        labels = self.structure.get("xyz_labels") or syms
+        nuclei = [s for s, label in zip(syms, labels) if ":" not in label]
+        formula = hill_formula(Counter(nuclei)) if nuclei else tr("空结构")
+        from .builder import active_electrons
+
+        ne = n_electrons(labels, self.charge_spin.value())
+        explicit = active_electrons(
+            labels,
+            self.charge_spin.value(),
+            str(self.basis_combo.currentData() or ""),
+            self._custom_basis,
+        )
         mult = self.mult_spin.value()
         spin_lbl = tr(_SPIN_NAMES[mult]) if mult in _SPIN_NAMES else tr("{mult} 重态", mult=mult)
         formula = display_formula(formula)
-        self._mol_formula.setText(self._mol_formula.fontMetrics().elidedText(formula, Qt.ElideMiddle, 176))
+        fm = self._mol_formula.fontMetrics()
+        self._mol_formula.setText(
+            fm.elidedText(formula, Qt.ElideMiddle, max(52, min(176, self.width() - 840)))
+        )
         self._mol_formula.setToolTip(formula)
-        self._mol_badge.setText(tr("{n} 原子 · {ne} 电子", n=self.n_atoms, ne=ne))
-        self._spin_hint.setText(tr("{spin}（{ne} 电子）", spin=spin_lbl, ne=ne))
+        badge = tr("{n} 原子 · {ne} 电子", n=len(nuclei), ne=ne)
+        if len(nuclei) != self.n_atoms:
+            badge += tr(" · {n} 个虚中心", n=self.n_atoms - len(nuclei))
+        self._mol_badge.setText(badge)
+        self._spin_hint.setText(
+            tr("{spin}（{ne} 电子）", spin=spin_lbl, ne=ne)
+            if explicit == ne
+            else tr("{spin} · 显式电子 {n}", spin=spin_lbl, n=explicit)
+        )
 
     def _update_mem_hint(self) -> None:
         nprocs = int(self.nprocs_spin.value() or 1)
@@ -3628,16 +3744,47 @@ class JobSubmitDialog(
         super().done(result)
 
     def closeEvent(self, event) -> None:
+        if getattr(self,"_launch_progress",None):
+            event.ignore()
+            return
         self._finalize_dialog_close(accepted=False)
         super().closeEvent(event)
 
     def _on_generate(self, *, run: bool = False) -> None:
+        if getattr(self, "_generating", False):
+            return
+        self._generating = True
+        self._launch_progress = None
+        try:
+            if run and not self.uses_ssh:
+                from .launch_progress import LaunchProgress
+
+                self._launch_progress = LaunchProgress(self)
+            self._save_and_submit(run=run)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, tr("无法启动计算") if run else tr("写入失败"), str(exc))
+        finally:
+            if self._launch_progress:
+                self._launch_progress.dispose()
+                self._launch_progress = None
+            self._generating = False
+
+    def _save_and_submit(self, *, run: bool) -> None:
+        progress = self._launch_progress
         if run and not self._target_available(warn=True):
             return
+        if progress:
+            progress.stage(18,tr("正在检查计算设置…"))
         if not self._validate_all_jobs(check_basis=run):
             return
         text = self._final_text()
-        suggested = self.structure.get("suggested_input", "job.inp")
+        if run:
+            from .builder import validate_centers
+
+            validate_centers(text)
+        if progress:
+            progress.pause()
+        suggested = self._suggested_input()
         path, _ = QFileDialog.getSaveFileName(
             self, tr("保存 ORCA 输入"), suggested, tr("ORCA 输入 (*.inp);;所有文件 (*)"),
             options=QFileDialog.DontConfirmOverwrite
@@ -3647,30 +3794,54 @@ class JobSubmitDialog(
         if not path.lower().endswith(".inp"):
             path += ".inp"
         target = Path(path)
+        if run and not self.uses_ssh:
+            from core.esd import kind
+            from core.esd_input import prepare
+            if kind(text):
+                if progress:
+                    progress.stage(24, tr("正在核对 Hessian…"))
+                    progress.run(lambda: prepare(text, target))
+                    progress.pause()
+                else:
+                    prepare(text, target)
         from .overwrite import confirm
         approved = confirm(self, target, run=run and not self.uses_ssh)
         if approved is None:
             return
         import file_output
-        res = file_output.export_inp(target, text, overwrite=True)
+
+        if progress:
+            progress.stage(28, tr("正在保存输入文件…"))
+            res = progress.run(lambda: file_output.export_inp(target, text, overwrite=True))
+        else:
+            res = file_output.export_inp(target, text, overwrite=True)
         if not res.ok:
             QMessageBox.warning(self, tr("写入失败"), res.message)
             return
+        if progress:
+            progress.stage(46,tr("正在准备计算…"))
         self.saved_path = path
+        self._input_written(path)
         self._memory_cleared_by_reset = False
         self._persist_job_memory(extra_paths=[path])
         if run and self.uses_ssh:
             self._submit_remote([(target, text)])
             return
         if run:
+            if progress:
+                progress.stage(58,tr("正在启动 ORCA…"))
             try:
                 if approved:
                     self._run_requested(path, overwrite=approved)
                 else:
                     self._run_requested(path)
             except (OSError, ValueError) as exc:
+                if progress:
+                    progress.pause()
                 QMessageBox.warning(self, tr("输入已保存，启动失败"), str(exc))
                 return
+            if progress:
+                progress.finish()
         self.accept()
 
 

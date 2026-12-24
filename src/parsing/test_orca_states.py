@@ -49,8 +49,11 @@ _PHOSP = """
                           *********************************
                           *  PHOSPHORESCENCE  RATE (ESD)  *
                           *********************************
+IRoot 1
 The calculated phosphorescence rate constant is 1.234500e+02 s-1
+IRoot 2
 The calculated phosphorescence rate constant is 2.345600e+02 s-1
+IRoot 3
 The calculated phosphorescence rate constant is 3.456700e+02 s-1
 """
 

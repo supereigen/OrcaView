@@ -77,6 +77,9 @@ def launch(inp_path: str | Path, orca_dir: str | None = None):
     inp = Path(inp_path).resolve()
     if not inp.is_file():
         raise FileNotFoundError(tr("输入文件不存在：{inp}", inp=inp))
+    from core.esd_input import prepare
+    from core.textio import read_text
+    prepare(read_text(inp)[0], inp)
     out_file = inp.with_suffix(".out")
     kwargs: dict = {}
     if os.name == "nt":
@@ -622,7 +625,9 @@ def _win32_is_pid_in_job(pid: int, job_handle: int | None) -> bool:
 class JobResourceMonitor:
     """主机 + ORCA 进程树 + 内核 JobObject + 暂存目录综合遥测采样器（零第三方依赖）。"""
 
-    def __init__(self, job_dir: str | Path = "", job_stem: str = ""):
+    def __init__(self, job_dir: str | Path = "", job_stem: str = "", *, output_path=None):
+        from .output_owner import OutputOwner
+        self._output_owner = OutputOwner(output_path) if output_path else None
         self._sys = SystemUsage()
         self.job_dir = str(job_dir)
         self.job_stem = str(job_stem)
@@ -676,6 +681,11 @@ class JobResourceMonitor:
         all_procs = _win32_snapshot_processes()
         if not all_procs:
             return {}
+        if scan_orca_names and not root_pid and self._output_owner is not None:
+            root_pid = self._output_owner.find(all_procs)
+            if not root_pid:
+                return {}
+            scan_orca_names = False
 
         children_map: dict[int, list[int]] = {}
         names: dict[int, str] = {}
@@ -728,6 +738,11 @@ class JobResourceMonitor:
         all_procs = _posix_snapshot_processes()
         if not all_procs:
             return {}
+        if scan_orca_names and not root_pid and self._output_owner is not None:
+            root_pid = self._output_owner.find(all_procs)
+            if not root_pid:
+                return {}
+            scan_orca_names = False
 
         names = {pid: comm for pid, _ppid, comm in all_procs}
         children_map: dict[int, list[int]] = {}
@@ -845,6 +860,7 @@ class JobResourceMonitor:
                 "private_mb": info["private_mb"],
                 "ws_mb": info["ws_mb"],
                 "cpu_pct": p_cpu,
+                "cpu_machine_pct": min(100., p_cpu / self._cpu_count),
                 "disk_read_mb_s": p_read_mb_s,
                 "disk_write_mb_s": p_write_mb_s,
                 "disk_read_total_mb": p_read_total_mb,
@@ -898,7 +914,9 @@ class JobResourceMonitor:
             "cpu_count": self._cpu_count,
             "orca_alive": bool(proc_rows),
             "orca_proc_count": len(proc_rows),
+            "attributed": bool(root_pid or proc_rows) or self._output_owner is None,
             "orca_private_mb": total_priv_mb,
+            "memory_kind": "private" if os.name == "nt" else "rss",
             "orca_ws_mb": total_ws_mb,
             "orca_cpu_pct": total_cpu_pct,
             "orca_cpu_machine_pct": min(100.0, total_cpu_pct / self._cpu_count),

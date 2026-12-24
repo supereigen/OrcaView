@@ -56,6 +56,8 @@ class ThermoSettings:
     zpe_scale: float | None = None
     lowfreq: str = "harmonic"
     lowfreq_cutoff: float = 100.0
+    rotor_moment: float | None = None
+    minimum_frequency: float = 0.
     imag_as_real_below: float = 0.0
     symmetry_number: int | None = None
     spin_multiplicity: int = 1
@@ -151,7 +153,13 @@ def _validate_settings(settings: ThermoSettings) -> None:
                          ("虚频转换阈值", settings.imag_as_real_below)):
         if not _is_finite_real(value) or value < 0:
             raise ValueError(f"{label}必须为有限非负数。")
-    if settings.lowfreq not in ("harmonic", "raise", "grimme", "grimme_hg"):
+    if settings.rotor_moment is not None and (
+        not _is_finite_real(settings.rotor_moment) or settings.rotor_moment <= 0
+    ):
+        raise ValueError("Invalid rotor moment")
+    if not _is_finite_real(settings.minimum_frequency) or settings.minimum_frequency < 0:
+        raise ValueError("Invalid minimum frequency")
+    if settings.lowfreq not in ("harmonic", "raise", "grimme", "grimme_hg","molecular"):
         raise ValueError("低频处理方式无效。")
 
     symmetry = 1 if settings.symmetry_number is None else settings.symmetry_number
@@ -257,7 +265,7 @@ def _vibration_modes(
             raise ValueError("振动频率必须为有限数值。")
         freq_input = float(raw_frequency)
         magnitude = abs(freq_input)
-        if magnitude < 1e-3:
+        if magnitude < max(1e-3,settings.minimum_frequency):
             continue
         index = mode["mode"]
         imaginary = freq_input < 0.0 or mode.get("imaginary", False)
@@ -285,7 +293,7 @@ def _vibration_modes(
             rotor_weight = (cutoff / scale)**4
             weight_sum = harmonic_weight + rotor_weight
             log_moment = log(_ROTOR_MOMENT_WAVENUMBER) - log(
-                freq_used + _ROTOR_MOMENT_WAVENUMBER / _GRIMME_B_AV
+                freq_used + _ROTOR_MOMENT_WAVENUMBER / (settings.rotor_moment or _GRIMME_B_AV)
             )
             log_rotor_q = 0.5 * (log(8 * pi**3 * _BOLTZMANN / _PLANCK**2)
                                  + log_moment + log(settings.temperature))
@@ -324,7 +332,11 @@ def compute_thermo(
     s_elec = _R * log(settings.spin_multiplicity)
     u_trans = 1.5 * rt_eh
     u_rot = rot_degrees_over_two * rt_eh
-    modes = _vibration_modes(frequencies, settings, rt_eh)
+    model = settings
+    if settings.lowfreq == "molecular":
+        inertia = sum(moments) / 3 * _AMU_KG * 1.0e-20
+        model = replace(settings, lowfreq="grimme", rotor_moment=inertia or None)
+    modes = _vibration_modes(frequencies, model, rt_eh)
     zpe = fsum(mode.zpe_eh for mode in modes)
     u_vib = fsum(mode.u_eh for mode in modes)
     s_vib = fsum(mode.s_j_mol_k for mode in modes)
@@ -362,3 +374,51 @@ def scan_temperatures(
                        electronic_energy_eh, masses)
         for temperature in temperatures
     ]
+
+
+def recompute_reference(source, reference, temperature, cutoff, *, quasi=False, scale=1.0):
+    """Rebuild the partition functions at one temperature, never add to printed G."""
+    atoms = source.get("low_geometry") or source.get("geometry") or []
+    freqs = source.get("frequencies") or []
+    if (
+        not atoms
+        or len(freqs) != 3 * len(atoms)
+        or not reference.get("pressure_atm")
+        or not source.get("multiplicity")
+        or not reference.get("symmetry_number")
+        or (not quasi and reference.get("qrrho") is None)
+    ):
+        return None
+    energy = (
+        source.get("e_high_eh") if "low_geometry" in source else reference.get("electronic_energy_eh")
+    )
+    if energy is None:
+        return None
+    symbols = [a["symbol"] for a in atoms]
+    coords = [[a[k] for k in "xyz"] for a in atoms]
+    masses = source.get("masses") or source.get("atomic_masses")
+    original = reference.get("qrrho") is True
+    rotor = None
+    if original and not quasi:
+        _, moments = _mass_and_moments(symbols, coords, masses)
+        rotor = sum(moments) / 3 * _AMU_KG * 1.0e-20
+        if rotor <= 0 or reference.get("qrrho_reference_cm") is None:
+            return None
+        cutoff = reference["qrrho_reference_cm"]
+    settings = ThermoSettings(
+        temperature=temperature,
+        pressure_atm=reference["pressure_atm"],
+        symmetry_number=reference["symmetry_number"],
+        spin_multiplicity=source["multiplicity"],
+        freq_scale=scale,
+        lowfreq="grimme" if original or quasi else "harmonic",
+        lowfreq_cutoff=cutoff,
+        rotor_moment=rotor,
+        minimum_frequency=reference.get("cutoff_cm") or 0.0,
+    )
+    result = compute_thermo(symbols, coords, freqs, settings, energy, masses=masses)
+    return {
+        "g": result.totals["G"],
+        "h": result.totals["H"],
+        "s": result.s_trans + result.s_rot + result.s_vib + result.s_elec,
+    }

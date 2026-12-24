@@ -122,13 +122,16 @@ class MethodPopup(QFrame):
         body.addLayout(top)
         grid = QGridLayout()
         grid.setSpacing(4)
+        for col in range(4):
+            grid.setColumnStretch(col, 1)
         self.cats = {}
         for i,key in enumerate(catalog.CATEGORIES):
             b = QPushButton()
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             b.setCheckable(True)
             b.clicked.connect(lambda _, k=key:self.select_category(k))
             self.cats[key]=b
-            grid.addWidget(b, i//4, 3 if i==6 else i%4, 1, 2 if i==5 else 1)
+            grid.addWidget(b, i//4, i%4)
         body.addLayout(grid)
         filters = QHBoxLayout()
         self.filters = {}

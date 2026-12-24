@@ -735,3 +735,26 @@ def basis_covers(basis: str, symbols) -> tuple[bool, list[str]]:
         if cap not in covered and cap not in missing:
             missing.append(cap)
     return (not missing), missing
+
+
+def version_message(terms, current, required):
+    """The target is a file setting. Never change it without a deliberate choice."""
+    from core.i18n import tr
+
+    if isinstance(terms, str):
+        terms = [terms]
+    terms = list(dict.fromkeys(terms))
+    names = "、".join(terms)
+    if len(terms) > 1:
+        return tr(
+            "ORCA {current} 不支持以下关键词：{terms}。改用 ORCA {required}？",
+            current=current,
+            terms=", ".join(terms),
+            required=required,
+        )
+    return tr(
+        "ORCA {current} 不支持“{term}”。改用 ORCA {required}？",
+        current=current,
+        term=names,
+        required=required,
+    )

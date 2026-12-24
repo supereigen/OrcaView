@@ -40,11 +40,14 @@ _JET_ANCHORS = np.array([
 
 # ESP 静电势鲜明红-白-蓝色带（负电势鲜红 → 0 近白 → 正电势鲜蓝，通透玻璃表面高对比度）
 _ESP_RWB_ANCHORS = np.array([
-    (0.920, 0.120, 0.150),   # 鲜红（强负电势 / 富电子）
-    (0.985, 0.606, 0.606),   # 柔珊瑚红
-    (1.000, 1.000, 1.000),   # 纯净近白（中性 0）
-    (0.615, 0.709, 0.990),   # 柔矢车菊蓝
-    (0.120, 0.250, 0.940),   # 鲜钴蓝（强正电势 / 缺电子）
+    # Hold a bright primary channel at both ends and distinguish weak
+    # potentials before the colour is mixed with a white background.
+    (.904, .018, .053), (.969, .040, .071), (1., .095, .115),
+    (1., .186, .191), (1., .303, .282), (1., .462, .421),
+    (1., .645, .604), (1., .829, .806), (1., 1., 1.),
+    (.796, .871, 1.), (.583, .738, 1.), (.379, .587, 1.),
+    (.203, .431, 1.), (.107, .298, 1.), (.056, .195, 1.),
+    (.046, .122, .979), (.042, .081, .897),
 ], dtype=np.float64)
 
 
@@ -74,15 +77,22 @@ def _build_turbo_lut(n: int = 256) -> np.ndarray:
 
 RDBU = _interp(_RDBU_ANCHORS, 256)
 RDBU_LEGACY = _interp(_RDBU_LEGACY_ANCHORS, 256)
-ESP_RWB = _interp(_ESP_RWB_ANCHORS, 256)
+ESP_RWB = _interp(_ESP_RWB_ANCHORS, 257)
 JET = _interp(_JET_ANCHORS, 256)
 TURBO = _build_turbo_lut(256)
 # ESP 专用彩虹色带（红=负电势/富电子 → 绿=中性 → 蓝=正电势/缺电子）
-TURBO_ESP = TURBO[::-1].copy()
+TURBO_ESP = TURBO[::-1].copy()  # legacy 256-entry array exposed by viewport3d
+# A separate, high-key rainbow for signed potentials. Avoid the dark
+# brown/purple tips of Turbo; other scalar fields keep their original LUT.
+ESP_RAINBOW = _interp(np.array([
+    [.955,.032,.059], [1.,.325,.041], [1.,.72,.032], [.813,.933,.092],
+    [.123,.856,.36], [.032,.856,.784], [.027,.703,.998],
+    [.055,.398,1.], [.05,.126,.948],
+]), 257)
 
 ESP_COLORMAPS: dict[str, tuple[str, np.ndarray]] = {
     "bwr": (tr("红白蓝", _lang="zh_CN"), ESP_RWB),
-    "turbo": (tr("彩虹渐变", _lang="zh_CN"), TURBO_ESP),
+    "turbo": (tr("彩虹渐变", _lang="zh_CN"), ESP_RAINBOW),
     "rdbu": (tr("经典红蓝", _lang="zh_CN"), RDBU_LEGACY),
     "rgyb": (tr("红灰蓝", _lang="zh_CN"), _interp(np.array([[.87,.1,.12],[.74,.75,.77],[.1,.27,.93]]), 257)),
     "rwg": (tr("红白绿", _lang="zh_CN"), _interp(np.array([[.83,.08,.15],[1.,1.,1.],[0.,.59,.36]]), 257)),

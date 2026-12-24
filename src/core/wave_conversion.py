@@ -79,7 +79,7 @@ def validate(file, fmt, progress=None, *, generated=True):
         if b"$coord" not in head or b"$end" not in tail or b"$basis" not in head and not _has_basis(file):
             raise Failure("invalid")
         return None
-    if b"[molden format]" not in head:
+    if b"[molden format]" not in head and head[:2] not in (b"\xff\xfe",b"\xfe\xff"):
         raise Failure("invalid")
     try:
         parsed = parse_molden(file, progress=progress)
@@ -91,9 +91,8 @@ def validate(file, fmt, progress=None, *, generated=True):
         if generated:
             if not parsed.complete or not parsed.dense:
                 raise Failure("invalid")
-            last = tail.splitlines()[-1].split()
-            if len(last) != 2 or int(last[0]) != parsed.nbf or not math.isfinite(float(last[1].replace(b"d", b"e"))):
-                raise Failure("invalid")
+            # The shared parser already verified the full AO permutation for
+            # each dense orbital. [Nval] or [Pseudo] may legally follow [MO].
         return parsed
     except UnsupportedShell:
         raise Failure("unsupported") from None
@@ -213,6 +212,9 @@ def convert(req, report=lambda *args: None, *, root=None):
                     if not result.cached and target != source:
                         target.unlink(missing_ok=True)
                 raise
+            if result.parsed is not None and not req.existing:
+                from .gaussian_basis import record_conversion
+                record_conversion(result.parsed, tool.mode)
             if not result.cached and target != source:
                 _remember(root, key, target)
                 if tool.mode == "ssh":

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 from PySide6.QtCore import QSize
-from PySide6.QtWidgets import QFileDialog, QMenu
+from PySide6.QtWidgets import QMenu
 
 from app import test_release113 as harness
 from core import i18n
@@ -17,6 +17,38 @@ class InteractionTests(unittest.TestCase):
     setUp = harness.Release113.setUp
     wait = harness.Release113.wait
     window = harness.Release113.window
+
+    def test_molden_confirmation_is_shared_and_invalidates_grids(self):
+        from core.gaussian_basis import inspect_basis
+        from core.molden import parse_molden
+        from core.test_molden import ambiguous
+        from modules.orbital_viewer.viewer import OrbitalPanel
+        from modules.surface_viewer import build_widget
+        file = self.root/"ambiguous.molden"
+        file.write_text(ambiguous())
+        mol = parse_molden(file)
+        panel = OrbitalPanel(str(file),molden=mol)
+        self.addCleanup(panel.close)
+        panel.show()
+        surface = build_widget()
+        self.addCleanup(surface.close)
+        surface.combo_kind.setCurrentIndex(surface.combo_kind.findData("esp"))
+        surface.fields.configure({},0,None,molden=str(file),origin="manual")
+        surface.show()
+        self.app.processEvents()
+        self.assertTrue(panel._basis_blocked)
+        self.assertFalse(panel.btn_export.isEnabled())
+        self.assertFalse(panel._render_busy)
+        self.assertTrue(surface.fields.basis_choice.isVisible())
+        first,second = panel.basis_choice,surface.fields.basis_choice
+        first.activated.emit(first.findData("orca"))
+        self.wait(lambda: second.currentData()=="orca" and not panel._render_busy)
+        self.assertTrue(panel.btn_export.isEnabled())
+        old = panel._disk_cache._sig
+        second.activated.emit(second.findData("standard"))
+        self.wait(lambda: first.currentData()=="standard" and not panel._render_busy)
+        self.assertNotEqual(panel._disk_cache._sig, old)
+        self.assertEqual(inspect_basis(parse_molden(file)).require().convention,"standard")
 
     @unittest.skipUnless(os.name == "nt", "Windows CPU renderer")
     def test_export_options_are_localized_and_pick_the_supported_renderer(self):
@@ -71,8 +103,14 @@ class InteractionTests(unittest.TestCase):
         first = win._editor_vc
 
         def press(widget, key):
-            widget.setFocus()
+            # Window shortcuts apply only to the active native window. A
+            # transient tool can change focus during the previous event turn.
             self.app.processEvents()
+            if not win.isActiveWindow():
+                win.activateWindow()
+                self.assertTrue(QTest.qWaitForWindowActive(win, 3000))
+            widget.setFocus()
+            self.assertTrue(win.isActiveWindow())
             QTest.keyClick(widget, key, Qt.ControlModifier)
             self.app.processEvents()
 
@@ -183,8 +221,13 @@ class InteractionTests(unittest.TestCase):
             self.assertTrue(make_input.call_args.kwargs["vibration_geometry"])
             np.testing.assert_allclose(make_input.call_args.args[1], base)
         out = self.root / "displaced.xyz"
-        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(out), "XYZ")):
+        from app.save_preview import SaveChoice
+        with patch("app.save_preview.choose",return_value=SaveChoice(out,"")) as picker:
             panel.btn_save.click()
+        draft = picker.call_args.args[2]
+        from modules.structure_viewer.io import read_orca_inp
+        preview = read_orca_inp(draft)
+        np.testing.assert_allclose([a.position for a in preview.atoms],base,atol=1.e-6)
         stored = np.loadtxt(out, skiprows=2, usecols=(1,2,3))
         np.testing.assert_allclose(stored, base, atol=1.e-6)
         panel.btn_reset.click()
@@ -207,8 +250,14 @@ class InteractionTests(unittest.TestCase):
         fields = panel.fields
         panel.combo_q.setCurrentIndex(0)
         self.assertIsNone(fields.result)
-        fields.retry.click()
-        self.wait(lambda: fields.result is not None)
+        self.addCleanup(i18n.set_language, i18n.get_language(), persist=False)
+        i18n.set_language("en_US", persist=False)
+        messages = []
+        with patch.object(canvas, "surface_status_changed", messages.append):
+            fields.retry.click()
+            self.wait(lambda: fields.result is not None)
+        progress = next(s for s in messages if "Computing the electrostatic potential" in s)
+        self.assertNotRegex(progress, r"[\u4e00-\u9fff]")
         previous = fields.result
         scale = previous["scale"]
         self.assertTrue(scale.minimum < scale.low < 0 < scale.high < scale.maximum)

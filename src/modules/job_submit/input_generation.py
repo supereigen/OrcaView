@@ -1,27 +1,32 @@
 """Validate settings and assemble input parameters."""
 from __future__ import annotations
 
-from .builder import n_electrons, parity_ok
 from core.i18n import tr
 from modules.job_submit.form_rules import TASK_KEYWORDS, _BAD_COMBO_QSS, _BAD_SPIN_QSS, _FREQ_TASKS, _NEB_TASKS, _OPT_TASKS, _TD_TASKS, _TS_TASKS
 
 
 class InputGenerationMixin:
     def _validate_charge_mult(self) -> bool:
-        ok = parity_ok(
-            self.structure["symbols"],
+        from .builder import possible_spin
+
+        ne, ok = possible_spin(
+            self.structure.get("xyz_labels") or self.structure["symbols"],
             self.charge_spin.value(),
             self.mult_spin.value(),
+            str(self.basis_combo.currentData() or ""),
+            self._custom_basis,
         )
         if ok:
             self.charge_spin.setStyleSheet("")
             self.mult_spin.setStyleSheet("")
             self.err_label.setText("")
         else:
-            ne = n_electrons(self.structure["symbols"], self.charge_spin.value())
             self.charge_spin.setStyleSheet(_BAD_SPIN_QSS)
             self.mult_spin.setStyleSheet(_BAD_SPIN_QSS)
             self.err_label.setText(
+                tr("电子数不能为负，请检查净电荷。") if ne < 0 else
+                tr("{n} 个电子的多重度不能超过 {m}。", n=ne, m=ne + 1)
+                if self.mult_spin.value() > ne + 1 else
                 tr("{n} 个电子需使用奇数多重度。", n=ne)
                 if ne % 2 == 0 else tr("{n} 个电子需使用偶数多重度。", n=ne)
             )
@@ -73,7 +78,10 @@ class InputGenerationMixin:
         irc_adv = (task_key == "irc") and adv_task
         neb_adv = is_neb and adv_task
         has_solv = bool(self.solvent_model_combo.currentData())
+        active = self._jobs[self._active_job_idx] if 0 <= self._active_job_idx < len(self._jobs) else {}
+        imported = {k:active[k] for k in ("tddft_block","tddft_extra") if active.get(k)}
         return {
+            **imported,
             "task": task_key,
             "task_keyword": TASK_KEYWORDS.get(task_key, ""),
             "nroots": self.nroots_spin.value(),

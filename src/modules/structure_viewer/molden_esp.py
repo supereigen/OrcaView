@@ -13,6 +13,7 @@ from core import esp, wave
 from core.cancellation import checkpoint
 from core.i18n import tr
 from core.molden import parse_molden
+from core.gaussian_basis import BASIS_VERSION, choice_stamp, inspect_basis
 from .esp_centers import resolve
 from vendor.orcaview.esp_surface import density_surface, potential
 from vendor.orcaview.gaussian_field import GaussianField, accelerated
@@ -30,6 +31,8 @@ class Calculation:
     output: tuple = ()
     output_digest: bytes = b""
     center_source: str = ""
+    basis_key: str = ""
+    selection: tuple = ()
 
     @property
     def fingerprints(self):
@@ -37,7 +40,8 @@ class Calculation:
 
     def verify(self):
         from .esp_field import stamp
-        if (_stamp(self.path) != self.revision or digest(self.path) != self.fingerprint
+        if (self.selection and self.selection != choice_stamp(self.path)
+                or _stamp(self.path) != self.revision or digest(self.path) != self.fingerprint
                 or self.output and (stamp(self.output[0]) != self.output
                                     or digest(self.output[0]) != self.output_digest)):
             raise ValueError(wave.message("changed"))
@@ -66,7 +70,7 @@ def inspect_input(path, symbols, xyz, request, checked=None, *, progress=None):
         raise ValueError(wave.message("changed"))
     scanned = _phase(progress, 2, 12, tr("正在读取波函数…"))
     fingerprint = digest(path, (lambda t: scanned(.2*t)) if scanned else None)
-    key = (str(Path(path).resolve()), revision, fingerprint)
+    key = (BASIS_VERSION, str(Path(path).resolve()), revision, fingerprint)
     inputs = cache.get(("wave", key))
     if inputs is None:
         m = parse_molden(path, field_mode=True, progress=(
@@ -130,18 +134,21 @@ def inspect_input(path, symbols, xyz, request, checked=None, *, progress=None):
         raise ValueError(tr("净电荷与任务记录不符。"))
     if checked:
         checked()
-    field_key = ("model", key, accelerated(), centers.charges, centers.xyz.tobytes())
+    basis = inspect_basis(m, centers.xyz / esp.BOHR).require()
+    selection = choice_stamp(path)
+    field_key = ("model", key, basis.fingerprint, accelerated(), centers.charges,
+                 centers.xyz.tobytes(), centers.fingerprint)
     field = cache.get(field_key)
     if field is None:
         # The native representation has already contracted the density matrix
         # into Gaussian products. Retaining a second dense matrix wastes RAM.
         prepare = _phase(progress, 14, 27, tr("正在构建电子密度矩阵…"))
         field = GaussianField(m, centers.xyz/esp.BOHR, centers.charges, progress=prepare)
-        if _stamp(path)!=revision:
+        if _stamp(path)!=revision or choice_stamp(path) != selection:
             raise ValueError(wave.message("changed"))
         cache.put(field_key, field, field.nbytes)
     return Calculation(str(path), revision, round(q), electrons, field, fingerprint,
-                       centers.revision, centers.fingerprint, centers.source)
+                       centers.revision, centers.fingerprint, centers.source, basis.fingerprint, selection)
 
 
 def _outer_density(data, grid, level, field, symbols):
@@ -191,7 +198,7 @@ def build(symbols, xyz, quality, request, *, checked=None, refresh=False, progre
     calc = inspect_input(request.molden, symbols, xyz, request, checked, progress=progress)
     tier = esp.TIERS[quality]
     xyz = calc.field.centers * esp.BOHR
-    base = (calc.fingerprint, accelerated(), tuple(symbols), xyz.tobytes(),
+    base = (calc.fingerprint, calc.basis_key, calc.output_digest, accelerated(), tuple(symbols), xyz.tobytes(),
             calc.field.charges.tobytes(), quality)
     for attempt, padding in enumerate((3.3, 5.0, 8.0)):
         grid = make_grid(xyz, padding=padding, min_step=tier["min_step"], max_points=tier["max_points"])
@@ -235,7 +242,7 @@ def build(symbols, xyz, quality, request, *, checked=None, refresh=False, progre
         progress(96, tr("正在核对并着色…"))
     calc.verify()
     result.update(
-        role="molden", esp_source="Molden", request=request, net=calc.net,
+        role="molden", esp_source="Molden", basis_key=calc.basis_key, selection=calc.selection, request=request, net=calc.net,
         real_density=True, tool_version="", molden_calc=calc, field=None, quantum=None,
         point_charges=None, symbols=list(symbols), coords=xyz.copy(), source=calc.path,
         revisions=(stamp(calc.path),) + ((calc.output,) if calc.output else ()),

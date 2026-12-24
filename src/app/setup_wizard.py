@@ -34,31 +34,35 @@ from app.splash import (
 from app import theme
 from app.theme import app_icon
 from core import get_version, settings, ui_tokens as T
-from core.i18n import tr
+from core.i18n import attach_retranslator, get_language, set_language, tr
 from core.tasks import run_in_background
 from shiboken6 import isValid
 
 __version__ = get_version()
 
 # 支持关联的全部文件扩展名（后缀, 简体描述, 默认是否勾选）
-SUPPORTED_FILE_ASSOCS: tuple[tuple[str, str, bool], ...] = (
-    (".out", tr("ORCA 计算输出文件"), True),
-    (".inp", tr("ORCA 计算输入文件"), True),
-    (".xyz", tr("XYZ 分子坐标与轨迹"), True),
-    (".molden", tr("Molden 分子轨道文件"), True),
-    (".cube", tr("Cube 电子密度 / ESP 格点"), True),
-    (".gbw", tr("ORCA 波函数二进制文件"), True),
-    (".hess", tr("ORCA 解析 Hessian 频率文件"), True),
-    (".com", tr("量子化学输入文件"), True),
-    (".log", tr("量子化学计算输出日志"), True),
-    (".trj", tr("分子动力学 / 优化轨迹"), True),
-    (".opt", tr("几何优化轨迹文件"), True),
-    (".engrad", tr("能量与梯度文件"), True),
-    (".cif", tr("CIF 晶体结构文件"), True),
-    (".mol", tr("MDL Mol 结构文件"), True),
-    (".sdf", tr("SDF 多分子结构文件"), True),
-    (".pdb", tr("PDB 生物大分子结构"), False),
-)
+def _file_associations():
+    return (
+        (".out", tr("ORCA 计算输出文件"), True),
+        (".inp", tr("ORCA 计算输入文件"), True),
+        (".xyz", tr("XYZ 分子坐标与轨迹"), True),
+        (".molden", tr("Molden 分子轨道文件"), True),
+        (".cube", tr("Cube 电子密度 / ESP 格点"), True),
+        (".gbw", tr("ORCA 波函数二进制文件"), True),
+        (".hess", tr("ORCA 解析 Hessian 频率文件"), True),
+        (".com", tr("量子化学输入文件"), True),
+        (".log", tr("量子化学计算输出日志"), True),
+        (".trj", tr("分子动力学 / 优化轨迹"), True),
+        (".opt", tr("几何优化轨迹文件"), True),
+        (".engrad", tr("能量与梯度文件"), True),
+        (".cif", tr("CIF 晶体结构文件"), True),
+        (".mol", tr("MDL Mol 结构文件"), True),
+        (".sdf", tr("SDF 多分子结构文件"), True),
+        (".pdb", tr("PDB 生物大分子结构"), False),
+    )
+
+
+SUPPORTED_FILE_ASSOCS = _file_associations()
 
 _PROG_ID = "ORCAView.Document"
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -83,18 +87,46 @@ def detect_wsl_orca_installation() -> str:
     return wsl_dir
 
 
+def _agreement_text():
+    if get_language() != "en_US":
+        return LEGAL_AGREEMENT_TEXT
+    return f"""I. Free and open-source software
+1. OrcaView is a free, noncommercial, open-source desktop project jointly founded and maintained by quantum chemistry enthusiasts Mengyang Han (@WilliamWhite080808, Tsinghua University) and Haozong Guan (@supereigen, Guizhou University). The source is available at {REPO_URL}.
+2. The source and binaries are available under the MIT License. Individuals, universities, research institutions and businesses may download, install, use, study and develop the software without license or subscription fees, subject to the MIT License and third-party component licenses. Institutional names identify the authors only and imply no institutional position or endorsement.
+
+II. Independence from ORCA
+1. OrcaView is an independent third-party visualization and analysis tool. It has no affiliation, agency, authorization, sponsorship, joint development, commercial partnership or official endorsement involving FACCTs GmbH, the Max Planck Institute for Coal Research (MPI-KOFO) or the ORCA development team.
+2. References to ORCA and related file formats describe compatible quantum chemistry input and output formats. All trademarks, copyrights and other intellectual property belong to their respective owners.
+3. OrcaView does not include, bundle or distribute ORCA executables (orca, orca_2mkl, orca_plot and others), libraries, proprietary basis data or other restricted ORCA files. To run calculations or convert wavefunctions, users must register and obtain ORCA through its official channels and comply with the ORCA end user license agreement.
+
+III. Scientific accuracy and limitation of liability
+1. The software and all visualization, modeling, spectrum fitting, orbital, electrostatic surface and thermochemical results are provided as is, without any express or implied warranty, including merchantability, fitness for a particular purpose or freedom from defects.
+2. Quantum chemistry and scientific publication require high numerical accuracy. Independently verify all research data, figures, coordinates and thermochemical quantities against original outputs and authoritative computational software before use or presentation.
+3. To the fullest extent permitted by applicable law, developers and contributors assume no liability in contract, tort (including negligence) or otherwise for any direct, indirect, incidental, special or consequential losses from use or inability to use this software, including data loss, interrupted calculations, equipment failures and academic or commercial losses.
+
+IV. Intellectual property, privacy and rights concerns
+1. This local desktop tool does not independently collect, upload or transmit molecular structures, calculation results or personal information to third parties.
+2. Third-party open-source libraries retain their respective licenses. The installation includes THIRD_PARTY_NOTICES.md and the licenses directory.
+3. If any name, icon, code, documentation or other content raises copyright, trademark, patent, other rights or compliance concerns, contact us by email or through GitHub Issues with supporting documentation. Once verified, affected material will be promptly removed, replaced or corrected.
+
+Contact the developers
+Mengyang Han (@WilliamWhite080808) — {EMAIL_HAN}
+Haozong Guan (@supereigen) — {EMAIL_GUAN}
+GitHub Issues — {REPO_URL}/issues"""
+
+
 def _format_legal_agreement_html() -> str:
     """将法律免责声明与开源许可条款排版为清晰易读的段落富文本。"""
     import html as _html
     blocks: list[str] = []
-    for raw_line in LEGAL_AGREEMENT_TEXT.splitlines():
+    for raw_line in _agreement_text().splitlines():
         s = raw_line.strip()
         if not s or set(s) <= {"="}:
             continue
         esc = _html.escape(s)
-        if s.startswith(tr("OrcaView 开源软件许可")):
+        if s == LEGAL_AGREEMENT_TEXT.splitlines()[0]:
             continue
-        if s[:2] in (tr("一、"), tr("二、"), tr("三、"), tr("四、")) or s.startswith(tr("联系开发者")):
+        if s.startswith(("I. ","II. ","III. ","IV. ","Contact the developers")) or s.startswith((tr("一、"), tr("二、"), tr("三、"), tr("四、"),tr("联系开发者"))):
             blocks.append(
                 f"<p style='margin:10px 0 4px 0; font-size:13px; font-weight:700; color:{T.TEXT};'>{esc}</p>"
             )
@@ -460,8 +492,9 @@ class SetupWizard(QtWidgets.QDialog):
 
         self.setWindowTitle(tr("OrcaView 安装向导 v{ver}").format(ver=__version__))
         self.setWindowIcon(app_icon())
-        self.resize(820, 690)
-        self.setMinimumSize(760, 640)
+        space=self.screen().availableGeometry()
+        self.resize(min(880,space.width()-40),min(704,space.height()-64))
+        self.setMinimumSize(620,430)
         app_inst = QtWidgets.QApplication.instance()
         if app_inst is not None:
             try:
@@ -477,15 +510,41 @@ class SetupWizard(QtWidgets.QDialog):
         root.addWidget(self._build_header())
 
         self.stack = QtWidgets.QStackedWidget(self)
-        self.stack.addWidget(self._build_page_agreement())
-        self.stack.addWidget(self._build_page_install_dir())
-        self.stack.addWidget(self._build_page_orca_dir())
-        self.stack.addWidget(self._build_page_file_assoc())
-        self.stack.addWidget(self._build_page_progress())
+        for page in (
+            self._build_page_agreement(),
+            self._build_page_install_dir(),
+            self._build_page_orca_dir(),
+            self._build_page_file_assoc(),
+            self._build_page_progress(),
+        ):
+            scroll = QtWidgets.QScrollArea(self.stack)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+            scroll.setWidget(page)
+            self.stack.addWidget(scroll)
         root.addWidget(self.stack, 1)
 
         root.addWidget(self._build_footer())
         self._go_to(0)
+        attach_retranslator(self)
+
+    def on_language_changed(self):
+        self.setWindowTitle(tr("OrcaView 安装向导 v{ver}", ver=__version__))
+        self._license_label.setText(self._license_caption())
+        self.lbl_hdr_sub.setText(
+            tr("版本 v{ver} · 独立开源量子化学可视化与建模分析软件", ver=__version__)
+        )
+        for ext, label, _ in _file_associations():
+            self._assoc_checks[ext].setText(f"{ext}   —   {tr(label)}")
+        self._update_assoc_count_label()
+        if self.stack.currentIndex() == 0:
+            read = self._scrolled_to_bottom
+            self.txt_legal.setHtml(_format_legal_agreement_html())
+            if read:
+                self.txt_legal.verticalScrollBar().setValue(
+                    self.txt_legal.verticalScrollBar().maximum()
+                )
+            self._sync_agreement_gate()
 
     @staticmethod
     def _build_qss() -> str:
@@ -615,6 +674,7 @@ class SetupWizard(QtWidgets.QDialog):
         )
         self.lbl_hdr_sub.setStyleSheet(f"font-size: 12px; color: {T.TEXT_2};")
         text_col.addWidget(self.lbl_hdr_title)
+        self.lbl_hdr_sub.setWordWrap(True)
         text_col.addWidget(self.lbl_hdr_sub)
         lay.addLayout(text_col, 1)
 
@@ -633,7 +693,16 @@ class SetupWizard(QtWidgets.QDialog):
             lb.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             self._step_pills.append(lb)
             pill_row.addWidget(lb)
-        lay.addLayout(pill_row)
+        text_col.addLayout(pill_row)
+        self.language = QtWidgets.QComboBox(hdr)
+        self.language.addItem("简体中文", "zh_CN")
+        self.language.addItem("English", "en_US")
+        self.language.setProperty("literalText", True)
+        self.language.setCurrentIndex(max(0, self.language.findData(get_language())))
+        self.language.currentIndexChanged.connect(
+            lambda i: set_language(self.language.itemData(i), persist=False) if i >= 0 else None
+        )
+        lay.addWidget(self.language)
         return hdr
 
     def _build_page_agreement(self) -> QtWidgets.QWidget:
@@ -658,13 +727,14 @@ class SetupWizard(QtWidgets.QDialog):
         top_meta.setSpacing(10)
         lbl_sec = QtWidgets.QLabel(tr("项目署名与开源许可"), dev_card)
         lbl_sec.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {T.TEXT};")
-        lbl_lic = QtWidgets.QLabel(
+        def license_caption():
+            return (
             f"<span style='color:{T.TEXT_MUTED};'>{tr('开源协议')}</span>&nbsp;&nbsp;{lic_name}"
             f"{sep_dot}"
             f"<span style='color:{T.TEXT_MUTED};'>{tr('源码仓库')}</span>&nbsp;&nbsp;"
-            f"<a href='{REPO_URL}' style='{a_style}'>{REPO_DISPLAY}</a>",
-            dev_card,
-        )
+            f"<a href='{REPO_URL}' style='{a_style}'>{REPO_DISPLAY}</a>")
+        self._license_caption = license_caption
+        self._license_label = lbl_lic = QtWidgets.QLabel(license_caption(),dev_card)
         lbl_lic.setOpenExternalLinks(True)
         lbl_lic.setStyleSheet(f"font-size: 12px; color: {T.TEXT};")
         top_meta.addWidget(lbl_sec)
@@ -717,6 +787,7 @@ class SetupWizard(QtWidgets.QDialog):
         self.txt_legal = QtWidgets.QTextEdit(page)
         self.txt_legal.setObjectName("legalBox")
         self.txt_legal.setReadOnly(True)
+        self.txt_legal.setMinimumHeight(115)
         self.txt_legal.setHtml(_format_legal_agreement_html())
         self.txt_legal.verticalScrollBar().valueChanged.connect(self._on_legal_scrolled)
         lay.addWidget(self.txt_legal, 1)
@@ -1032,7 +1103,7 @@ class SetupWizard(QtWidgets.QDialog):
         grid.setColumnStretch(1, 1)
 
         self._assoc_checks: dict[str, QtWidgets.QCheckBox] = {}
-        for idx, (ext, desc, default_on) in enumerate(SUPPORTED_FILE_ASSOCS):
+        for idx, (ext, desc, default_on) in enumerate(_file_associations()):
             item_box = QtWidgets.QFrame(inner)
             item_box.setObjectName("assocItem")
             ilay = QtWidgets.QHBoxLayout(item_box)
@@ -1270,6 +1341,7 @@ class SetupWizard(QtWidgets.QDialog):
     def _go_to(self, idx: int) -> None:
         self._probe_generation += 1
         self.stack.setCurrentIndex(idx)
+        self.language.setEnabled(idx==0)
         if idx == 2 and not getattr(self, "_probed_once", False):
             self._probed_once = True
             if not self.edit_orca_dir.text():
@@ -1349,6 +1421,7 @@ class SetupWizard(QtWidgets.QDialog):
     # ---------------------------------------------------------------- 后台安装执行
 
     def _start_install(self) -> None:
+        chosen_language = get_language()
         self._installing = True
         self._go_to(4)
         target_dir = Path(self.edit_install_dir.text().strip())
@@ -1380,7 +1453,7 @@ class SetupWizard(QtWidgets.QDialog):
                 installed_exe = target_dir / "ORCA-View.exe"
 
                 self._signals.progress.emit(78, tr("正在写入配置参数…"))
-                prefs = dict(default_nprocs=def_nprocs, default_maxcore_mb=def_maxcore,
+                prefs = dict(language=chosen_language,default_nprocs=def_nprocs, default_maxcore_mb=def_maxcore,
                              auto_molden=want_molden, auto_detect_file_changes=True,
                              auto_show_results_on_open=True, setup_completed_version=__version__)
                 if orca_dir:

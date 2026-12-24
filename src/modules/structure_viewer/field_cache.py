@@ -1,6 +1,7 @@
 """Bounded in-process reuse of immutable numerical inputs and computed arrays."""
 from collections import OrderedDict
 from hashlib import sha256
+import atexit
 from threading import RLock
 
 from core.cancellation import checkpoint
@@ -65,6 +66,8 @@ def surface_key(request, quality, symbols, coords, mapping, source):
                      request.molden, request.molden_stamp, request.density, request.field,
                      request.level, request.auto_level, request.formal, request.gpu)).encode())
     if request.mode == "molden":
+        from core.gaussian_basis import choice_stamp
+        key.update(repr(choice_stamp(request.molden)).encode())
         key.update(str(source or request.output).encode())
     if request.orbitals:
         key.update(np.asarray([(spin == "b", i, e, occ) for spin, i, e, occ in request.orbitals],
@@ -103,7 +106,7 @@ class SurfaceSession:
         arrays = {k: result[k] for k in ("vertices", "faces", "vertex_normals",
                   "esp_values", "weights", "point_charges", "coords")
                   if result.get(k) is not None}
-        metadata = {k: result.get(k) for k in ("grid", "net", "request", "source", "step",
+        metadata = {k: result.get(k) for k in ("grid", "net", "request", "source", "step", "basis_key", "selection",
                     "revisions", "symbols", "role", "esp_source", "tool_version",
                     "real_density", "backend", "density_level", "center_source", "nuclei", "inner_cores")}
         field = result.get("field")
@@ -124,7 +127,24 @@ class SurfaceSession:
             storage.close()
             raise
         with self._lock:
+            old = self._saved.get(key)
             self._saved[key] = (metadata, storage, RLock())
+        if old is not None:
+            self._close(old)
+
+    @staticmethod
+    def _close(entry):
+        _, storage, lock = entry
+        with lock:
+            storage.close()
+
+    def _discard(self, key, entry):
+        # A newer worker may already have replaced this key.
+        with self._lock:
+            if self._saved.get(key) is not entry:
+                return
+            del self._saved[key]
+        self._close(entry)
 
     def restore(self, key):
         import numpy as np
@@ -136,8 +156,14 @@ class SurfaceSession:
             return None
         metadata, storage, lock = entry
         try:
+            if metadata.get("selection"):
+                from core.gaussian_basis import choice_stamp
+                if metadata["selection"] != choice_stamp(metadata["source"]):
+                    self._discard(key, entry)
+                    return None
             for rev, fingerprint in zip(metadata["revisions"], metadata["fingerprints"]):
                 if stamp(rev[0]) != rev or digest(rev[0]) != fingerprint or stamp(rev[0]) != rev:
+                    self._discard(key, entry)
                     return None
             checkpoint()
             with lock:
@@ -146,6 +172,7 @@ class SurfaceSession:
                     arrays = {k: archive[k] for k in archive.files}
             checkpoint()
         except (OSError, ValueError, EOFError):
+            self._discard(key, entry)
             return None
         info = dict(metadata)
         field = info.get("field")
@@ -159,7 +186,11 @@ class SurfaceSession:
 
     def clear(self):
         with self._lock:
+            entries = list(self._saved.values())
             self._saved.clear()
+        for entry in entries:
+            self._close(entry)
 
 
 session = SurfaceSession()
+atexit.register(session.clear)

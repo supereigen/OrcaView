@@ -1,4 +1,4 @@
-// ORCA View — Native C++20 Isosurface, GTO Evaluation, EDT & Ambient Occlusion Engine (ov_iso.dll v1.0.5)
+// ORCA View — Native C++20 Isosurface, GTO Evaluation, EDT & Ambient Occlusion Engine (ov_iso.dll v1.0.6)
 // Zero third-party dependencies, statically linked CRT (/MT).
 // Algorithms:
 //   1. 8x8x8 spatial block min/max acceleration + single-pass dual-phase (+level / -level) Marching Cubes
@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -412,8 +413,46 @@ inline void compute_block_extrema(
 
 } // namespace
 
+// Return the number of distinct AO records. The lexical grammar is deliberately
+// narrower than strtod: no hexadecimal floats, locale commas, NaNs or infinities.
+// One block is one MO, so validation uses O(nbf) scratch, independent of indices.
+OV_ISO_EXPORT int ov_molden_vector(const char* p, size_t n, int nbf, double* out) noexcept {
+    if (!p || !out || nbf <= 0) return -1;
+    try {
+        const char* end = p + n;
+        std::vector<unsigned char> seen(static_cast<size_t>(nbf), 0);
+        int rows = 0;
+        auto blank = [](char c) { return c == ' ' || c == '\t'; };
+        while (p < end) {
+            while (p < end && (blank(*p) || *p == '\n' || *p == '\r')) ++p;
+            if (p == end) break;
+            unsigned id = 0;
+            auto index = std::from_chars(p, end, id);
+            if (index.ec != std::errc{} || id == 0 || id > static_cast<unsigned>(nbf)
+                || index.ptr == end || !blank(*index.ptr) || seen[id-1]) return -1;
+            seen[id-1] = 1;
+            p = index.ptr;
+            while (p < end && blank(*p)) ++p;
+            if (p == end) return -1;
+            if (*p == '+') {
+                ++p;
+                if (p == end || *p == '-') return -1;
+            }
+            double value;
+            auto parsed = std::from_chars(p, end, value, std::chars_format::general);
+            if (parsed.ec != std::errc{} || !std::isfinite(value)) return -1;
+            p = parsed.ptr;
+            while (p < end && blank(*p)) ++p;
+            if (p < end && *p != '\r' && *p != '\n') return -1;
+            out[id-1] = value;
+            ++rows;
+        }
+        return rows;
+    } catch (...) { return -1; }
+}
+
 OV_ISO_EXPORT int ov_iso_version(void) {
-    return 105;  // analytic density and electrostatic potential
+    return 106;  // quartic MO grids and analytic gradients
 }
 
 OV_ISO_EXPORT int ov_build_block_minmax(
@@ -779,7 +818,7 @@ struct PrecompShell {
     int gx0, gx1, gy0, gy1, gz0, gz1;
     int lx, ly, lz;
     int p0, np;
-    const float* poly;  // n_mos * 10
+    const float* poly;  // n_mos * stride
     std::vector<float> dx, dy, dz;
     std::vector<float> ex, ey, ez;
     std::vector<int> pz0, pz1;
@@ -796,7 +835,7 @@ int eval_mo_grid_core(
     const double* sh_center,
     const int32_t* sh_bbox,
     const int32_t* sh_prim_off,
-    const float* sh_poly10,     // length n_shells * n_mos * 10
+    const float* sh_poly,     // length n_shells * n_mos * stride
     const float* prim_alpha,
     const float* prim_cl,
     const int32_t* prim_bbox,
@@ -814,6 +853,7 @@ int eval_mo_grid_core(
         return 0;
     }
 
+    const int stride = std::find(sh_l, sh_l + n_shells, 4) == sh_l + n_shells ? 10 : 15;
     // Step 1: Precompute read-only 1D shell axis tables once (eliminates redundant std::exp across tiles)
     std::vector<PrecompShell> shells;
     shells.reserve(static_cast<size_t>(n_shells));
@@ -832,9 +872,9 @@ int eval_mo_grid_core(
         const int np = p1 - p0;
         if (np <= 0) continue;
 
-        const float* poly_s = sh_poly10 + static_cast<size_t>(s) * n_mos * 10;
+        const float* poly_s = sh_poly + static_cast<size_t>(s) * n_mos * stride;
         bool has_poly = false;
-        for (int idx_p = 0; idx_p < n_mos * 10; ++idx_p) {
+        for (int idx_p = 0; idx_p < n_mos * stride; ++idx_p) {
             if (poly_s[idx_p] != 0.0f) {
                 has_poly = true;
                 break;
@@ -1008,7 +1048,7 @@ int eval_mo_grid_core(
 
                         if (ps.l == 0) {
                             for (int m = 0; m < n_mos; ++m) {
-                                const float a0 = ps.poly[10 * m];
+                                const float a0 = ps.poly[stride * m];
                                 if (a0 == 0.0f) continue;
                                 float* dst = out_values + static_cast<size_t>(m) * total + col_off;
                                 for (int k = k_lo; k < k_hi; ++k) {
@@ -1017,7 +1057,7 @@ int eval_mo_grid_core(
                             }
                         } else if (ps.l == 1) {
                             for (int m = 0; m < n_mos; ++m) {
-                                const float* P = ps.poly + 10 * m;
+                                const float* P = ps.poly + stride * m;
                                 const float a0 = P[0] * x + P[1] * y;
                                 const float a1 = P[2];
                                 if (a0 == 0.0f && a1 == 0.0f) continue;
@@ -1029,7 +1069,7 @@ int eval_mo_grid_core(
                         } else if (ps.l == 2) {
                             const float xy = x * y;
                             for (int m = 0; m < n_mos; ++m) {
-                                const float* P = ps.poly + 10 * m;
+                                const float* P = ps.poly + stride * m;
                                 const float a0 = P[0] * x2 + P[1] * y2 + P[3] * xy;
                                 const float a1 = P[4] * x + P[5] * y;
                                 const float a2 = P[2];
@@ -1046,7 +1086,7 @@ int eval_mo_grid_core(
                             const float xy2 = x * y2;
                             const float xy = x * y;
                             for (int m = 0; m < n_mos; ++m) {
-                                const float* P = ps.poly + 10 * m;
+                                const float* P = ps.poly + stride * m;
                                 const float a0 = P[0] * x3 + P[1] * y3 + P[3] * x2y + P[5] * xy2;
                                 const float a1 = P[4] * x2 + P[6] * y2 + P[9] * xy;
                                 const float a2 = P[7] * x + P[8] * y;
@@ -1055,6 +1095,20 @@ int eval_mo_grid_core(
                                 for (int k = k_lo; k < k_hi; ++k) {
                                     const float z = dz_ptr[k];
                                     dst[k] += rad_row[k] * (a0 + z * (a1 + z * (a2 + z * a3)));
+                                }
+                            }
+                        } else if (ps.l == 4) {
+                            for (int m = 0; m < n_mos; ++m) {
+                                const float* P = ps.poly + stride * m;
+                                const float a0 = P[0]*x2*x2 + P[1]*y2*y2 + P[3]*x2*x*y
+                                               + P[5]*y2*y*x + P[9]*x2*y2;
+                                const float a1 = P[4]*x2*x + P[6]*y2*y + P[12]*x2*y + P[13]*y2*x;
+                                const float a2 = P[10]*x2 + P[11]*y2 + P[14]*x*y;
+                                const float a3 = P[7]*x + P[8]*y;
+                                float* dst = out_values + static_cast<size_t>(m) * total + col_off;
+                                for (int k = k_lo; k < k_hi; ++k) {
+                                    const float z = dz_ptr[k];
+                                    dst[k] += rad_row[k]*(a0 + z*(a1 + z*(a2 + z*(a3 + z*P[2]))));
                                 }
                             }
                         }
@@ -1092,7 +1146,7 @@ OV_ISO_EXPORT int ov_eval_mo_grid(
     const double* sh_center,
     const int32_t* sh_bbox,
     const int32_t* sh_prim_off,
-    const float* sh_poly10,
+    const float* sh_poly,
     const float* prim_alpha,
     const float* prim_cl,
     const int32_t* prim_bbox,
@@ -1101,7 +1155,7 @@ OV_ISO_EXPORT int ov_eval_mo_grid(
 ) {
     return eval_mo_grid_core(
         nx, ny, nz, ax_x, ax_y, ax_z, n_shells, /*n_mos=*/1,
-        sh_l, sh_center, sh_bbox, sh_prim_off, sh_poly10,
+        sh_l, sh_center, sh_bbox, sh_prim_off, sh_poly,
         prim_alpha, prim_cl, prim_bbox, n_threads, out_values
     );
 }
@@ -1117,7 +1171,7 @@ OV_ISO_EXPORT int ov_eval_mo_grid_batch(
     const double* sh_center,
     const int32_t* sh_bbox,
     const int32_t* sh_prim_off,
-    const float* sh_poly10,
+    const float* sh_poly,
     const float* prim_alpha,
     const float* prim_cl,
     const int32_t* prim_bbox,
@@ -1126,7 +1180,7 @@ OV_ISO_EXPORT int ov_eval_mo_grid_batch(
 ) {
     return eval_mo_grid_core(
         nx, ny, nz, ax_x, ax_y, ax_z, n_shells, n_mos,
-        sh_l, sh_center, sh_bbox, sh_prim_off, sh_poly10,
+        sh_l, sh_center, sh_bbox, sh_prim_off, sh_poly,
         prim_alpha, prim_cl, prim_bbox, n_threads, out_values
     );
 }
@@ -1140,7 +1194,7 @@ OV_ISO_EXPORT int ov_eval_mo_grad_points(
     const double* sh_center,
     const double* sh_rcut2,
     const int32_t* sh_prim_off,
-    const double* sh_poly10,
+    const double* sh_poly,
     const double* prim_alpha,
     const double* prim_cl,
     int n_threads,
@@ -1157,6 +1211,7 @@ OV_ISO_EXPORT int ov_eval_mo_grad_points(
         return 0;
     }
 
+    const int stride = std::find(sh_l, sh_l + n_shells, 4) == sh_l + n_shells ? 10 : 15;
     constexpr int kChunk = 256;
     const int n_chunks = (n_pts + kChunk - 1) / kChunk;
     std::atomic<int> next_chunk{0};
@@ -1197,7 +1252,7 @@ OV_ISO_EXPORT int ov_eval_mo_grad_points(
                     if (radial == 0.0 && radial_dr2 == 0.0) continue;
 
                     const int l_val = sh_l[s];
-                    const double* P = sh_poly10 + 10 * s;
+                    const double* P = sh_poly + stride * s;
                     if (l_val == 0) {
                         const double scale = 2.0 * P[0] * radial_dr2;
                         gx += scale * dx;
@@ -1237,6 +1292,25 @@ OV_ISO_EXPORT int ov_eval_mo_grad_points(
                         gx += radial * Ax + two_dr * dx;
                         gy += radial * Ay + two_dr * dy;
                         gz += radial * Az + two_dr * dz;
+                    } else if (l_val == 4) {
+                        // Quartic monomial order matches the Molden 15G Cartesian ordering.
+                        static constexpr int powers[][3] = {{4,0,0},{0,4,0},{0,0,4},
+                            {3,1,0},{3,0,1},{1,3,0},{0,3,1},{1,0,3},{0,1,3},
+                            {2,2,0},{2,0,2},{0,2,2},{2,1,1},{1,2,1},{1,1,2}};
+                        const double xp[] = {1., dx, dx*dx, dx*dx*dx, dx*dx*dx*dx};
+                        const double yp[] = {1., dy, dy*dy, dy*dy*dy, dy*dy*dy*dy};
+                        const double zp[] = {1., dz, dz*dz, dz*dz*dz, dz*dz*dz*dz};
+                        double A = 0., Ax = 0., Ay = 0., Az = 0.;
+                        for (int k = 0; k < 15; ++k) {
+                            const auto& [u,v,w] = powers[k];
+                            A += P[k]*xp[u]*yp[v]*zp[w];
+                            if (u) Ax += u*P[k]*xp[u-1]*yp[v]*zp[w];
+                            if (v) Ay += v*P[k]*xp[u]*yp[v-1]*zp[w];
+                            if (w) Az += w*P[k]*xp[u]*yp[v]*zp[w-1];
+                        }
+                        gx += radial*Ax + 2.*radial_dr2*A*dx;
+                        gy += radial*Ay + 2.*radial_dr2*A*dy;
+                        gz += radial*Az + 2.*radial_dr2*A*dz;
                     }
                 }
 

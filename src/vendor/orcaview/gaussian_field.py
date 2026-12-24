@@ -12,6 +12,7 @@ import numpy as np
 
 from core.cancellation import checkpoint
 from core.i18n import tr
+from core.gaussian_basis import inspect_basis
 from .iso_native import _load_dll
 
 _Check = ct.CFUNCTYPE(ct.c_int)
@@ -95,69 +96,13 @@ def _check(ok):
         raise ValueError(tr("无法分配静电势计算所需的内存，请减小体系或降低网格精度。"))
 
 
-def _df(l):
-    return math.prod(range(1, 2*l+1, 2))
-
-
-def _solid(l, m):
-    """Real solid harmonics without the Condon–Shortley phase, as polynomials."""
-    a = abs(m)
-    prev = {}
-    cur = {}
-    for j in range(a+1):
-        z = 1j**j * math.comb(a, j) * _df(a)
-        cur[a-j, j, 0] = z.imag if m < 0 else z.real
-    for k in range(a+1, l+1):
-        nxt = {}
-        for (x, y, z), v in cur.items():
-            nxt[x, y, z+1] = (2*k-1) * v / (k-a)
-        for powers, v in prev.items():
-            for axis in range(3):
-                key = tuple(e + 2*(axis == d) for d, e in enumerate(powers))
-                nxt[key] = nxt.get(key, 0) - (k+a-1) * v / (k-a)
-        prev, cur = cur, nxt
-    norm = math.sqrt((2 if a else 1)*math.factorial(l-a)/math.factorial(l+a)/_df(l))
-    return {k: v * norm for k, v in cur.items() if v}
-
-
-@lru_cache(maxsize=16)
-def _angular(l, spherical, orca):
-    if l <= 1 or not spherical:
-        order = (
-            ("",), ("x", "y", "z"), ("xx", "yy", "zz", "xy", "xz", "yz"),
-            ("xxx", "yyy", "zzz", "xyy", "xxy", "xxz", "xzz", "yzz", "yyz", "xyz"),
-        )
-        if l >= len(order):
-            raise ValueError(tr("暂不支持 {shell} 壳，请改用 Cube。", shell="15G"))
-        powers = [tuple(label.count(a) for a in "xyz") for label in order[l]]
-        return powers, np.diag([1/math.sqrt(math.prod(map(_df, pw))) for pw in powers])
-    order = [0] + [sign*m for m in range(1, l+1) for sign in (1, -1)]
-    polys = [_solid(l, m) for m in order]
-    powers = sorted(set().union(*polys))
-    transform = np.array([[poly.get(pw, 0) for pw in powers] for poly in polys])
-    if orca:
-        transform[5:] *= -1  # ORCA's real f and g components with |m| >= 3
-    return powers, transform
-
-
-def _contract(wave, progress=None):
-    orca = "orca" in wave.title.casefold()
+def _contract(wave, progress=None, *, centers=None):
+    basis = inspect_basis(wave, centers).require()
     shells, prim, powers, blocks = [], [], [], []
     off = 0
-    for sh in wave.shells:
+    for sh, pw, angular in basis.shells:
         checkpoint()
-        if not 0 <= sh.atom < len(wave.atoms) or not 0 <= sh.l <= 4:
-            raise ValueError(tr("基组壳数据不完整。"))
-        pw, angular = _angular(sh.l, sh.spherical, orca)
         coeff, exps = sh.coeffs, sh.exponents
-        if (not len(exps) or len(exps) != len(coeff) or not np.isfinite(coeff).all()
-                or not np.isfinite(exps).all() or exps.min() < 1e-10 or exps.max() > 1e15):
-            raise ValueError(tr("基组壳数据不完整。"))
-        if orca and sh.l == 4:
-            # orca_2mkl uses the x²yz primitive normalization in the g shell.
-            coeff = coeff * math.sqrt(3.)
-        elif not orca:
-            coeff = coeff * (2*exps/math.pi)**0.75 * (4*exps)**(sh.l/2)
         shells.append((sh.atom, sh.l, len(powers), len(pw), len(prim), len(exps)))
         blocks.append((off, len(powers), angular))
         powers.extend(pw)
@@ -198,7 +143,7 @@ class GaussianField:
         if (self.centers.shape != (len(wave.atoms), 3) or self.charges.shape != (len(wave.atoms),)
                 or not np.isfinite(self.centers).all() or not np.isfinite(self.charges).all()):
             raise ValueError(tr("无法核对 Molden 电子数或净电荷。"))
-        shells, d, prim, powers = _contract(wave, progress)
+        shells, d, prim, powers = _contract(wave, progress, centers=self.centers)
         total = ct.c_double()
         create, track, check = self.api.ov_field_new, _cancel, _check
         if progress and hasattr(self.api, "ov_field_new_progress"):

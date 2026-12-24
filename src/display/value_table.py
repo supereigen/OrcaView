@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
-from PySide6.QtWidgets import QTableView, QTableWidgetItem
+from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, Qt, Signal
+from PySide6.QtWidgets import QHeaderView, QTableView, QTableWidgetItem
 from core.i18n import attach_retranslator, tr
 
 
@@ -175,3 +175,54 @@ class ValueTable(QTableView):
 
     def sortItems(self, column, order=Qt.AscendingOrder):
         self.sortByColumn(column, order)
+
+
+class SpectrumTable(ValueTable):
+    """Fit the visible columns of a small optical results table to the drawer."""
+
+    def __init__(self, columns, parent=None):
+        from display.ui_kit import ValueColorDelegate
+
+        self._measured = {}
+        super().__init__(columns, parent)
+        self.setItemDelegate(ValueColorDelegate(self))
+        self.verticalHeader().hide()
+        self.setSelectionBehavior(QTableView.SelectRows)
+        self.setShowGrid(False)
+        self.setWordWrap(False)
+        self.setStyleSheet(
+            "QTableView::item { padding: 4px 3px; }"
+            "QHeaderView::section { padding: 6px 3px; }"
+        )
+        header = self.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.setStretchLastSection(False)
+        header.setSectionsClickable(False)
+        self.setHorizontalScrollMode(QTableView.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setMinimumWidth(0)
+        self.values.modelReset.connect(self._measured.clear)
+        self.values.dataChanged.connect(self._measured.clear)
+        self.values.headerDataChanged.connect(self._measured.clear)
+
+    def changeEvent(self, event):
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._measured.clear()
+        super().changeEvent(event)
+
+    def sizeHintForColumn(self, column):
+        # Measure at most 24 rows once per column. Distribute only surplus
+        # width and keep horizontal scrolling when the last column won't fit.
+        header = self.horizontalHeader()
+        widths = {}
+        for i in range(self.columnCount()):
+            if self.isColumnHidden(i):
+                continue
+            if i not in self._measured:
+                self._measured[i] = super().sizeHintForColumn(i)
+            widths[i] = max(header.sectionSizeHint(i), self._measured[i])
+        if column not in widths:
+            return super().sizeHintForColumn(column)
+        surplus = max(0, self.viewport().width() - sum(widths.values()))
+        share, rest = divmod(surplus, len(widths))
+        return widths[column] + share + (list(widths).index(column) < rest)

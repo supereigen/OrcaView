@@ -377,6 +377,25 @@ class ToolFirstRegressionTests(unittest.TestCase):
         self.assertEqual(editor.struct.bond_sites, [])
         self.assertEqual(editor.struct.n_atoms, 4)
 
+    def test_free_fragment_placement_clears_selection(self):
+        from . import ring_library
+        from .viewer import ViewerCanvas
+        editor = object.__new__(ViewerCanvas)
+        editor.np = np
+        editor.struct = Structure([])
+        editor._selected = []
+        editor._placement_fill = "hydrogens"
+        editor._active_ring_smi = "c1ccccc1"
+        editor._history, editor._future = [], []
+        for attr in ("_finish_gimbal_drag", "_live_end", "_sync", "_refresh_atom_groups",
+                     "_rebuild", "_notify_symmetry_geometry_changed", "_status", "_on_change", "_fit_camera"):
+            setattr(editor, attr, lambda *a, **kw: None)
+        editor._apply_ring_placement(ring_library.get_ready_structure("c1ccccc1"),
+                                     "benzene", np.zeros(3), None, None)
+        self.assertEqual(editor.struct.n_atoms, 12)
+        self.assertFalse(editor._selected)
+        self.assertEqual(len(editor._history), 1)
+
     def test_element_and_ring_placement_at_box_center(self):
         from . import ring_library
         from .viewer import ViewerCanvas
