@@ -13,9 +13,9 @@
 
 <a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
 &nbsp;
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-linux64-setup.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Linux-334155?style=for-the-badge&logo=linux&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-linux64-setup.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Linux-334155?style=for-the-badge&logo=linux&logoColor=white"></a>
 &nbsp;
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-android.apk"><img alt="Download for Android" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Android-16A34A?style=for-the-badge&logo=android&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-android.apk"><img alt="Download for Android" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Android-16A34A?style=for-the-badge&logo=android&logoColor=white"></a>
 <br>
 <a href="https://github.com/supereigen/OrcaView/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/supereigen/OrcaView?label=release&style=flat-square&color=2563EB"></a>
 <a href="https://github.com/supereigen/OrcaView/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/supereigen/OrcaView/ci.yml?branch=main&style=flat-square&label=CI"></a>
@@ -56,7 +56,7 @@
 </table>
 
 > [!NOTE]
-> **[OrcaView v1.1.5](https://github.com/supereigen/OrcaView/releases/tag/v1.1.5)** 是最新的 Windows 正式版。欢迎在 [Issues](https://github.com/supereigen/OrcaView/issues) 反馈问题或建议。
+> **[OrcaView v1.1.5](https://github.com/supereigen/OrcaView/releases/tag/v1.1.5)** 是最新的正式版（Windows、Linux 与 Android 全平台同步）。欢迎在 [Issues](https://github.com/supereigen/OrcaView/issues) 反馈问题或建议。
 
 ## 功能
 
@@ -122,16 +122,16 @@
 | :-- | :-- | :-: | :-- |
 | Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-win64-setup.exe) | 54.3 MiB | 安装向导，**推荐** |
 | Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-win64-portable.zip) | 50.0 MiB | 免安装，解压即用 |
-| Linux | [`linux64-setup.tar.gz`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-linux64-setup.tar.gz) | 69.0 MiB | x86_64，含三套原生加速库 |
-| Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.4/ORCA-View-v1.1.4-android.apk) | 11.3 MiB | Android 8.0+，离线查看、编辑与超算 SSH 监控（不含本地计算） |
+| Linux | [`linux64-setup.tar.gz`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-linux64-setup.tar.gz) | 69.5 MiB | x86_64，含三套原生加速库 |
+| Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-android.apk) | 11.4 MiB | Android 8.0+，离线查看、编辑与超算 SSH 监控（不含本地计算） |
 
 ```bash
 # Linux
-tar -xzf ORCA-View-v1.1.4-linux64-setup.tar.gz
-cd ORCA-View-v1.1.4-linux64-setup && ./setup.sh
+tar -xzf ORCA-View-v1.1.5-linux64-setup.tar.gz
+cd ORCA-View-v1.1.5-linux64-setup && ./setup.sh
 ```
 
-> **Windows v1.1.5 · Linux v1.1.4 · Android v1.1.4**　其他版本见 [Releases](https://github.com/supereigen/OrcaView/releases)。
+> **Windows v1.1.5 · Linux v1.1.5 · Android v1.1.5**　其他版本见 [Releases](https://github.com/supereigen/OrcaView/releases)。
 
 <details>
 <summary>系统要求</summary>

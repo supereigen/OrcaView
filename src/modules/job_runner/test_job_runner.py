@@ -526,15 +526,18 @@ TOTAL RUN TIME: 0 days 1 hours 36 minutes 49 seconds 0 msec
         win._relayout_header()
 
         # 1) 文件名过长且含完成耗时与步骤胶囊时自动切换为双行顶栏并加高到 >=68px
-        self.assertTrue(win._hdr_two_row)
+        #    （不同平台字体度量下，880px 可能折入状态行或整条导航栏，均属多行回退）
+        self.assertTrue(win._hdr_two_row or win._wrapped_nav)
         two_row_h = win._hdr_frame.height()
         self.assertGreaterEqual(two_row_h, 68)
-        self.assertFalse(win._hdr_sub_wrap.isHidden())
+        if win._hdr_two_row:
+            self.assertFalse(win._hdr_sub_wrap.isHidden())
 
         # 宽屏（1560px）下自动恢复为单行紧凑顶栏
         win.resize(1560, 600)
         win._relayout_header()
         self.assertFalse(win._hdr_two_row)
+        self.assertFalse(win._wrapped_nav)
         self.assertLess(win._hdr_frame.height(), two_row_h)
         self.assertGreaterEqual(win._hdr_frame.height(), 50)
 
