@@ -109,7 +109,8 @@ def make_matcap_texture(size: int = 512,
                         key_dir: tuple[float, float, float] | None = None,
                         fill_dir: tuple[float, float, float] | None = None,
                         ambient_scale: float = 1.0,
-                        fill_scale: float = 1.0) -> np.ndarray:
+                        fill_scale: float = 1.0,
+                        bright_beads: bool = False) -> np.ndarray:
     """生成三通道 MatCap 球体贴图（float32 RGBA）。
 
     坐标约定：u ∈ [0, 1] 对应 nx ∈ [-1, 1]（左→右），
@@ -156,6 +157,15 @@ def make_matcap_texture(size: int = 512,
     spec_sharp = (ndoth ** shininess) * specular_strength
     spec_soft = (ndoth ** 8.0) * (specular_strength * 0.14)
     specular = np.clip(spec_sharp + spec_soft, 0.0, 0.90)
+
+    if bright_beads:
+        # Four compact reflections on the spheres. Retain diffuse shading
+        # and the user-controlled reflection strength of the existing rig.
+        lobes = np.zeros_like(nz)
+        for x, y, weight in ((-.36,.60,.80), (.36,.45,.69), (-.45,-.44,.64), (0.,0.,.78)):
+            z = np.sqrt(1. - x*x - y*y)
+            lobes += weight * np.maximum(0., nx*x + ny*y + nz*z) ** shininess
+        specular = np.clip(lobes * specular_strength * .91, 0., .95)
 
     # 可选顶刊极细轮廓描边（Science / Nature / Goodsell / Edgy 风格清晰边线）
     if outline_ink > 0.0:
@@ -294,6 +304,10 @@ def _material_matcap_params(material: str) -> dict:
             "rim_floor": 0.78, "rim_power": 0.48, "diff_min": 0.24, "diff_max": 1.08,
             "outline_ink": 0.76, "outline_thresh": 0.35, "outline_width": 0.18,
         }
+    if material == "cyan_beads":
+        return dict(bright_beads=True, specular_strength=.94, shininess=49.,
+                    ambient=.26, key_gain=.63, fill_gain=.31, rim_floor=.62,
+                    rim_power=.64, diff_min=.25, diff_max=1.14)
     if material == "vmd_glossy":
         return {
             "specular_strength": 0.92, "shininess": 62.0,
@@ -660,6 +674,10 @@ def _matte(label, ambient, diffuse, spec, gloss, ao):
 
 
 SURFACE_STYLE_PRESETS: dict[str, dict] = {
+    "esp_clear_rim": dict(_matte("Clear rim", .78, .42, .58, 96., 0.),
+                          esp_profile=1, transmode=1., outline=.90),
+    "esp_deep_glass": dict(_matte("Deep glass", .285, .43, .15, 90., 0.),
+                           esp_profile=2, transmode=1., outline=.50),
     "esp_glass": dict(_matte("Clear", .43, .63, .62, 65., .12),
                       transmode=.72, outline=.34, outline_width=.34, base_alpha=.55,
                       fresnel_gain=.86, fresnel_power=1.85, rim_bright=.04),
@@ -884,7 +902,8 @@ void shade_glass_surface() {
         if (gl_FrontFacing) {
             discard;
         }
-    } else if ($u_opacity < 0.995 && !gl_FrontFacing) {
+    } else if ($u_opacity < 0.995 && !gl_FrontFacing &&
+               !($u_clip_enabled > 0.5 && $u_potential_map > 0.5 && $u_esp_profile > 0.5)) {
         discard;
     }
 
@@ -929,6 +948,51 @@ void shade_glass_surface() {
     if ($u_diffuse == 0.0 && $u_spec_scale == 0.0) {
         float alpha = $u_pass_mode < -0.5 ? 0.0 : $u_opacity;
         gl_FragColor = vec4(base_col * alpha, alpha);
+        return;
+    }
+
+    // Artistic transfer functions for a single front-facing ESP layer. Do
+    // not let the far side of the molecule contribute a second field value.
+    if ($u_potential_map > 0.5 && $u_esp_profile > 0.5) {
+        bool clear = $u_esp_profile < 1.5;
+        float p = $u_opacity >= .995 ? 1. : clamp($u_opacity, 0., 1.);
+        float angle = max(0., 1. - nz*nz);
+        float face = pow(p, clear ? 2.28 : 1.38);
+        float grazing = 1. - pow(1. - p, 15.);
+        float rimBlend = clear ? pow(angle, 1.73)
+                               : .62 * (1. - pow(nz, 14.)) + .38*angle;
+        float coverage = mix(face, grazing, rimBlend);
+        float alpha = mix(p, coverage, clamp($u_transmode, 0., 1.));
+
+        float k = dot(n, l0);
+        float skyLight = max(0., k);
+        float shade;
+        if (clear) {
+            shade = .78 * $u_ambient_scale + .42*nz + .36*skyLight + .18*n.x*n.y;
+            shade *= 1. - .31*$u_outline*pow(1. - nz, 6.);
+        } else {
+            shade = .285*$u_ambient_scale + (1.13 - .665*nz)*nz + .082*skyLight
+                    + .28*n.y*n.y + .15*n.y + .28*n.x*n.y - .105*n.x;
+            shade *= 1. - .48*$u_outline*pow(1. - nz, 1.5);
+        }
+        vec3 led = normalize(vec3(.36, .54, .76));
+        vec3 bounce = normalize(vec3(-.37, .69, .62));
+        float gloss = max(4., $u_shininess);
+        float spec1 = pow(max(dot(n, led), 0.), gloss*4.0);
+        float spec2 = pow(max(dot(n, bounce), 0.), gloss*4.0);
+        float highlight = (1.04*spec1 + .96*spec2 + .21*pow(ndh1, gloss*2.3))
+                            * $u_spec_scale * $u_spec_gain;
+        if (clear) {
+            float kicker = max(0., dot(n, normalize(vec3(-.43, -.75, .50))));
+            highlight += .55*pow(kicker, 3.*gloss)*$u_spec_scale*$u_spec_gain;
+        }
+        vec3 radiance = clamp(base_col * shade, 0., 1.);
+        radiance = mix(radiance, vec3(1.), clamp(highlight, 0., .82));
+        if ($u_depth_cue > 0.001) {
+            float fog = clamp((.65*$u_scene_radius - $v_view_z) / max(.5,1.85*$u_scene_radius),0.,1.);
+            radiance = mix(radiance, $u_background, .22*$u_depth_cue*fog);
+        }
+        gl_FragColor = vec4(radiance * alpha, alpha);
         return;
     }
     if ($u_potential_map > 0.5) {
@@ -1087,6 +1151,7 @@ class GlassSurfaceFilter(Filter):
 
     def _write_uniforms(self, shader) -> None:
         shader['u_potential_map'] = float(self._nearest_only)
+        shader['u_esp_profile'] = float(SURFACE_STYLE_PRESETS[self._style].get("esp_profile", 0))
         shader['u_opacity'] = self._opacity
         shader['u_transmode'] = self._effective_transmode()
         shader['u_ambient'] = self._ambient
@@ -1185,6 +1250,8 @@ class GlassSurfaceFilter(Filter):
             self._override_outline = None
         self._write_uniforms(self.fshader)
         self._sync_back_filter_state()
+        if self._nearest_only and self._clip_enabled:
+            self._apply_gl_state(order=self._base_order)
 
     def set_material_overrides(
         self,
@@ -1355,17 +1422,21 @@ class GlassSurfaceFilter(Filter):
             # 严禁回落到 order=0 与分子骨架 (order=1) 混排；固定 >=6 并利用硬件深度自然遮挡
             mesh.order = base_order + 1
         elif self._nearest_only and depth_mesh is not None:
+            # A section may expose a back-facing wall. Still blend only the
+            # closest surviving surface, like the CPU renderer.
+            cut = self._clip_enabled and SURFACE_STYLE_PRESETS[self._style].get("esp_profile")
+            cull = False if cut else 'back'
             # Record the first surface in front of the opaque skeleton, without
             # blending. Only its colour may reach the framebuffer on pass two.
             depth_mesh.set_gl_state(
                 'opaque', depth_test=True, depth_func='less', depth_mask=True,
-                cull_face='back', color_mask=(False, False, False, False),
+                cull_face=cull, color_mask=(False, False, False, False),
             )
             depth_mesh.order = base_order
             depth_mesh.visible = bool(mesh.visible)
             mesh.set_gl_state(
                 'translucent', depth_test=True, depth_func='lequal',
-                depth_mask=False, cull_face='back', blend_func=premul_blend,
+                depth_mask=False, cull_face=cull, blend_func=premul_blend,
                 color_mask=(True, True, True, True),
             )
             mesh.order = base_order + 1

@@ -375,7 +375,7 @@ def build_atom_mesh(symbols: list[str], coords: np.ndarray,
                     mono: tuple[int, int, int] | None = None,
                     scale: float = 1.0,
                     atom_colors: np.ndarray | None = None,
-                    color_overrides: dict[str, tuple[float, float, float]] | None = None) -> dict:
+                    color_overrides: dict[str, tuple[float, float, float]] | None = None, radii=None) -> dict:
     """所有原子拼成一整张球网格（一次 draw call）。
 
     返回 {"vertices", "faces", "colors"}，颜色为每顶点 RGB (0..1)。
@@ -386,7 +386,9 @@ def build_atom_mesh(symbols: list[str], coords: np.ndarray,
     n_at = len(symbols)
     nv_tpl = len(tpl_v)
 
-    radii = np.array([atom_radius(s) * scale for s in symbols], dtype=np.float32)[:, None]
+    if radii is None:
+        radii = [atom_radius(s) * scale for s in symbols]
+    radii = np.asarray(radii,dtype="f4")[:,None]
     verts = (tpl_v.astype(np.float32)[None, :, :] * radii[:, None, :]
              + np.asarray(coords, dtype=np.float32)[:, None, :])
     verts = verts.reshape(n_at * nv_tpl, 3)
@@ -410,7 +412,7 @@ def build_bond_mesh(symbols: list[str], coords: np.ndarray,
                     bond_color: tuple[float, float, float] | None = None,
                     bond_orders=None,
                     color_overrides: dict[str, tuple[float, float, float]] | None = None,
-                    atom_colors: np.ndarray | None = None) -> dict:
+                    atom_colors: np.ndarray | None = None, plan=None) -> dict:
     """每根键 = 两段半圆柱（默认各染一侧原子色，也可统一颜色；属性着色时严格跟随两端原子属性色）。
 
     键级支持（``bond_orders``，默认全 1）：
@@ -425,7 +427,7 @@ def build_bond_mesh(symbols: list[str], coords: np.ndarray,
         return {"vertices": np.zeros((0, 3)), "faces": np.zeros((0, 3), dtype=np.int64),
                 "colors": np.zeros((0, 3))}
     tpl_v, tpl_f = cylinder_template(radial)
-    nv, nf = len(tpl_v), len(tpl_f)
+    nv = len(tpl_v)
 
     coords = np.asarray(coords, dtype=np.float64)
     if atom_colors is not None and len(atom_colors) >= len(symbols):
@@ -442,7 +444,7 @@ def build_bond_mesh(symbols: list[str], coords: np.ndarray,
     # Share the segment layout with animation and instancing. Construct all
     # cylinder bases in one NumPy batch instead of two np.cross calls per dash.
     ends, parent, segments = bond_segments(bonds, orders)
-    p, q = _cylinder_ends(coords, ends, parent, segments, radius, symbols)
+    p, q = _cylinder_ends(coords, ends, parent, segments, radius, symbols, plan)
     lengths = np.linalg.norm(q-p, axis=1)
     keep = lengths >= 1e-6
     p, q = p[keep], q[keep]
@@ -453,15 +455,16 @@ def build_bond_mesh(symbols: list[str], coords: np.ndarray,
     u /= np.linalg.norm(u, axis=1, keepdims=True)
     v = np.cross(w, u)
     ring = tpl_v[:radial, :2]
-    offsets = radius * (u[:, None] * ring[:, 0:1] + v[:, None] * ring[:, 1:2])
+    widths = plan.widths[parent[keep], None, None] if plan is not None else radius
+    offsets = widths * (u[:, None] * ring[:, 0:1] + v[:, None] * ring[:, 1:2])
     verts = np.concatenate((p[:, None] + offsets, q[:, None] + offsets), axis=1)
     verts = verts.reshape(-1, 3).astype(np.float32)
     pairs = ends[parent[keep]]
     seg = segments[keep]
     rgb = cols[np.where(seg[:, 1] >= .5, pairs[:, 1], pairs[:, 0])]
-    # Dashed parts of orders 1.5 / 2.5 have the average endpoint color.
-    mixed = (seg[:, 0] != 0) & (seg[:, 2] - seg[:, 1] < .25)
-    rgb[mixed] = cols[pairs[mixed]].mean(axis=1)
+    if plan is not None:
+        rgb = plan.sticks(pairs,seg[:,1]>=.5)
+    mixed = None
     colors = np.repeat(rgb.astype(np.float32), nv, axis=0)
     faces = (tpl_f.astype(np.uint32)[None, :, :]
              + (np.arange(n_cyl, dtype=np.uint32) * np.uint32(nv))[:, None, None]).reshape(-1, 3)
@@ -496,29 +499,32 @@ def bond_segments(bonds, orders):
     return ends, parent, segments
 
 
-def _cylinder_ends(coords, ends, parent, segments, radius, symbols):
-    sep = radius * 2.4
+def _cylinder_ends(coords, ends, parent, segments, radius, symbols, plan=None):
+    from vendor.orcaview.style_layers import through_midpoint
+    sep = (plan.widths[:,None] if plan is not None else radius)*2.4
     a = coords[ends[:, 0]]
-    delta = coords[ends[:, 1]] - a
-    length = np.linalg.norm(delta, axis=1)
-    w = delta / np.maximum(length[:, None], 1e-6)
+    b = coords[ends[:, 1]]
+    length = np.linalg.norm(b-a, axis=1)
+    w = (b-a) / np.maximum(length[:, None], 1e-6)
     w[length < 1e-6] = (1, 0, 0)
     helper = np.where((np.abs(w[:, 2]) <= .9)[:, None], (0, 0, 1), (1, 0, 0))
     u = np.cross(w, helper)
     u *= sep / np.linalg.norm(u, axis=1, keepdims=True)
+    trims = np.zeros((len(ends),2))
     if symbols is not None:
-        # Same insets as the static mesh, including the color split of polar bonds.
-        radii = {s: atom_radius(s) * .42 for s in set(symbols)}
-        trims = np.minimum(np.asarray([radii[s] for s in symbols])[ends], length[:, None] * .28)
-        a += w * trims[:, :1]
-        delta -= w * trims.sum(axis=1, keepdims=True)
-    origin = a[parent] + u[parent] * segments[:, :1]
-    return origin + delta[parent] * segments[:, 1:2], origin + delta[parent] * segments[:, 2:3]
+        sizes=np.array([atom_radius(s) for s in symbols])
+        if plan is not None:
+            sizes=np.minimum(sizes,plan.radii)
+        trims=np.minimum(sizes[ends]*.42/np.maximum(length[:,None],1.e-6),.28)
+    shift=u[parent]*segments[:,:1]
+    def point(section):
+        return through_midpoint(a[parent], b[parent], section, trims[parent,:1], trims[parent,1:2])+shift
+    return point(segments[:,1:2]),point(segments[:,2:3])
 
 
 def build_bond_fast_buffers(coords: np.ndarray, bonds: list[tuple[int, int]],
                             orders: list[float], radial: int,
-                            radius: float, symbols=None) -> tuple[np.ndarray, np.ndarray]:
+                            radius: float, symbols=None, *, plan=None) -> tuple[np.ndarray, np.ndarray]:
     """动画热路径：向量化生成所有化学键的 face-indexed 顶点与解析柱面法线 (float32)。
 
     保证与 build_bond_mesh 顶点数和面序完全一致，可直接写入 GPU VertexBuffer，
@@ -530,7 +536,7 @@ def build_bond_fast_buffers(coords: np.ndarray, bonds: list[tuple[int, int]],
 
     coords = np.asarray(coords, dtype=np.float64)
     ends, parent, segments = bond_segments(bonds, orders)
-    p, q = _cylinder_ends(coords, ends, parent, segments, radius, symbols)
+    p, q = _cylinder_ends(coords, ends, parent, segments, radius, symbols, plan)
     P, Q = p.astype(np.float32), q.astype(np.float32)
     axis = Q - P                                      # (M, 3)
     length = np.linalg.norm(axis, axis=1, keepdims=True)
@@ -551,7 +557,7 @@ def build_bond_fast_buffers(coords: np.ndarray, bonds: list[tuple[int, int]],
     # and indexed gathers expand them in the exact static triangle order.
     circle = tpl_v[:radial, :2].astype(np.float32)
     normals = U[:, None, :] * circle[:, 0:1] + V[:, None, :] * circle[:, 1:2]
-    offsets = normals * np.float32(radius)
+    offsets = normals * (plan.widths[parent,None,None] if plan is not None else np.float32(radius))
     rings = np.concatenate((P[:, None] + offsets, Q[:, None] + offsets), axis=1)
     indices = tpl_f.ravel()
     return (np.take(rings, indices, axis=1).reshape(-1, 3),

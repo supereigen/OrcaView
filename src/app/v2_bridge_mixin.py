@@ -637,8 +637,8 @@ class V2BridgeMixin:
 
     def _pick_orbital_into_current_doc(self, doc: dict | None) -> None:
         p, _ = QFileDialog.getOpenFileName(
-            self, tr("选择 .molden 或 .gbw 轨道文件"), "",
-            tr("轨道与波函数 (*.molden *.molden.input *.gbw);;所有文件 (*)"),
+            self, tr("选择轨道文件"), "",
+            tr("轨道与波函数 (*.molden *.molden.input *.fch *.fchk *.gbw);;所有文件 (*)"),
         )
         if not p:
             return
@@ -719,7 +719,7 @@ class V2BridgeMixin:
         else:
             cur_p = (doc.get("path") if doc else None) or getattr(self, "_current_path", None) or ""
             comp_mld, comp_gbw = ("", "")
-            if Path(cur_p).suffix.lower() in (".out", ".log", ".inp"):
+            if d.get("program")!="Gaussian" and Path(cur_p).suffix.lower() in (".out", ".log", ".inp"):
                 comp_mld, comp_gbw = self._find_companion_orbital_files(cur_p)
             orb_e = d.get("orbital_energies") or []
             if comp_mld or comp_gbw or orb_e:
@@ -1798,15 +1798,18 @@ class V2BridgeMixin:
     def _surface_molden_source(self,doc,path,request):
         """Reuse a deliberate selection, the current file, or a fresh companion."""
         from core.wave import MOLDEN
+        extensions = MOLDEN + (".fch",".fchk")
         doc=doc or {}
         current=doc.get("molden_path","")
         companion=""
-        if path and not str(path).lower().endswith(MOLDEN):
+        if doc.get("kind") == "gaussian_out":
+            companion=doc.get("gaussian_partner", "")
+        elif path and not str(path).lower().endswith(extensions):
             companion,_=self._find_companion_orbital_files(path)
         if request.mode=="molden" and request.molden and Path(request.molden).is_file():
             source=request.molden
         else:
-            source=(current or (path if str(path).lower().endswith(MOLDEN) else "")
+            source=(current or (path if str(path).lower().endswith(extensions) else "")
                     or companion or doc.get("orbital_path",""))
         if not source or not Path(source).is_file():
             return "",""
@@ -2006,7 +2009,8 @@ class V2BridgeMixin:
             from modules.structure_viewer.surfaces import default_esp_cube_path, molecular_surface
 
             default_p = str(default_esp_cube_path(self._current_path))
-            out_p, _ = QFileDialog.getSaveFileName(
+            from display.save_guard import pick_output
+            out_p, guard = pick_output(
                 self, tr("导出 ESP Gaussian .cube 文件"), default_p, tr("Gaussian Cube (*.cube);;所有文件 (*)"),
             )
             if not out_p:
@@ -2035,7 +2039,7 @@ class V2BridgeMixin:
 
             def work():
                 with cancellation_scope(lambda: gen!=canvas._surface_generation):
-                    return export(res, out_p, progress=lambda i, n: relay(3+93*i/n, stage))
+                    return export(res, out_p, target=guard, progress=lambda i, n: relay(3+93*i/n, stage))
 
             def done(path,error):
                 relay.stop()

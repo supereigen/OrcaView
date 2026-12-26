@@ -32,11 +32,25 @@ V cross(V a,V b){return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};}
 V unit(V a){return a/std::sqrt(std::max(1.e-20f,dot(a,a)));}
 float sat(float x){return std::clamp(x,0.f,1.f);}
 V read(const float *a){return {a[0],a[1],a[2]};}
-// Flags in the existing float slot: clipping (1), single visible ESP layer (2), material (bits 2-3).
+// These two illustration materials use the same display-space "over" as GL.
+// Return to linear RGB before sampling/averaging; never encode alpha itself.
+float displayChannel(float x) {
+    x=sat(x);
+    return x<=.0031308f?12.92f*x:1.055f*std::pow(x,1.f/2.4f)-.055f;
+}
+float linearChannel(float x) {
+    x=sat(x);
+    return x<=.04045f?x/12.92f:std::pow((x+.055f)/1.055f,2.4f);
+}
+V displayColor(V c){return {displayChannel(c.x),displayChannel(c.y),displayChannel(c.z)};}
+V linearColor(V c){return {linearChannel(c.x),linearChannel(c.y),linearChannel(c.z)};}
+
+// Flags in the existing float slot: clipping (1), single visible ESP layer (2), material (bits 2-3), optical profile (4-5).
 struct Vertex {
     V p,n,rgb; float opacity, spec, gloss, flags;
     bool clipped() const {return (int(flags)&1)!=0;}
     int material() const {return (int(flags)>>2)&3;}
+    int profile() const {return (int(flags)>>4)&3;}
     bool contour() const {return (int(flags)&2)!=0;}
 };
 static_assert(sizeof(Vertex)==13*sizeof(float));
@@ -281,6 +295,7 @@ struct Scene {
     V radiance(V o,V d,V light,V up,V right,float &alpha) const {
         float remain=1.f;
         bool mapped=false;
+        bool displayBlend=false;
         bool frontOrbital=false;
         RayPlane plane(d);
         V rgb={};
@@ -304,6 +319,7 @@ struct Scene {
             if(back)n=n*(-1.f);
             V color=a.rgb*w+b.rgb*h.u+c.rgb*h.v;
             float opacity=a.opacity*w+b.opacity*h.u+c.opacity*h.v;
+            bool asDisplay=false;
             if(a.spec>=0){
                 const auto& mat=materials[a.material()];
                 const auto &la=lighting[tri.a],&lb=lighting[tri.b],&lc=lighting[tri.c];
@@ -322,7 +338,52 @@ struct Scene {
                 float edge=sat(dot(n,unit(up*.52f+right*.95f+d*.12f)));
                 V second=unit(d*(-1.6f)+up*.52f+right*.98f);
                 float fillHighlight=std::pow(sat(dot(n,second)),1.25f*gloss);
-                if(a.contour() && a.material()==2) {
+                if(a.material()==0 && a.profile()==3) {
+                    // Compact reflections on the optional presentation skeleton.
+                    float x=dot(n,right), y=dot(n,up);
+                    auto bead=[&](float u,float v){
+                        return std::pow(sat(x*u+y*v+nv*std::sqrt(1.f-u*u-v*v)),49.f);
+                    };
+                    float lobe=.80f*bead(-.36f,.60f)+.69f*bead(.36f,.45f)
+                               +.64f*bead(-.45f,-.44f)+.78f*bead(0.f,0.f);
+                    float shade=(.205f*mat.ambient+.435f*nv+.515f*diffuse*(.65f+.35f*key))
+                                *(.70f+.30f*occ);
+                    color=lo(displayColor(color)*shade+V{1,1,1}*(1.33f*a.spec*lobe),V{1,1,1});
+                    asDisplay=true;
+                } else if(a.contour() && a.material()==2 && a.profile()!=0) {
+                    bool clear=a.profile()==1;
+                    float p=opacity>=.995f?1.f:sat(opacity);
+                    float face=std::pow(p,clear?2.28f:1.38f);
+                    float grazing=1.f-std::pow(1.f-p,15.f);
+                    float angle=sat(1.f-nv*nv);
+                    float rimBlend=clear?std::pow(angle,1.73f):.62f*(1.f-std::pow(nv,14.f))+.38f*angle;
+                    float coverage=face+(grazing-face)*rimBlend;
+                    opacity=p+(coverage-p)*sat(mat.transmission);
+                    float x=dot(n,right),y=dot(n,up);
+                    float sun=sat(nl);
+                    float shade;
+                    if(clear) {
+                        shade=.78f*mat.ambient+.42f*nv+.36f*sun+.18f*x*y;
+                        shade*=1.f-.31f*mat.outline*std::pow(1.f-nv,6.f);
+                    } else {
+                        shade=.285f*mat.ambient+(1.13f-.665f*nv)*nv+.082f*sun
+                              +.28f*y*y+.15f*y+.28f*x*y-.105f*x;
+                        shade*=1.f-.48f*mat.outline*std::pow(1.f-nv,1.5f);
+                    }
+                    shade=std::max(.01f,shade)*occ;
+                    float led=std::pow(sat((.36f*x+.54f*y+.76f*nv)*1.0006f),4.f*gloss);
+                    float bounce=std::pow(sat((-.37f*x+.69f*y+.62f*nv)*1.0013f),4.f*gloss);
+                    float gleam=(1.04f*led+.96f*bounce+.21f*std::pow(sat(dot(n,second)),2.3f*gloss))
+                                *a.spec/.65f;
+                    if(clear) {
+                        float kicker=sat(-.43f*x-.75f*y+.50f*nv);
+                        gleam+=.55f*std::pow(kicker,3.f*gloss)*a.spec/.65f;
+                    }
+                    color=lo(displayColor(color)*shade,V{1,1,1});
+                    gleam=std::min(.82f,gleam);
+                    color=color*(1.f-gleam)+V{1,1,1}*gleam;
+                    asDisplay=true;
+                } else if(a.contour() && a.material()==2) {
                     // High-key map lighting in linear RGB; no extra back layer.
                     float indirect=mat.ambient*(.355f+.115f*nv+.105f*facing+.07f*dot(n,right));
                     float lightness=indirect*(.50f+.50f*occ)+.435f*diffuse*(.36f+.64f*key)
@@ -355,15 +416,21 @@ struct Scene {
                     }
                 }
             }
+            if(asDisplay && !displayBlend) {
+                displayBlend=true;
+                if(remain<1.f)rgb=displayColor(rgb/(1.f-remain))*(1.f-remain);
+            } else if(displayBlend && !asDisplay)color=displayColor(color);
             rgb=rgb+color*(opacity*remain);
             remain*=1-opacity;
         }
         alpha=1-remain;
+        if(displayBlend && alpha>0.f)return linearColor(rgb/alpha)*alpha;
         return rgb;
     }
 };
 }
 
+OV int ov_esp_profiles(){return 1;}
 OV void *ov_scene(const Vertex *verts,int nv,const Face *faces,int nt,const float *plane) {
     if(!verts||!faces||!plane||nv<=0||nt<=0)return nullptr;
     try{return new Scene(verts,nv,faces,nt,plane);}catch(...){return nullptr;}

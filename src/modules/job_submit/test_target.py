@@ -43,10 +43,11 @@ class TargetTests(unittest.TestCase):
         self.assertNotRegex(d._keyword_buttons["EField"].text(), "[一-鿿]")
         self.assertEqual(d.solvent_combo.currentText(), "THF")
         self.assertEqual(d._keyword_buttons["AutoAux"].text(), "AutoAux")
-        d.summary_edit.setPlainText("! HF SP\n# 用户草稿")
+        draft = d.summary_edit.toPlainText() + "\n# 用户草稿"
+        d.summary_edit.setPlainText(draft)
         i18n.set_language("zh_CN", persist=False)
         self.assertEqual(d._keyword_buttons["AutoAux"].text(), "AutoAux")
-        self.assertEqual(d.summary_edit.toPlainText(), "! HF SP\n# 用户草稿")
+        self.assertEqual(d.summary_edit.toPlainText(), draft)
         self.assertEqual(d._components["EField"][0].value(), .012)
         self.assertEqual(d.windowTitle(), "创建 ORCA 输入文件")
 

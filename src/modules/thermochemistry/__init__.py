@@ -491,14 +491,15 @@ class ThermochemistryWidget(QWidget):
     def _export(self):
         if not self._rows_cache:
             return
-        path, _ = QFileDialog.getSaveFileName(
+        from display.save_guard import pick_output
+        path, guard = pick_output(
             self, tr("导出热力学表"), "thermochemistry.csv", "CSV (*.csv);;TXT (*.txt)")
         if not path:
             return
         fmt = "txt" if path.lower().endswith(".txt") else "csv"
         result = file_output.export_table(
             path, ["Quantity", "Value", "kcal/mol"], self._rows_cache,
-            fmt=fmt, overwrite=True,
+            fmt=fmt, overwrite=True, target=guard,
         )
         if not result.ok:
             from PySide6.QtWidgets import QMessageBox

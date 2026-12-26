@@ -81,7 +81,7 @@ def capture(canvas, width, height, background=None, *, legend_position="", legen
     ambient = float(getattr(canvas, "_studio_ambient_scale", 1.))
     gain = float(getattr(canvas, "_studio_spec_gain", 1.))
 
-    def part(v, f, n, c, alpha=1.0, style="", clip=False, light=None, *, nearest_only=False, material=0):
+    def part(v, f, n, c, alpha=1.0, style="", clip=False, light=None, *, nearest_only=False, material=0, skeleton=False):
         cfg = SURFACE_STYLE_PRESETS.get(style, {})
         light = light or {}
         if style == "wireframe":
@@ -91,6 +91,10 @@ def capture(canvas, width, height, background=None, *, legend_position="", legen
             light.get("outline", cfg.get("outline", .04)), light.get("transmode", cfg.get("transmode", 0.))]
         spec = -1. if style == "raw" else min(.92, cfg.get("spec_scale", .46)*gain*
                                                light.get("specular", 1.)*(.65 if style else 1.))
+        # Bits 4-5 select an opt-in light profile. Preserve the existing ABI.
+        profile = int(cfg.get("esp_profile", 0)) if nearest_only and material == 2 else 0
+        if skeleton and getattr(canvas, "display_preset", "") == "esp_cyan_cpk":
+            profile = 3
         parts.append(
             (
                 np.asarray(v).copy(),
@@ -100,18 +104,18 @@ def capture(canvas, width, height, background=None, *, legend_position="", legen
                 alpha,
                 spec,
                 float(light.get("shininess", cfg.get("shininess", 42))),
-                float(int(clip) | (2 if nearest_only else 0) | (material << 2)),
+                float(int(clip) | (2 if nearest_only else 0) | (material << 2) | (profile << 4)),
             )
         )
 
-    def visual(mesh):
+    def visual(mesh, *, skeleton=False):
         if mesh is None or not mesh.visible:
             return
         md = mesh.mesh_data
         colors = md.get_vertex_colors()
         if colors is None:
             colors = np.asarray(mesh.color.rgba)
-        part(md.get_vertices(), md.get_faces(), None, colors)
+        part(md.get_vertices(), md.get_faces(), None, colors, skeleton=skeleton)
 
     instanced = getattr(canvas, "_instanced", False) and canvas._atoms_visible
     try:
@@ -125,7 +129,7 @@ def capture(canvas, width, height, background=None, *, legend_position="", legen
                 canvas._mesh_atoms_ghost,
                 canvas._mesh_bonds_ghost,
             ):
-                visual(item)
+                visual(item, skeleton=True)
     finally:
         if instanced:
             canvas._exporting_high_res = False
@@ -286,6 +290,8 @@ def render(scene, width, height, samples=16, transparent=False, progress=None, t
         raise ValueError(tr("请检查采样数和输出尺寸。"))
     started = time.monotonic()
     lib = library()
+    if any(int(part[-1]) & 0x30 for part in scene.parts) and not hasattr(lib, "ov_esp_profiles"):
+        raise RuntimeError(tr("当前渲染库不支持所选材质，请更新渲染库或使用高清视图导出。"))
     if progress:
         progress(1)
     checkpoint()

@@ -326,9 +326,9 @@ class FragmentLibrary:
             custom[k] = item
         return {"format": "orcaview-fragment-library", "version": 1, "libraries": libs, "custom": custom}
 
-    def export_to(self, path: str, cat_key: str | None = None) -> None:
+    def export_to(self, path: str, cat_key: str | None = None, *, target=None) -> None:
         import file_output
-        res = file_output.export_json(path, self.export_payload(cat_key), overwrite=True)
+        res = file_output.export_json(path, self.export_payload(cat_key), overwrite=True, target=target)
         if not getattr(res, "ok", True):
             raise ValueError(getattr(res, "message", "") or "片段库导出失败。")
 

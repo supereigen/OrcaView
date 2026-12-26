@@ -354,7 +354,7 @@ class GimbalMixin:
         px = proj[:, :2]
         pz = proj[:, 2]
         p = np.asarray(pos, dtype=float)
-        hidden = getattr(self, "_hidden", set())
+        hidden = self.display_hidden() if hasattr(self,"display_hidden") else getattr(self, "_hidden", set())
         best_score = (tol_px, float("inf"))
         hit: tuple[int, int] | None = None
         for b in bonds:
@@ -1608,7 +1608,7 @@ class GimbalMixin:
                     affected, bond_v, bond_n,
                     radial=bcache["radial"],
                     radius=bcache["radius"],
-                    atom_scale=bcache["atom_scale"],
+                    atom_scale=bcache["atom_scale"],plan=getattr(self,"_display_plan",None),
                 )
                 _upload_vb_spans(bond_mesh._vertices, bond_v, st["bond_v_spans"])
                 _upload_normal_spans(
@@ -1824,15 +1824,21 @@ class GimbalMixin:
             color=(0.56, 0.72, 0.96, 0.86), width=2, connect="segments", parent=self.view.scene,
         )
         colors = np.asarray([(*display_color(symbol), 1.0) for symbol in self._symbols])
+        hidden=self.display_hidden() if hasattr(self,"display_hidden") else self._hidden
+        plan=getattr(self,"_display_plan",None)
+        if plan is not None:
+            colors[:,:3]=plan.rgb
+            colors[:,3]=plan.opacity
+            colors[list(hidden),3]=0.
         colors[list(self._hidden), 3] = 0.09
         edge_colors = np.zeros_like(colors)
         edge_colors[list(self._selected)] = (0.06, 0.62, 1.0, 1.0)
         pairs = np.asarray(
             [(bond.i, bond.j) for bond in self._display_bonds
-             if bond.i not in self._hidden and bond.j not in self._hidden],
+             if bond.i not in hidden and bond.j not in hidden],
             dtype=int,
         )
-        sites = [(i, direction) for i, direction, _ in self.struct.bond_sites if i not in self._hidden]
+        sites = [(i, direction) for i, direction, _ in self.struct.bond_sites if i not in hidden]
         indices = np.asarray([i for i, _ in sites], dtype=int)
         directions = np.asarray([direction for _, direction in sites]) * 0.92
         moving_sites = np.isin(indices, self._gimbal_drag_indices)

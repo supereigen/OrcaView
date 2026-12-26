@@ -17,8 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from core.elements import lookup
-from vendor.orcaview.molecule import atom_radius
+from vendor.orcaview.molecule import atom_radius,display_color
 
 # SVG 目标物理尺寸：内容包围盒的最大边缩放到这个点数（pt，1pt = 1/72 英寸）
 _TARGET_MAX_PT = 320.0
@@ -72,74 +71,12 @@ def _screen_scale(tr, pts):
 
 # ---------------------------------------------------------------- 颜色
 
-_PALETTES: dict[str, dict[str, tuple[int, int, int]]] = {
-    "bright": {
-        "H": (248, 250, 252), "C": (94, 100, 110), "N": (42, 96, 245),
-        "O": (232, 34, 38), "F": (76, 196, 86), "P": (245, 130, 18),
-        "S": (235, 198, 20), "Cl": (34, 197, 94), "Br": (185, 42, 42),
-        "I": (147, 51, 234),
-    },
-    "nature": {
-        "H": (242, 244, 247), "C": (112, 121, 134), "N": (72, 120, 196),
-        "O": (218, 76, 70), "F": (112, 188, 132), "P": (228, 138, 62),
-        "S": (224, 186, 68), "Cl": (76, 178, 114), "Br": (176, 78, 72),
-        "I": (142, 92, 186), "Al": (166, 178, 194), "Fe": (208, 114, 62),
-        "Cu": (206, 124, 72), "Pt": (162, 168, 184), "Pd": (64, 136, 146),
-        "Au": (222, 178, 64),
-    },
-    "science": {
-        "H": (248, 250, 252), "C": (74, 84, 98), "N": (37, 99, 235),
-        "O": (225, 29, 72), "F": (16, 185, 129), "P": (234, 88, 12),
-        "S": (234, 179, 8), "Cl": (5, 150, 105), "Br": (159, 18, 57),
-        "I": (126, 34, 206), "Al": (148, 163, 184), "Fe": (217, 119, 6),
-        "Cu": (217, 119, 6), "Pt": (99, 102, 241), "Pd": (13, 148, 136),
-        "Au": (234, 179, 8),
-    },
-    "cylview": {
-        "H": (250, 251, 253), "C": (124, 132, 145), "N": (74, 138, 232),
-        "O": (232, 74, 74), "F": (102, 204, 138), "P": (242, 148, 54),
-        "S": (238, 202, 68), "Cl": (68, 194, 124), "Br": (184, 68, 68),
-        "I": (154, 88, 214), "Cu": (218, 136, 78), "Pt": (176, 182, 198),
-    },
-}
-
-
-def _display_color(symbol: str, scheme: str = "bright",
-                   mono: tuple[int, int, int] | None = None) -> tuple[int, int, int]:
-    """显示色（与 structure_viewer.geometry.display_color 同一套 6 档方案）。"""
-    if scheme == "mono":
-        r, g, b = mono or (100, 116, 139)
-        return int(r), int(g), int(b)
-
-    pal = _PALETTES.get(scheme)
-    if pal and symbol in pal:
-        return pal[symbol]
-
-    r, g, b = lookup(symbol)["color"]
-    if scheme == "classic":
-        if r > 225 and g > 225 and b > 225:
-            return (168, 168, 173)
-        if r + g + b > 690:
-            k = 690 / (r + g + b)
-            return (int(r * k), int(g * k), int(b * k))
-        return (r, g, b)
-
-    if r >= 235 and g >= 235 and b >= 235:
-        return (248, 250, 252)
-    if scheme == "nature":
-        return tuple(min(255, int(c * 0.86 + 24)) for c in (r, g, b))
-    if max(r, g, b) < 115:
-        r, g, b = (int(c + (255 - c) * 0.25) for c in (r, g, b))
-    return (r, g, b)
+def _rgb(rgb):
+    return tuple(int(round(float(c)*255)) for c in rgb[:3])
 
 
 def _hex(rgb: tuple[int, int, int]) -> str:
     return "#{:02X}{:02X}{:02X}".format(*[int(round(c)) for c in rgb])
-
-
-def _blend(c1: tuple[int, int, int], c2: tuple[int, int, int],
-           t: float = 0.5) -> tuple[int, int, int]:
-    return tuple(int(round(a + (b - a) * t)) for a, b in zip(c1, c2))
 
 
 def _lighten(c: tuple[int, int, int], t: float = 0.6) -> tuple[int, int, int]:
@@ -204,26 +141,39 @@ def _build(symbols, coords, camera, bonds, appearance, bond_orders=None):
     bg = app.get("bg", "#FFFFFF")
 
     tr = _scene_transform(camera)
-    pairs, default_orders = _normalize_bonds(bonds)
-    orders = _resolve_bond_orders(pairs, bond_orders, default_orders)
-
-    atom_cols = [_display_color(s, scheme, mono) for s in symbols]
-    if bond_color is not None:
-        bond_col = tuple(int(round(c * 255.0)) for c in bond_color)
+    plan=app.get("_resolved")
+    overlay=app.get("_attribute")
+    if plan is not None:
+        pairs,orders=plan.bonds,plan.orders
+        atom_cols=[_rgb(rgb) for rgb in plan.rgb]
+        hidden=plan.hidden
+        bond_color=None
     else:
-        bond_col = None
+        pairs,default_orders=_normalize_bonds(bonds)
+        orders=_resolve_bond_orders(pairs,bond_orders,default_orders)
+        atom_cols=([_rgb(rgb) for rgb in overlay] if overlay is not None else
+                   [_rgb(display_color(s,scheme,mono,app.get("color_overrides"))) for s in symbols])
+        if overlay is not None:
+            bond_color=None
+        hidden=app.get("_hidden",())
+    bond_col=_rgb(bond_color) if bond_color is not None else None
+    if app.get("preset")=="esp_cyan_cpk":
+        orders=[1.]*len(pairs)
 
     # 空分子：给一个最小占位
     if n == 0:
         prims: list[dict] = []
     else:
         centers, w_atom = _project(tr, coords)
-        r_world = np.array([atom_radius(s) * atom_scale for s in symbols])
+        r_world = plan.radii if plan is not None else np.array([atom_radius(s) * atom_scale for s in symbols])
         r_px = r_world * _screen_scale(tr, coords)
 
         prims = []
         for i in range(n):
-            prims.append({"kind": "atom", "depth": float(w_atom[i]),
+            if i in hidden:
+                continue
+            alpha=1. if plan is None else float(plan.opacity[i])
+            prims.append({"kind": "atom","alpha":alpha, "depth": float(w_atom[i]),
                           "x": float(centers[i, 0]), "y": float(centers[i, 1]),
                           "r": float(r_px[i]), "fill": atom_cols[i]})
 
@@ -235,12 +185,19 @@ def _build(symbols, coords, camera, bonds, appearance, bond_orders=None):
         b_px = centers[jj]
         mid_world = 0.5 * (coords[ii] + coords[jj])
         mid_px, w_mid = _project(tr, mid_world)
-        w_px = 2.0 * bond_radius * _screen_scale(tr, mid_world)
+        w_px = 2.0 * (plan.widths if plan is not None else bond_radius) * _screen_scale(tr, mid_world)
         for m, (i, j) in enumerate(pairs):
             depth = float(w_mid[m])
-            col_i = bond_col if bond_col is not None else atom_cols[i]
-            col_j = bond_col if bond_col is not None else atom_cols[j]
-            prims.append({"kind": "bond", "depth": depth,
+            if i in hidden or j in hidden:
+                continue
+            fixed,alpha=bond_col,1.
+            if plan is not None:
+                rgb,alpha=plan.bond_rule(i,j)
+                fixed=_rgb(rgb) if rgb is not None else None
+                alpha=min(alpha,plan.opacity[i],plan.opacity[j])
+            col_i = fixed if fixed is not None else atom_cols[i]
+            col_j = fixed if fixed is not None else atom_cols[j]
+            prims.append({"kind": "bond", "depth": depth, "alpha":alpha,"mid":mid_px[m],
                           "x1": float(a_px[m, 0]), "y1": float(a_px[m, 1]),
                           "x2": float(b_px[m, 0]), "y2": float(b_px[m, 1]),
                           "w": float(w_px[m]), "order": orders[m],
@@ -278,7 +235,7 @@ def _build(symbols, coords, camera, bonds, appearance, bond_orders=None):
         return (y - miny + margin_px) * s
 
     # 深度排序：w 越大越远，先画（画家算法）
-    prims.sort(key=lambda p: -p["depth"])
+    prims.sort(key=lambda p: (-p["depth"],p["kind"]=="atom"))
 
     preset = str(app.get("preset", "motong"))
     is_matte = preset in ("nature_matte", "licorice")
@@ -304,20 +261,28 @@ def _build(symbols, coords, camera, bonds, appearance, bond_orders=None):
             f'</radialGradient>')
 
     body = []
-    if bg and str(bg).lower() != "transparent":
-        body.append(f'  <rect x="0" y="0" width="{width:.2f}" height="{height:.2f}" '
-                    f'fill="{bg}"/>')
     for p in prims:
         if p["kind"] == "atom":
             body.append(
                 f'  <circle cx="{tx(p["x"]):.2f}" cy="{ty(p["y"]):.2f}" '
                 f'r="{p["r"] * s:.2f}" fill="url(#{grad_id[p["fill"]]})" '
                 f'stroke="#1E293B" stroke-width="{stroke_w:.2f}" '
-                f'stroke-opacity="{stroke_op:.2f}"/>'
+                f'stroke-opacity="{stroke_op:.2f}" opacity="{p["alpha"]:.4f}"/>'
             )
         else:
             body.extend(_bond_elements(p, s, tx, ty))
 
+    legend=app.get("_legend")
+    if legend:
+        from unicodedata import east_asian_width
+        names=[v[1] for v in legend.get("groups",())] or [legend["title"]]
+        estimate=max(sum(9 if east_asian_width(c) in "WF" else 5 for c in name) for name in names)
+        requested=max(width,180.,min(480.,estimate+42.))
+        if requested>width:
+            body=[f'<g transform="translate({(requested-width)*.5:.3f} 0)">',*body,"</g>"]
+        width,height=_legend(legend,requested,height,body,defs)
+    if bg and str(bg).lower() != "transparent":
+        body.insert(0,f'  <rect x="0" y="0" width="{width:.2f}" height="{height:.2f}" fill="{bg}"/>')
     svg = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         f'<svg xmlns="http://www.w3.org/2000/svg" '
@@ -331,76 +296,83 @@ def _build(symbols, coords, camera, bonds, appearance, bond_orders=None):
     return svg, width, height
 
 
+def _line_styles(order):
+    if order >= 2.9:
+        return ((-1.15,False),(0.,False),(1.15,False))
+    if order >= 2.4:
+        return ((-1.15,False),(0.,False),(1.15,True))
+    if order >= 1.9:
+        return ((-.575,False),(.575,False))
+    if order >= 1.4:
+        return ((-.575,False),(.575,True))
+    return ((0.,order<.9),)
+
+
 def _bond_line_px(p: dict):
-    """一根键的多线（含偏移）端点（像素空间），供包围盒计算。"""
-    x1, y1, x2, y2 = p["x1"], p["y1"], p["x2"], p["y2"]
-    dx, dy = x2 - x1, y2 - y1
-    length = float(np.hypot(dx, dy))
-    if length < 1e-9:
-        return [(x1, y1)]
-    px, py = -dy / length, dx / length   # 屏幕空间法向
-    order = p["order"]
-    if 1.5 <= order < 2.0:
-        offs = [-0.575, 0.575]
-    elif order >= 3:
-        offs = [-1.15, 0.0, 1.15]
-    elif order >= 2:
-        offs = [-0.575, 0.575]
-    else:
-        offs = [0.0]
-    w = p["w"]
-    out = []
-    for o in offs:
-        ox, oy = px * o * w, py * o * w
-        out.append((x1 + ox, y1 + oy))
-        out.append((x2 + ox, y2 + oy))
-    return out
+    x1,y1,x2,y2=(p[k] for k in ("x1","y1","x2","y2"))
+    dx,dy=x2-x1,y2-y1
+    length=float(np.hypot(dx,dy))
+    if length<1.e-9:
+        return [(x1,y1)]
+    points=[]
+    for o,_ in _line_styles(p["order"]):
+        ox=-dy/length*o*p["w"]
+        oy=dx/length*o*p["w"]
+        points.extend(((x1+ox,y1+oy),(x2+ox,y2+oy)))
+    return points
 
 
 def _bond_elements(p: dict, s: float, tx, ty):
-    """一根键的 SVG 元素（双色调：半根染一端原子色；芳香键实线+虚线）。"""
-    x1, y1, x2, y2 = p["x1"], p["y1"], p["x2"], p["y2"]
-    dx, dy = x2 - x1, y2 - y1
-    length = float(np.hypot(dx, dy))
-    if length < 1e-9:
+    """Split solids and dashes at the projected 3D midpoint, without mixing colours."""
+    x1,y1,x2,y2=(p[k] for k in ("x1","y1","x2","y2"))
+    dx,dy=x2-x1,y2-y1
+    length=float(np.hypot(dx,dy))
+    if length<1.e-9:
         return []
-    ux, uy = dx / length, dy / length
-    px, py = -uy, ux                       # 屏幕空间法向
-    w = p["w"] * s
-    order = p["order"]
+    mx,my=p.get("mid",((x1+x2)/2.,(y1+y2)/2.))
+    w=p["w"]*s
+    elements=[]
+    for o,dashed in _line_styles(p["order"]):
+        ox=-dy/length*o*p["w"]
+        oy=dx/length*o*p["w"]
+        for x,y,col in ((x1,y1,p["c1"]),(x2,y2,p["c2"])):
+            dash=""
+            if dashed:
+                # Each side starts at the seam. Maintain a centred gap for fractional bonds.
+                half=float(np.hypot(mx-x,my-y))*s
+                period=half/max(2,min(12,round(half/max(1.,w*2.5))))
+                dash=f' stroke-dasharray="{.6*period:.3f} {.4*period:.3f}" stroke-dashoffset="{-.20*period:.3f}"'
+            elements.append(
+                f'  <line x1="{tx(mx+ox):.3f}" y1="{ty(my+oy):.3f}" '
+                f'x2="{tx(x+ox):.3f}" y2="{ty(y+oy):.3f}" stroke="{_hex(col)}" '
+                f'stroke-width="{w:.3f}" stroke-linecap="butt"'
+                f' opacity="{p.get("alpha",1.):.4f}"{dash}/>')
+    return elements
 
-    if 1.5 <= order < 2.0:
-        lines = [( -0.575, False), (0.575, True)]
-    elif order >= 3:
-        lines = [(-1.15, False), (0.0, False), (1.15, False)]
-    elif order >= 2:
-        lines = [(-0.575, False), (0.575, False)]
-    else:
-        lines = [(0.0, False)]
 
-    elems = []
-    for o, dashed in lines:
-        ox, oy = px * o * p["w"], py * o * p["w"]
-        ax, ay = x1 + ox, y1 + oy
-        bx, by = x2 + ox, y2 + oy
-        if dashed:
-            col = _blend(p["c1"], p["c2"])
-            elems.append(
-                f'  <line x1="{tx(ax):.2f}" y1="{ty(ay):.2f}" '
-                f'x2="{tx(bx):.2f}" y2="{ty(by):.2f}" stroke="{_hex(col)}" '
-                f'stroke-width="{w:.2f}" stroke-linecap="round" '
-                f'stroke-dasharray="{max(2.0, w * 1.5):.2f} {max(1.5, w * 1.2):.2f}"/>')
-        else:
-            mx, my = (ax + bx) / 2.0, (ay + by) / 2.0
-            elems.append(
-                f'  <line x1="{tx(ax):.2f}" y1="{ty(ay):.2f}" '
-                f'x2="{tx(mx):.2f}" y2="{ty(my):.2f}" stroke="{_hex(p["c1"])}" '
-                f'stroke-width="{w:.2f}" stroke-linecap="round"/>')
-            elems.append(
-                f'  <line x1="{tx(mx):.2f}" y1="{ty(my):.2f}" '
-                f'x2="{tx(bx):.2f}" y2="{ty(by):.2f}" stroke="{_hex(p["c2"])}" '
-                f'stroke-width="{w:.2f}" stroke-linecap="round"/>')
-    return elems
+def _legend(info, width, height, body, defs):
+    """Place a vector key below the scene, with no overlap on small structures."""
+    from xml.sax.saxutils import escape
+    width=max(width,180.)
+    swatches=info.get("groups")
+    if swatches:
+        for color,name in swatches:
+            body.append(f'<circle cx="14" cy="{height+7:.2f}" r="3.2" fill="{color}"/>')
+            text=escape(name if len(name)<=48 else name[:45]+"…")
+            body.append(f'<text x="22" y="{height+10:.2f}" font-size="8">{text}</text>')
+            height+=13
+        return width,height+6
+    stops=info["stops"]
+    gradient="".join(f'<stop offset="{i/(len(stops)-1):.6f}" stop-color="{c}"/>' for i,c in enumerate(stops))
+    defs.append(f'<linearGradient id="property">{gradient}</linearGradient>')
+    body.append(f'<text x="{width/2:.2f}" y="{height+9:.2f}" font-size="8" text-anchor="middle">{escape(info["title"])}</text>')
+    body.append(f'<rect x="10" y="{height+14:.2f}" width="{width-20:.2f}" height="6" fill="url(#property)"/>')
+    items=[(10.,"start",info["min"]),(width-10.,"end",info["max"])] if info["max"] else [(width/2,"middle",info["min"])]
+    if info["middle"]:
+        items.append((width/2,"middle","0"))
+    for x,anchor,label in items:
+        body.append(f'<text x="{x:.2f}" y="{height+31:.2f}" font-size="8" text-anchor="{anchor}">{escape(label)}</text>')
+    return width,height+39
 
 
 # ---------------------------------------------------------------- 对外 API

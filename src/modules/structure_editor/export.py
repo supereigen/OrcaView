@@ -42,16 +42,18 @@ def export_canvas(native, parent=None, default_name: str = "orca_view.png",
     （任务书 4.10.3）——直接写到 ``default_name`` 指定位置，自动递增不弹框。
     返回路径或 None。
     """
-    from PySide6.QtWidgets import QFileDialog
+    from display.save_guard import pick_output
+    from core.i18n import tr
+    guard = None
 
     img = grab_image(native)
     if img is None or img.isNull():
         return None
 
     if dialog:
-        path, _ = QFileDialog.getSaveFileName(
-            parent, "导出图像", default_name,
-            "PNG (*.png);;JPEG (*.jpg *.jpeg);;BMP (*.bmp);;TIFF (*.tiff *.tif);;所有文件 (*)")
+        path, guard = pick_output(
+            parent, tr("导出图像"), default_name,
+            "PNG (*.png);;JPEG (*.jpg *.jpeg);;BMP (*.bmp);;TIFF (*.tiff *.tif);;" + tr("所有文件 (*)"))
         if not path:
             return None
     else:
@@ -64,5 +66,5 @@ def export_canvas(native, parent=None, default_name: str = "orca_view.png",
     if not p.suffix:
         path += ".png"
         p = Path(path)
-    res = file_output.export_image(p, img, overwrite=True, dpi=300)
+    res = file_output.export_image(p, img, overwrite=dialog, auto_increment=not dialog, dpi=300, target=guard)
     return res.path if res.ok else None

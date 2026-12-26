@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 
 from core import ui_tokens as T
 from core.i18n import attach_retranslator, tr
-from core.nmr_reference import nucleus, reference, value
+from core.nmr_reference import nucleus, reference, value, display, normalize
 from core.table_colors import shift_colors, is_enabled
 from .value_table import ValueTable
 from .ui_kit import ValueColorDelegate
@@ -56,7 +56,7 @@ class NmrPanel(QWidget):
     def __init__(self, data):
         super().__init__()
         self.data = data
-        self.refs = dict(data.get("nmr_references") or {})
+        self.refs = {normalize(k): v for k,v in (data.get("nmr_references") or {}).items()}
         self.rows = data.get("nmr") or []
         self.pairs = data.get("nmr_2d") or []
         self.types = {nucleus(row): row for row in self.rows}
@@ -84,9 +84,9 @@ class NmrPanel(QWidget):
         self.combo.addItem(tr("全部"), "ALL")
         self.combo.setAccessibleName(tr("核素"))
         for key in sorted(self.types):
-            self.combo.addItem(key, key)
+            self.combo.addItem(display(key), key)
         self.use_ref = QCheckBox("σ ref")
-        self.use_ref.setToolTip(tr("使用参考屏蔽计算化学位移。取消勾选时显示屏蔽 σ。"))
+        self.use_ref.setToolTip(tr("内置参考屏蔽为近似值。取消勾选时显示屏蔽 σ。"))
         self.spin = QDoubleSpinBox()
         self.spin.setRange(-100000.0, 100000.0)
         self.spin.setDecimals(3)
@@ -251,8 +251,11 @@ class NmrPanel(QWidget):
             r = rows[i]
             k = nucleus(r)
             x, symbol = value(r, self.refs)
+            def fmt(number):
+                short = f"{number:.5f}".rstrip("0")
+                return f"{number:.2f}" if len(short.partition(".")[2]) <= 2 else short
             cells = _cells(
-                [str(r["index"] + 1), k, f"{r['isotropic']:.2f}", f"{x:.2f}" if symbol == "δ" else "—"]
+                [str(r["index"] + 1), display(k), fmt(r["isotropic"]), fmt(x) if symbol == "δ" else "—"]
             )
             cells[0].setData(Qt.UserRole, r["index"])
             if symbol == "δ" and (paint := shift_colors(x, *bounds[k], enabled=colors)):

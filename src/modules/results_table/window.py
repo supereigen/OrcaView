@@ -158,7 +158,8 @@ class ResultsTable(QDialog):
 
     def _export(self):
         import file_output
-        name, _ = QFileDialog.getSaveFileName(self, tr("导出结果"), "ORCA-results.csv", "CSV (*.csv);;TXT (*.txt)")
+        from display.save_guard import pick_output
+        name, guard = pick_output(self, tr("导出结果"), "ORCA-results.csv", "CSV (*.csv);;TXT (*.txt)")
         if not name:
             return
         path = Path(name)
@@ -169,7 +170,7 @@ class ResultsTable(QDialog):
             self._rows[self.table.item(index, 0).data(Qt.UserRole)]
             for index in range(self.table.rowCount())
         ]
-        res = file_output.export_table(path, [tr(col) for col in _COLUMNS], rows, fmt=fmt, overwrite=True)
+        res = file_output.export_table(path, [tr(col) for col in _COLUMNS], rows, fmt=fmt, overwrite=True, target=guard)
         if not res.ok:
             QMessageBox.warning(self, tr("导出失败"), res.message)
             return

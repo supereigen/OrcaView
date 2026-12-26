@@ -351,6 +351,13 @@ class SettingsDialog(QDialog):
 
     # ------------------------------------------------------------ Tab 1: 三维显示
 
+    def _open_display_layers(self):
+        if self.display_layers_requested:
+            self.display_layers_requested()
+        else:
+            from .style_editor import edit_defaults
+            edit_defaults(self)
+
     def _build_display_page(self) -> QWidget:
         page, lay = self._make_page()
 
@@ -368,6 +375,11 @@ class SettingsDialog(QDialog):
             self.combo_preset.setItemData(self.combo_preset.count() - 1, tr(spec.get("tip", "")), Qt.ItemDataRole.ToolTipRole)
         self.combo_preset.activated.connect(lambda _i=0: setattr(self, "_preset_dirty", True))
         fg.add_row(tr("默认骨架样式"), self.combo_preset)
+        self.display_layers_requested = None
+        self.display_layers = QPushButton(tr("着色、分组与视图…"), page)
+        self.display_layers.setAutoDefault(False)
+        self.display_layers.clicked.connect(self._open_display_layers)
+        fg.add_row(tr("当前结构"),self.display_layers)
 
         self.combo_mesh_quality = QComboBox(page)
         for lbl_zh, key in (

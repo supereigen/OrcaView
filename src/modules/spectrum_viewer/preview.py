@@ -60,12 +60,25 @@ def _series(spec, scale):
             lines, x, width="eV", display="nm", shape="gaussian", fwhm=width, area=False
         )
         return x, y, "nm", False, False
+    if spec.get("nmr") and spec.get("nucleus"):
+        from . import nmr_lines as nmr
+        widths = nmr.widths(spec["nucleus"], spec["options"])
+        lo, hi = nmr.limits(spec, peaks, nmr.effective(widths))
+        if not any(widths):
+            pts = [(lo, 0.)]
+            for v, weight in sorted(peaks):
+                if lo <= v <= hi:
+                    pts.extend([(v, 0.), (v, weight), (v, 0.)])
+            pts.append((hi, 0.))
+            x, y = np.asarray(pts).T
+        else:
+            x, y = nmr.sample(peaks, lo, hi, widths)
+        x, y = nmr.reduce_columns(x, y, 510)
+        return x, y, "ppm", True, False
     if spec.get("vibrational"):
         peaks = [(v * scale, y) for v, y in peaks]
     width = spec.get("fwhm", 1.0)
     lo, hi = autoscale(peaks, fwhm=width)
-    if spec.get("coordinate") == "δ" and spec.get("nucleus") in ("H", "1H", "¹H"):
-        lo, hi = 1.0, 11.0
     x, y = broaden(peaks, lo, hi, n=512, fwhm=width, shape="lorentzian")
     unit = spec.get("unit") or ("cm⁻¹" if spec.get("vibrational") else "nm")
     return x, y, unit, spec.get("invert_x", False), False
@@ -254,7 +267,8 @@ class SpectrumPage(QWidget):
             self.pick.clear()
             for key, spec in self.specs.items():
                 if spec.get("nucleus"):
-                    title = "NMR · " + spec["nucleus"]
+                    from core.nmr_reference import display
+                    title = display(spec["nucleus"]) + " NMR"
                 elif spec.get("sampled"):
                     title = sampled.title(key, spec)
                 else:
@@ -273,6 +287,12 @@ class SpectrumPage(QWidget):
         self._dirty = True
         self.caption.setText(self.pick.currentText())
         self.pick.setToolTip(self.pick.currentText())
+        if self.group == "nmr" and self.content is not None:
+            nu = self.specs.get(self.pick.currentData(), {}).get("nucleus")
+            if nu and hasattr(self.content, "combo") and self.content.combo.currentData() not in ("ALL", nu):
+                idx = self.content.combo.findData(nu)
+                if idx >= 0:
+                    self.content.combo.setCurrentIndex(idx)
         if self.isVisible():
             self._render()
 
@@ -285,7 +305,7 @@ class SpectrumPage(QWidget):
         self._dirty = False
         serial = self._serial
         key = self.pick.currentData()
-        spec = self.specs.get(key, {})
+        spec = dict(self.specs.get(key, {}))
         use_existing = self.content is not None and (self.group == "nmr" or key in ("Raman", "UV-Vis"))
         self.body.setCurrentWidget(self.content if use_existing else self.table)
         self.plot.series = None

@@ -262,7 +262,12 @@ class FieldControls(QWidget):
         self._file_state = state
         filename = self.files["molden"]
         self.basis_choice.bind(filename if self.source.currentData() == "molden" else "")
-        if not filename:
+        formatted = bool(filename and str(filename).lower().endswith((".fch", ".fchk")))
+        self.source.setItemText(self.source.findData("molden"),
+                                tr("波函数") if formatted else tr("Molden 波函数"))
+        if formatted:
+            text = tr("波函数文件无法读取。") if state == "error" else Path(filename).name
+        elif not filename:
             text = tr("未找到同名 Molden 文件，请手动选择。")
         elif state == "ready":
             text = {
@@ -316,9 +321,9 @@ class FieldControls(QWidget):
         if key == "molden":
             p, _ = QFileDialog.getOpenFileName(
                 self,
-                tr("Molden 波函数"),
+                tr("波函数"),
                 self.files["molden"],
-                "Molden (*.molden *.molden.input *.emolden *.mld)",
+                tr("波函数") + " (*.molden *.molden.input *.emolden *.mld *.fch *.fchk)",
             )
             if not p:
                 return

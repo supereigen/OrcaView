@@ -52,6 +52,9 @@ def parse_xyz(path: str | Path) -> dict:
         "is_md": is_md,
         "task": "md" if is_md else ("traj" if len(frames) > 1 else "structure"),
     }
+    for key in ("charge", "multiplicity", "program", "jobs", "job"):
+        if key in parsed and parsed[key] is not None:
+            out[key] = parsed[key]
     return out
 
 

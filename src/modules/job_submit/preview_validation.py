@@ -12,11 +12,29 @@ from . import data
 
 
 @dataclass(frozen=True)
+class Hint:
+    """Render cached diagnostics in the selected language without rescanning the input."""
+    zh: str
+    en: str
+
+    @classmethod
+    def tr(cls, text, **values):
+        return cls(tr(text, _lang="zh_CN", **values), tr(text, _lang="en_US", **values))
+
+    def __str__(self):
+        from core.i18n import get_language
+        return self.en if get_language() == "en_US" else self.zh
+
+    def __add__(self, other):
+        return Hint(self.zh + other.zh, self.en + other.en)
+
+
+@dataclass(frozen=True)
 class Diagnostic:
     line: int  # 1-based
     column: int  # Python code points, zero-based
     token: str
-    reason: str
+    reason: str | Hint
     warning: bool = False
     required: str = ""
 
@@ -182,10 +200,10 @@ def _check_block_line(block, line, offset, depth, problem):
             minimum = _INTEGER[block][key]
             param = tokens[1] if len(tokens) > 1 and tokens[1][0].casefold() != "end" else None
             if param is None:
-                problem(tokens[0][0], tr("缺少参数。"), loc)
+                problem(tokens[0][0], Hint.tr("缺少参数。"), loc)
             elif not re.fullmatch(r"\+?[0-9]{1,10}", param[0]) or int(param[0]) < minimum:
                 problem(
-                    param[0], tr("应填写不小于 {value} 的整数。", value=minimum), offset + param.start()
+                    param[0], Hint.tr("应填写不小于 {value} 的整数。", value=minimum), offset + param.start()
                 )
         elif (
             block in _FIELDS
@@ -194,14 +212,14 @@ def _check_block_line(block, line, offset, depth, problem):
             and re.fullmatch("[a-z_][a-z_0-9]{1,80}", key)
         ):
             near = get_close_matches(key, _FIELDS[block], n=1, cutoff=0.87)
-            explanation = tr("未识别 %{block} 中的参数。", block=block)
+            explanation = Hint.tr("未识别 %{block} 中的参数。", block=block)
             if near:
-                explanation += tr(" 请检查是否为 {name}。", name=near[0])
+                explanation += Hint.tr(" 请检查是否为 {name}。", name=near[0])
             problem(tokens[0][0], explanation, loc)
     for t in tokens:
         word = t[0].casefold()
         if not depth:
-            problem(word, tr("end 后有多余内容。"), offset + t.start())
+            problem(word, Hint.tr("end 后有多余内容。"), offset + t.start())
             break
         if word == "end":
             depth -= 1
@@ -297,13 +315,13 @@ def _route_check(token, version):
     ):
         return "", ""
     suggestion = get_close_matches(key, known, n=1, cutoff=0.75) if len(key) <= 64 else []
-    msg = tr("未识别的 ORCA 关键词。")
+    msg = Hint.tr("未识别的 ORCA 关键词。")
     if suggestion:
-        msg += tr(" 请检查是否为 {name}。", name=known[suggestion[0]])
+        msg += Hint.tr(" 请检查是否为 {name}。", name=known[suggestion[0]])
     return msg, ""
 
 
-def diagnose(raw, version):
+def diagnose(raw, version, *, symbols=()):
     """Return position-aware errors and non-blocking version warnings, per job.
 
     Only claim errors we can check locally. Specialist nested block grammars belong
@@ -311,7 +329,7 @@ def diagnose(raw, version):
     """
     issues = []
     if not raw.strip():
-        return [Diagnostic(1, 0, "!", tr("请输入计算关键词或输入块。"))]
+        return [Diagnostic(1, 0, "!", Hint.tr("请输入计算关键词或输入块。"))]
     block = ""
     seen = set()
     pal = {}
@@ -338,7 +356,7 @@ def diagnose(raw, version):
 
         def unclosed(start=start):
             if start:
-                issues.append(Diagnostic(*start, tr("输入块缺少 end。")))
+                issues.append(Diagnostic(*start, Hint.tr("输入块缺少 end。")))
 
         if compound:
             if re.fullmatch(r"(?i)newstep\s*;?", value):
@@ -363,7 +381,7 @@ def diagnose(raw, version):
                 continue
             if not value.startswith(("!", "%", "$")):
                 continue
-            problem(value.split()[0], tr("前面的坐标段缺少结束符 *。"))
+            problem(value.split()[0], Hint.tr("前面的坐标段缺少结束符 *。"))
             geometry = False
         if (
             value.startswith(("!", "%", "$", "*"))
@@ -378,7 +396,7 @@ def diagnose(raw, version):
             continue
         if value.startswith("!"):
             if not value.strip("! "):
-                problem("!", tr("请输入计算关键词或输入块。"))
+                problem("!", Hint.tr("请输入计算关键词或输入块。"))
             for column, token in _route_tokens(line, pos + 1):
                 msg, required = _route_check(token, version)
                 if msg:
@@ -389,7 +407,7 @@ def diagnose(raw, version):
                 r"(?i)^\*\s*(xyzfile|xyz|int|gzmt|intfile|gzmtfile)\s+([+-]?\d+)\s+(\d+)\b", value
             )
             if not header or len(header[3]) > 7 or int(header[3]) < 1:
-                problem(value, tr("请检查坐标类型、电荷与自旋多重度。"))
+                problem(value, Hint.tr("请检查坐标类型、电荷与自旋多重度。"))
             geometry = not re.match(r"(?i)^\*\s*(xyzfile|intfile|gzmtfile)\b", value)
             start = (number, pos, "*")
             continue
@@ -400,12 +418,12 @@ def diagnose(raw, version):
             start = (number, pos, head)
             depth = 1
             if block not in _BLOCKS and block not in _SCALARS:
-                problem(head, tr("未识别的 ORCA 输入指令。"))
+                problem(head, Hint.tr("未识别的 ORCA 输入指令。"))
                 block = ""
                 continue
             if block in ("pal", "maxcore"):
                 if block in seen:
-                    problem(head, tr("同一作业中重复设置了 {name}。", name=head))
+                    problem(head, Hint.tr("同一作业中重复设置了 {name}。", name=head))
                 seen.add(block)
             pos += len(head)
             if block in _SCALARS:
@@ -415,11 +433,11 @@ def diagnose(raw, version):
                 ):
                     problem(
                         field or head,
-                        tr("每核内存应为 128 至 1000000 MB 的整数。"),
+                        Hint.tr("每核内存应为 128 至 1000000 MB 的整数。"),
                         line.index(field, pos) if field else start[1],
                     )
                 elif not field:
-                    problem(head, tr("缺少参数。"), start[1])
+                    problem(head, Hint.tr("缺少参数。"), start[1])
                 block = ""
                 continue
             if block == "compound":
@@ -427,7 +445,7 @@ def diagnose(raw, version):
                 block = ""
                 continue
         if not block:
-            problem(value.split()[0], tr("此行应以 !、%、* 或 $new_job 开头。"))
+            problem(value.split()[0], Hint.tr("此行应以 !、%、* 或 $new_job 开头。"))
             continue
         if block == "pal":
             fields = list(re.finditer(r"[^\s=]+", line[pos:]))
@@ -438,41 +456,66 @@ def diagnose(raw, version):
                 at = pos + fields[i].start()
                 if key == "end":
                     if i + 1 < len(fields):
-                        problem(fields[i + 1][0], tr("end 后有多余内容。"), pos + fields[i + 1].start())
+                        problem(fields[i + 1][0], Hint.tr("end 后有多余内容。"), pos + fields[i + 1].start())
                     block = ""
                     break
                 i += 1
                 if key not in ("nprocs", "nprocs_world", "nprocs_group"):
                     problem(
-                        name, tr("%pal 中的参数无效。请使用 nprocs、nprocs_world 或 nprocs_group。"), at
+                        name, Hint.tr("%pal 中的参数无效。请使用 nprocs、nprocs_world 或 nprocs_group。"), at
                     )
                     if i < len(fields) and fields[i][0].lstrip("+-").isdigit():
                         i += 1
                     continue
                 k = "group" if key == "nprocs_group" else "total"
                 if k in pal:
-                    problem(name, tr("同一作业中重复设置了 {name}。", name=name), at)
+                    problem(name, Hint.tr("同一作业中重复设置了 {name}。", name=name), at)
                 if i == len(fields) or fields[i][0].casefold() == "end":
-                    problem(name, tr("缺少参数。"), at)
+                    problem(name, Hint.tr("缺少参数。"), at)
                     continue
                 count = fields[i][0]
                 if not re.fullmatch(r"\d{1,4}", count) or not 1 <= int(count) <= 1024:
-                    problem(count, tr("核数应为 1 至 1024 的整数。"), pos + fields[i].start())
+                    problem(count, Hint.tr("核数应为 1 至 1024 的整数。"), pos + fields[i].start())
                 else:
                     pal[k] = int(count)
                     if pal.get("group", 1) > pal.get("total", 1024):
-                        problem(count, tr("每组核数不能超过总核数。"), pos + fields[i].start())
+                        problem(count, Hint.tr("每组核数不能超过总核数。"), pos + fields[i].start())
                 i += 1
             continue
+        if block == "eprnmr":
+            content = line[pos:]
+            cutoff = re.search(r"(?i)\bSpinSpinRThresh\b\s*=?\s*(\S*)", content)
+            if cutoff:
+                import math
+                try:
+                    distance = float(cutoff[1].rstrip(";"))
+                    if not math.isfinite(distance) or distance <= 0:
+                        raise ValueError
+                except ValueError:
+                    problem(cutoff[0], Hint.tr("距离上限须为正数。"), pos+cutoff.start())
+            pairs = re.search(r"(?i)\bSpinSpinAtomPairs\b\s*=?\s*(.*)", content)
+            if pairs:
+                entries = pairs[1].split(";", 1)[0].strip()
+                entries = re.sub(r"(?i)\bend\s*$", "", entries)
+                pair = re.compile(r"\{\s*(\d{1,7}|\*)\s+(\d{1,7}|\*)\s*\}")
+                if entries and pair.sub("", entries).strip():
+                    problem(pairs[0], Hint.tr("请检查 SpinSpinAtomPairs 的核对格式。"), pos+pairs.start())
+                for match in pair.finditer(entries):
+                    values = [int(k) for k in match.groups() if k != "*"]
+                    if (len(values) == 2 and values[0] == values[1]) or (
+                            symbols and not re.search(r"(?im)^\s*\*\s*(?:int|xyz|gzmt)", raw)
+                            and any(value >= len(symbols) for value in values)):
+                        problem(match[0], Hint.tr("核对中的原子编号不正确，ORCA 从 0 开始编号。"),
+                                pos+pairs.start(1)+match.start())
         depth = _check_block_line(block, line, pos, depth, problem)
         if not depth:
             block = ""
     if block and start:
-        issues.append(Diagnostic(*start, tr("输入块缺少 end。")))
+        issues.append(Diagnostic(*start, Hint.tr("输入块缺少 end。")))
     if compound:
-        issues.append(Diagnostic(number, 0, original.strip() or "%compound", tr("输入块缺少 end。")))
+        issues.append(Diagnostic(number, 0, original.strip() or "%compound", Hint.tr("输入块缺少 end。")))
     if geometry and start:
-        issues.append(Diagnostic(*start, tr("坐标段缺少结束符 *。")))
+        issues.append(Diagnostic(*start, Hint.tr("坐标段缺少结束符 *。")))
     # Cartesian rows must be complete. Leave internal coordinates and nested
     # basis blocks to their own grammars, and preserve the supplied input.
     from core.orca_coordinates import HEADER, InvalidCoordinate, inline
@@ -486,9 +529,24 @@ def diagnose(raw, version):
             bad = raw.splitlines()[exc.line - 1]
             issues.append(
                 Diagnostic(
-                    exc.line, max(0, bad.find(exc.token)), exc.token, tr("请检查元素符号和三个坐标值。")
+                    exc.line, max(0, bad.find(exc.token)), exc.token, Hint.tr("请检查元素符号和三个坐标值。")
                 )
             )
         except ValueError:
             pass  # missing terminator already reported by the outer scanner
+    return issues
+
+
+def version_marks(raw, version):
+    """Reposition version labels when changing ORCA targets, without revalidating blocks."""
+    issues = []
+    _, minimum = _catalog()
+    for number, line in enumerate(raw.splitlines(), 1):
+        if not line.lstrip().startswith("!"):
+            continue
+        for column, token in _route_tokens(line.split("#", 1)[0], line.index("!") + 1):
+            required = minimum.get(token.casefold())
+            if required and not data.version_supports(version, required):
+                reason = data.version_message(token, version, required)
+                issues.append(Diagnostic(number, column, token, reason, True, required))
     return issues

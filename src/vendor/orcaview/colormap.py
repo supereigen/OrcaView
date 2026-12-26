@@ -97,6 +97,8 @@ ESP_COLORMAPS: dict[str, tuple[str, np.ndarray]] = {
     "rgyb": (tr("红灰蓝", _lang="zh_CN"), _interp(np.array([[.87,.1,.12],[.74,.75,.77],[.1,.27,.93]]), 257)),
     "rwg": (tr("红白绿", _lang="zh_CN"), _interp(np.array([[.83,.08,.15],[1.,1.,1.],[0.,.59,.36]]), 257)),
     "pwo": (tr("紫白橙", _lang="zh_CN"), _interp(np.array([[.37,.18,.70],[1.,1.,1.],[.93,.42,.03]]), 257)),
+    "primary": (tr("线性红白蓝", _lang="zh_CN"),
+                _interp(np.array([[1., 0., 0.], [1., 1., 1.], [0., 0., 1.]]), 257)),
 }
 
 

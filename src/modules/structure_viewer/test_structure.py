@@ -132,6 +132,25 @@ class BondMeshTests(unittest.TestCase):
         return build_bond_mesh(syms, coords, [(0, 1)], radial,
                                bond_orders=orders)
 
+    def test_cyan_sticks_preserve_bond_orders(self):
+        from .viewer import precompute_structure_buffers
+        from vendor.orcaview.molecule import resolve_preset_appearance
+
+        def buffers(preset, order):
+            return precompute_structure_buffers(
+                ["C", "O"], np.array([[0., 0., 0.], [1.2, 0., 0.]]),
+                appearance=resolve_preset_appearance(preset),
+                bond_overrides=[(0, 1, order)])
+
+        single = buffers("esp_cyan_cpk", 1.)
+        for order in (1.5, 2., 3.):
+            example = buffers("esp_cyan_cpk", order)
+            self.assertEqual(example["orders"], [order])
+            self.assertEqual(example["bm"]["faces"].shape, single["bm"]["faces"].shape)
+            self.assertEqual(example["bond_n"].shape, single["bond_n"].shape)
+        self.assertGreater(len(buffers("vmd_classic_cyan", 2.)["bm"]["faces"]),
+                           len(single["bm"]["faces"]))
+
     def test_single_vs_double(self):
         single = self._mesh([1])
         double = self._mesh([2])

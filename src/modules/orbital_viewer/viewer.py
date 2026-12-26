@@ -1701,15 +1701,16 @@ class OrbitalWindow(_OrbitalMode, OrbitalRenderQueue, QMainWindow):
         src = _P(self.path)
         default = str(src.with_name(f"{src.stem}_{tag}.{fmt}"))
         filters = {
-            "png": "PNG 图像 (*.png);;TIFF 图像 (*.tiff);;JPEG 图像 (*.jpg);;BMP 图像 (*.bmp)",
-            "tiff": "TIFF 图像 (*.tiff);;PNG 图像 (*.png);;JPEG 图像 (*.jpg);;BMP 图像 (*.bmp)",
-            "jpg": "JPEG 图像 (*.jpg);;PNG 图像 (*.png);;TIFF 图像 (*.tiff);;BMP 图像 (*.bmp)",
-            "bmp": "BMP 图像 (*.bmp);;PNG 图像 (*.png);;TIFF 图像 (*.tiff);;JPEG 图像 (*.jpg)",
-        }.get(fmt, "PNG 图像 (*.png);;TIFF 图像 (*.tiff);;JPEG 图像 (*.jpg);;BMP 图像 (*.bmp)")
-        chosen, _ = QFileDialog.getSaveFileName(self, "导出高清轨道图片", default, filters)
+            "png": "PNG (*.png);;TIFF (*.tiff);;JPEG (*.jpg);;BMP (*.bmp)",
+            "tiff": "TIFF (*.tiff);;PNG (*.png);;JPEG (*.jpg);;BMP (*.bmp)",
+            "jpg": "JPEG (*.jpg);;PNG (*.png);;TIFF (*.tiff);;BMP (*.bmp)",
+            "bmp": "BMP (*.bmp);;PNG (*.png);;TIFF (*.tiff);;JPEG (*.jpg)",
+        }.get(fmt, "PNG (*.png);;TIFF (*.tiff);;JPEG (*.jpg);;BMP (*.bmp)")
+        from display.save_guard import pick_output
+        chosen, guard = pick_output(self, tr("导出高清轨道图片"), default, filters)
         if not chosen:
             return
-        out_fmt = _P(chosen).suffix.lstrip(".").lower() or fmt
+        out_fmt = file_output.normalize_format("", chosen) or fmt
         try:
             arr = self.canvas.render_high_res(
                 ew, eh, transparent=(use_trans and out_fmt in ("png", "tiff")), supersample=ss,
@@ -1717,7 +1718,7 @@ class OrbitalWindow(_OrbitalMode, OrbitalRenderQueue, QMainWindow):
             payload = np.ascontiguousarray(arr, dtype=np.uint8)
         except Exception:  # noqa: BLE001
             payload = self.canvas.native
-        res = file_output.export_image(chosen, payload, fmt=out_fmt, overwrite=True, dpi=300)
+        res = file_output.export_image(chosen, payload, fmt=out_fmt, overwrite=True, dpi=300, target=guard)
         if res.ok:
             mode = "透明背景 · " if (use_trans and out_fmt in ("png", "tiff")) else ""
             self.lbl_status.setText(f"已导出 {out_fmt.upper()}（{mode}{ew}×{eh}）：{res.path}")

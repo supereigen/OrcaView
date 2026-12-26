@@ -377,6 +377,10 @@ class ReleaseIntegration(unittest.TestCase):
         p.with_suffix(".gbw").write_bytes(b"existing")
         with patch.object(w, "_choose_monitor_source", return_value=True), \
                 patch("PySide6.QtWidgets.QFileDialog.getOpenFileName", return_value=(str(p), "")), \
-                patch.object(w, "_show_job_monitor") as monitor:
+                patch.object(w, "_show_job_monitor") as monitor, \
+                patch("display.save_guard.decide", return_value="wave") as choose, \
+                patch.object(w, "open_file") as opened:
             w._launch_and_monitor_orca()
-        monitor.assert_called_once_with(str(p.resolve().with_suffix(".out")))
+        monitor.assert_not_called()
+        self.assertIn("wave", dict(choose.call_args.args[4]))
+        opened.assert_called_once_with(str(p.resolve().with_suffix(".gbw")))

@@ -589,6 +589,10 @@ def parse_molden(path: str | Path, *, field_mode: bool = False,
                  progress: Callable[[int, str], None] | None = None, lazy: bool = True,
                  frontier_below: int = 3, frontier_above: int = 3) -> Molden:
     p = Path(path)
+    if p.suffix.lower() in (".fch",".fchk"):
+        from .fchk import read_fchk
+        return read_fchk(p, progress=progress, lazy=lazy, field_mode=field_mode,
+                         frontier_below=frontier_below, frontier_above=frontier_above)
     try:
         checkpoint()
         st = p.stat()

@@ -98,3 +98,56 @@ ssDSO 0 0 0 iso= -11
         self.assertEqual(len(pairs), 299)
         self.assertEqual(pairs[-1]["atom_b"], 598)
         self.assertFalse(status["partial_j"])
+
+
+    def test_restricted_orca_pairs_distinguish_placeholders_and_measured_zero(self):
+        source = """NMR SPIN-SPIN COUPLING CONSTANTS
+ Number of nuclear pairs to calculate something: 2
+ NUCLEUS A = C 0 NUCLEUS B = H 1
+ (13C gnA = 1.405  1H gnB = 5.586)
+ Total spin-spin coupling tensor J (Hz):
+ J[0,1](Total) 1 1 1 iso= 7.0
+ NUCLEUS A = H 1 NUCLEUS B = F 2
+ (1H gnA = 5.586  19F gnB = 5.258)
+ Total spin-spin coupling tensor J (Hz):
+ J[1,2](Total) 0 0 0 iso= 0.000
+ SUMMARY OF ISOTROPIC COUPLING CONSTANTS J (Hz)
+        0 C   1 H   2 F
+  0 C   0.0   7.0   0.0
+  1 H   7.0   0.0   0.0
+  2 F   0.0   0.0   0.0
+ NMR spin-spin coupling calculation done
+"""
+        _, pairs, status = read_nmr(source)
+        self.assertEqual([(r["atom_a"], r["atom_b"], r["j_hz"]) for r in pairs],
+                         [(0, 1, 7.), (1, 2, 0.)])
+        self.assertTrue(pairs[-1]["printed_zero"])
+        self.assertEqual(pairs[0]["isotope_a"], "13")
+        self.assertEqual(status["skipped_pairs"], 1)
+        self.assertTrue(status["partial_j"])
+        self.assertEqual(read_nmr(source.replace("iso= 7.0", "iso= -7.0"))[2]["conflicts"], 1)
+
+    def test_appended_job_does_not_borrow_couplings(self):
+        from parsing.orca_out import parse_orca_out
+        source = """Program Version 6.1.1
+JOB NUMBER  1
+SUMMARY OF ISOTROPIC COUPLING CONSTANTS J (Hz)
+  0 H  1 H
+  0 H 0.0 7.0
+  1 H 7.0 0.0
+NMR spin-spin coupling calculation done
+JOB NUMBER  2
+CHEMICAL SHIELDING SUMMARY (ppm)
+  0 H 29. 3.
+  1 H 30. 2.
+Maximum memory used
+ORCA TERMINATED NORMALLY
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder)/"separate.out"
+            p.write_text(source)
+            for parse in (parse_orca_out, _parse_large):
+                result = parse(p)
+                self.assertFalse(result["nmr_2d"])
+                self.assertEqual(len(result["nmr"]), 2)
+                self.assertEqual(result["nmr_status"]["job"], 2)

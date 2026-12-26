@@ -297,6 +297,9 @@ def _equivalent(a, b, samples):
 
 
 def candidates(wave, xyz):
+    if getattr(wave, "provenance", "") == "fchk":
+        yield prepare(wave, "standard", xyz)
+        return
     cart = any(not sh.spherical and sh.l >= 2 for sh in wave.shells)
     schemes = ["standard", "orca", "psi4"]
     if cart:

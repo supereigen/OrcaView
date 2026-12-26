@@ -249,7 +249,8 @@ class EMPropertiesWidget(QWidget):
         self.labels_requested.emit(labels)
 
     def _export_table(self):
-        path, _ = QFileDialog.getSaveFileName(
+        from display.save_guard import pick_output
+        path, guard = pick_output(
             self, tr("导出电磁与磁共振性质"), "em_properties.csv", "CSV (*.csv);;TXT (*.txt)"
         )
         if not path:
@@ -269,7 +270,7 @@ class EMPropertiesWidget(QWidget):
         for i, r in enumerate(self._hfc_rows):
             z_idx = int(r.get("index", i))
             rows.append(["HFC_A_iso", z_idx + 1, r.get("element", ""), r.get("a_iso", ""), "MHz", str(r.get("a_tensor") or "")])
-        result = file_output.export_table(path, headers, rows, fmt=fmt, overwrite=True)
+        result = file_output.export_table(path, headers, rows, fmt=fmt, overwrite=True, target=guard)
         if not result.ok:
             from PySide6.QtWidgets import QMessageBox
             from core.i18n import tr as translate

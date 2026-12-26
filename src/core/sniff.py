@@ -18,6 +18,9 @@ KIND_CUBE = "cube"                    # .cube 密度/ESP 格点文件
 KIND_GBW = "gbw"                      # ORCA 波函数二进制（拖入自动 orca_2mkl 转 molden）
 KIND_ORCA_HESS = "orca_hess"          # ORCA 解析 Hessian（.hess：频率、简正模式、IR）
 KIND_ESD = "esd_spectrum"
+KIND_NMR_PEAKS = "nmr_peaks"
+KIND_FCHK = "fchk"
+KIND_GAUSSIAN_OUT = "gaussian_out"
 KIND_UNKNOWN = "unknown"
 
 _STRUCTURE_3D_EXTS = frozenset({
@@ -42,6 +45,8 @@ def sniff(path: str) -> str:
     ext = os.path.splitext(path)[1].lower()
 
     # GBW 是二进制，内容嗅探不适用，按扩展名直接识别
+    if ext == ".chk":
+        return KIND_UNKNOWN
     if ext == ".gbw":
         return KIND_GBW
 
@@ -76,6 +81,17 @@ def sniff(path: str) -> str:
     # ORCA 输出：需要 ORCA 横幅，或 Program Version 与 ORCA 字样同时出现（避免其他程序日志误判）
     if "* O   R   C   A *" in text or ("Program Version" in text and "ORCA" in text):
         return KIND_ORCA_OUT
+    if ext in (".fchk",".fch") and re.search(r"(?im)^Number of atoms\s+I\s+\d+", text):
+        return KIND_FCHK
+    if ext in (".out",".log",".txt","") and (
+        re.search(r"(?im)^\s*(?:Entering Gaussian System|Gaussian\s+\d+(?:,\s*Revision|\s*:)|This is part of the Gaussian\(R\))",text)
+        or (re.search(r"(?im)^\s*(?:Input|Standard|Z-Matrix) orientation\s*:", text)
+            and ("SCF Done:" in text or "Atomic" in text and "Coordinates" in text))):
+        return KIND_GAUSSIAN_OUT
+    if ext in (".gjf", ".com") and re.search(r"(?m)^\s*#",text):
+        return KIND_STRUCTURE_XYZ
+    if "NMR Spectrum simulated based on computed shieldings" in text or "NMR Peaks for atom type " in text:
+        return KIND_NMR_PEAKS
     from core.esd import NAME
     if NAME.search(base_name):
         return KIND_ESD

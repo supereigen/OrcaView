@@ -122,7 +122,7 @@ class PickingMixin:
 
     def _cached_visible_components(self, vis_ids: set[int]) -> tuple[list[list[int]], dict[int, list[int]]]:
         """按 (拓扑版本, 键数, 隐藏集) 缓存可见连通分量，消除鼠标悬停时的重复 O(N+B) DFS。"""
-        hidden_sig = frozenset(self._hidden) if self._hidden else frozenset()
+        hidden_sig = frozenset(self.display_hidden() if hasattr(self,"display_hidden") else self._hidden)
         topo_ver = getattr(self, "_topo_version", 0)
         bonds_sig = (len(self._display_bonds), id(self._display_bonds))
         key = (topo_ver, bonds_sig, hidden_sig, len(vis_ids))
@@ -190,7 +190,8 @@ class PickingMixin:
 
     def _resolve_shortcut_fragment_target(self, pos) -> list[int]:
         """解析 Ctrl/Shift+左键的片段目标：多孤立分子时优先命中光标直接指向的片段，其次回退到已选原子所属片段。"""
-        vis_ids = {i for i in range(len(self._coords)) if i not in self._hidden}
+        hidden=self.display_hidden() if hasattr(self,"display_hidden") else self._hidden
+        vis_ids = {i for i in range(len(self._coords)) if i not in hidden}
         if not vis_ids:
             return []
         comps, _ = self._cached_visible_components(vis_ids)

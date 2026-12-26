@@ -330,7 +330,7 @@ def open_appearance_dialog(
     mono_btn.clicked.connect(pick_mono)
     mono_btn.setEnabled(canvas.appearance["scheme"] == "mono")
     combo.currentIndexChanged.connect(
-        lambda _i: (apply(scheme=combo.currentData(), color_overrides=None),
+        lambda _i: (apply(scheme=combo.currentData()),
                     mono_btn.setEnabled(combo.currentData() == "mono")))
 
     h = row(tr("原子大小"))
@@ -378,7 +378,7 @@ def open_appearance_dialog(
         c = QColorDialog.getColor(initial, dlg, tr("键颜色"))
         if c.isValid():
             paint_btn(bond_btn, c.name())
-            apply(bond_color=(c.red() / 255.0, c.green() / 255.0, c.blue() / 255.0))
+            apply(bond_color=(c.red() / 255.0, c.green() / 255.0, c.blue() / 255.0), bond_uniform_explicit=True)
     bond_btn.clicked.connect(pick_bond)
 
     def on_follow(checked):
@@ -387,11 +387,11 @@ def open_appearance_dialog(
             return
         bond_btn.setEnabled(not checked)
         if checked:
-            apply(bond_color=None)
+            apply(bond_color=None,bond_uniform_explicit=False)
         else:
             color = QColor("#94A3B8")
             paint_btn(bond_btn, color.name())
-            apply(bond_color=color.getRgbF()[:3])
+            apply(bond_color=color.getRgbF()[:3],bond_uniform_explicit=True)
     cb_follow.toggled.connect(on_follow)
 
     cb_hb = QCheckBox(tr("显示氢键 / 非共价接触"))

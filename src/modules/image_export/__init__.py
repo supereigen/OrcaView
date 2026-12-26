@@ -25,18 +25,18 @@ MODULE_INFO = {
 
 def export_molecule_view(path: str | Path, target: Any, *, fmt: str = "png",
                          scale: float = 2.0, scene_dict: dict | None = None,
-                         auto_increment: bool = False) -> file_output.OutputResult:
+                         auto_increment: bool = False, guard=None) -> file_output.OutputResult:
     """统一导出分子或含表面（ESP/VDW/SAS/SES）的视图为位图或矢量图。"""
     fmt_n = file_output.normalize_format(fmt, path) or "png"
     if fmt_n in ("svg", "pdf"):
         payload = scene_dict if scene_dict is not None else target
         return file_output.export_vector(
             path, payload, fmt=fmt_n, overwrite=not auto_increment,
-            auto_increment=auto_increment,
+            auto_increment=auto_increment, target=guard,
         )
     return file_output.export_image(
         path, target, fmt=fmt_n, scale=scale,
-        overwrite=not auto_increment, auto_increment=auto_increment,
+        overwrite=not auto_increment, auto_increment=auto_increment, target=guard,
     )
 
 
@@ -93,20 +93,22 @@ class ImageExportDialog(QDialog):
 
     def _do_export(self):
         fmt = str(self.combo_fmt.currentData() or "png")
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出图像", f"{self._suggested}.{fmt}",
-            f"{fmt.upper()} (*.{fmt});;所有文件 (*)")
+        from display.save_guard import pick_output
+        from core.i18n import tr
+        path, guard = pick_output(
+            self, tr("导出图像"), f"{self._suggested}.{fmt}",
+            f"{fmt.upper()} (*.{fmt});;" + tr("所有文件 (*)"))
         if not path:
             return
         if not path.lower().endswith(f".{fmt}"):
             path += f".{fmt}"
         res = export_molecule_view(
             path, self._target, fmt=fmt, scale=self.spin_scale.value(),
-            scene_dict=self._scene_dict,
+            scene_dict=self._scene_dict, guard=guard,
         )
         self.last_result = res
         if not res.ok:
-            QMessageBox.warning(self, "导出失败", res.message)
+            QMessageBox.warning(self, tr("导出失败"), res.message)
             return
         self.accept()
 

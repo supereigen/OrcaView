@@ -158,7 +158,7 @@ class Structure2DTests(unittest.TestCase):
             save_structure(struct,x,x,frame_index=0)
             self.assertTrue(x.read_text().endswith(last))
             old = x.read_bytes()
-            with patch("file_output._atomic_write_text", side_effect=PermissionError("locked")):
+            with patch("file_output.publish", side_effect=PermissionError("locked")):
                 with self.assertRaises(OSError):
                     save_structure(struct,x,x,frame_index=1)
             self.assertEqual(x.read_bytes(),old)

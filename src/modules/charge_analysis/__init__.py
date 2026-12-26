@@ -47,6 +47,8 @@ MODULE_INFO = {
 CHARGE_SCHEMES: tuple[tuple[str, str], ...] = (
     ("nbo", "NBO"),
     ("chelpg","CHELPG"),
+    ("esp_fit","ESP fit"),
+    ("cm5","CM5"),
     ("hirshfeld", "Hirshfeld"),
     ("mulliken", "Mulliken"),
     ("loewdin", "Löwdin"),
@@ -191,7 +193,7 @@ def extract_charges(doc: dict) -> dict[str, list[dict]]:
         base=min((row.get("index",0) for row in nbo_charges),default=0)
         if base in (0,1) and sorted(row.get("index",-1) for row in nbo_charges)==list(range(base,base+len(nbo_charges))):
             out["nbo"] = [dict(row,index=row["index"]-base,normalized=True) for row in nbo_charges]
-    for key in ("hirshfeld", "mulliken", "loewdin", "mbis","chelpg"):
+    for key in ("hirshfeld", "mulliken", "loewdin", "mbis","chelpg","esp_fit","cm5"):
         rows = raw.get(key) or []
         if rows:
             out[key] = list(rows)
@@ -559,7 +561,7 @@ class ChargeAnalysisWidget(QWidget):
         self.combo.blockSignals(True)
         self.combo.clear()
         computed = [(k, lbl) for k, lbl in CHARGE_SCHEMES if k in self._schemes]
-        uncomputed = [(k, lbl) for k, lbl in CHARGE_SCHEMES if k not in self._schemes and k != "chelpg"]
+        uncomputed = [(k, lbl) for k, lbl in CHARGE_SCHEMES if k not in self._schemes and k not in ("chelpg","cm5","esp_fit")]
         for key, label in computed:
             self.combo.addItem(tr(label), key)
         for key, label in uncomputed:
@@ -1101,7 +1103,8 @@ class ChargeAnalysisWidget(QWidget):
         key, rows = self._current_rows()
         if not key or not rows:
             return
-        path, _ = QFileDialog.getSaveFileName(
+        from display.save_guard import pick_output
+        path, guard = pick_output(
             self, tr("导出原子电荷"), f"charges_{key}.csv", "CSV (*.csv);;TXT (*.txt)")
         if not path:
             return
@@ -1111,7 +1114,7 @@ class ChargeAnalysisWidget(QWidget):
             ["AtomIndex(1-based)", "Element", "Charge(e)", "Spin"],
             [[_atom_zero_index(key, r, i) + 1, r.get("element", ""), r.get("charge", 0.0), r.get("spin", "")]
              for i, r in enumerate(rows)],
-            fmt=fmt, overwrite=True,
+            fmt=fmt, overwrite=True, target=guard,
         )
         if not result.ok:
             from PySide6.QtWidgets import QMessageBox

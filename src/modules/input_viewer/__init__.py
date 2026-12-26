@@ -108,18 +108,26 @@ class InputViewerWidget(QWidget):
         from core.save_locations import suggest, remember
         suggested = suggest(source.stem + "_recovered.inp",source)
         name, _ = QFileDialog.getSaveFileName(
-            self, tr("保存 ORCA 输入"), str(suggested), tr("ORCA 输入 (*.inp);;所有文件 (*)"))
+            self, tr("保存 ORCA 输入"), str(suggested), tr("ORCA 输入 (*.inp);;所有文件 (*)"),
+            options=QFileDialog.DontConfirmOverwrite)
         if not name:
             return
         dest = Path(name)
         if dest.suffix.lower() != ".inp":
             dest = Path(name + ".inp")
-            if dest.exists() and QMessageBox.question(
-                    self, tr("另存为"), tr("文件已存在，是否覆盖？\n{path}", path=str(dest)),
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                return
-        result = file_output.export_inp(dest, self.edit.toPlainText().rstrip("\n") + "\n", overwrite=True)
+        from display.save_guard import confirm
+        approved = confirm(self, dest, run=False)
+        if approved is None:
+            return
+        dest = approved.path
+        text = self.edit.toPlainText().rstrip("\n") + "\n"
+        result = file_output.export_inp(dest, text, overwrite=True, target=approved.target)
         if result.ok:
+            try:
+                approved.written(text)
+            except OSError as exc:
+                QMessageBox.warning(self, tr("写入失败"), str(exc))
+                return
             remember(dest)
         else:
             QMessageBox.warning(self, tr("写入失败"), result.message)

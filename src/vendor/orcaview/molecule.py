@@ -11,6 +11,7 @@ from functools import lru_cache
 import numpy as np
 
 from core.elements import lookup
+from core.i18n import tr
 from vendor.orcaview.bonds import perceive_bond_orders
 
 _BRIGHT_OVERRIDES: dict[str, tuple[int, int, int]] = {
@@ -317,6 +318,21 @@ SKELETON_PRESETS: dict[str, dict] = {
         "color_overrides": {"C": (0.12, 0.13, 0.16)},
         "publication": True,
     },
+    "esp_cyan_cpk": {
+        "label": tr("亮青球棍", _lang="zh_CN"),
+        "tip": tr("青碳球棍与多点高光。所有键显示为单棍，保留原始键级。", _lang="zh_CN"),
+        "material": "cyan_beads",
+        "bg": "#FFFFFF",
+        "scheme": "bright",
+        "atom_scale": 1.66,
+        "bond_radius": 0.075,
+        "bond_color": None,
+        "color_overrides": {
+            "C": (.08, .74, .74), "O": (1., .015, .025),
+            "N": (.03, .045, 1.), "H": (.905, .90, .90),
+        },
+        "publication": True,
+    },
 }
 
 STYLE_PRESETS = SKELETON_PRESETS
@@ -335,6 +351,7 @@ def resolve_preset_appearance(preset: str, *, bg: str | None = None,
         "atom_scale": float(spec.get("atom_scale", 1.25)),
         "bond_radius": float(spec.get("bond_radius", 0.064)),
         "bond_color": spec.get("bond_color"),
+        "bond_uniform_explicit": False,
         "color_overrides": spec.get("color_overrides"),
         "publication": bool(spec.get("publication", False)),
     })
@@ -607,6 +624,8 @@ def build_ball_stick_meshes(symbols: list[str], coords: np.ndarray, *,
     n = len(symbols)
     bonds = guess_bonds_fast(symbols, pts, tol=0.45, min_dist=0.4) if n >= 2 else []
     orders = perceive_bond_orders(symbols, pts, bonds) if bonds else []
+    if app.get("preset") == "esp_cyan_cpk":
+        orders = [1.] * len(bonds)
 
     if not bonds:
         z = np.zeros((0, 3), dtype=np.float32)

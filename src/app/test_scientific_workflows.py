@@ -242,13 +242,13 @@ class RuntimeTests(unittest.TestCase):
         w = SpectrumWindow(specs, start="NMR")
         self.addCleanup(w.close)
         plot = w.plot
-        self.assertEqual((plot._xmin, plot._xmax), (1.0, 11.0))
+        self.assertEqual((plot._xmin, plot._xmax), (0.0, 11.0))
         plot.set_range(2.50, 2.55, 0.0, 1.0)
         self.assertAlmostEqual(plot._xmax - plot._xmin, 0.05)
         plot.set_range(-1.0e8, 1.0e8, 0.0, 1.0)
         self.assertLess(plot._xmax - plot._xmin, 30.0)
         plot.auto_range()
-        self.assertEqual((plot._xmin, plot._xmax), (1.0, 11.0))
+        self.assertEqual((plot._xmin, plot._xmax), (0.0, 11.0))
         plot.select_peak(0)
         self.assertTrue(plot._xmin <= plot.peaks[0][0] <= plot._xmax)
 

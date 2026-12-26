@@ -189,6 +189,8 @@ class SurfaceLayerMixin:
                     self._mesh_atoms_ghost, self._mesh_bonds_ghost):
             if vis is not None:
                 vis.visible = self._atoms_visible
+        if getattr(self,"refresh_display_legend",None):
+            self.refresh_display_legend()
         self.update()
 
     def clear_orbital_surfaces(self) -> None:

@@ -233,6 +233,8 @@ def resolve(path, m, request, xyz, electrons):
     from .field_cache import digest
 
     z, full, seen = declared(m)
+    if getattr(m,"provenance","") == "fchk":
+        return Centers(z, m.coords, "declared")
     source = companion(request.output, path)
     q = sum(z) - electrons
     # Independent Molden files need no unrelated sibling to compute a well

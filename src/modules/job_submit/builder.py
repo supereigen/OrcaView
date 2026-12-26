@@ -1002,8 +1002,32 @@ def patch_restored(text, index, before, after, n_atoms):
     parts = _JOB_BOUNDARY.split(text)
     part = parts[index * 2]
     changes = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+    if "title" in changes:
+        start_title = str(before.get("title") or "").strip()
+        new_title = str(after.get("title") or "").strip()
+        replacement = "# " + new_title + "\n" if new_title else ""
+        if start_title:
+            old_title = re.compile(r"(?m)^[ \t]*#+[ \t]*" + re.escape(start_title) + r"[ \t]*(?:\n|$)")
+            part, count = old_title.subn(lambda _: replacement, part, count=1)
+            if not count:
+                raise ValueError
+        elif replacement:
+            part = replacement + part
     if changes & {"inherit_geometry", "coord_mode"}:
-        raise ValueError
+        if before.get("_full_geometry"):
+            raise ValueError
+        placeholder = r"(?m)^# <<< GEOMETRY_JOB_\d+: [^\n]*>>>[ \t]*$"
+        inherited = "# (Inherits final geometry, charge, and multiplicity from previous job)"
+        if after.get("inherit_geometry"):
+            part = re.sub(placeholder, inherited, part)
+        elif index or re.search(placeholder, part):
+            marker = _geom_placeholder_line(index, after, n_atoms)
+            if inherited in part:
+                part = part.replace(inherited, marker, 1)
+            elif re.search(placeholder, part):
+                part = re.sub(placeholder, marker, part, count=1)
+            else:
+                part = part.rstrip() + "\n\n" + marker + "\n"
     part = patch_resources(part, after.get("nprocs") if "nprocs" in changes else None,
                            after.get("maxcore") if "maxcore" in changes else None)
     if changes & {"charge", "mult"}:
@@ -1035,10 +1059,20 @@ def patch_restored(text, index, before, after, n_atoms):
             first = i if first is None else first
             code,sep,comment = line.partition("#")
             lines[i] = re.sub(r"(?:[^\s,!()]|\([^()]*\))+", replace_token, code) + sep + comment
-        if first is None or +remove:
+        # Defaults inferred for omitted route fields need no deletion from the source.
+        implicit = {str(before.get(k) or "").casefold() for k in ("basis", "method", "task_keyword")}
+        implicit.update(("sp", "def2/j"))
+        if set(+remove) - implicit:
             raise ValueError
         if add:
-            lines[first] = lines[first].replace("!", "! " + " ".join(add.elements()) + " ", 1)
+            added = " ".join(add.elements())
+            if first is None:
+                lines.insert(0, "! " + added + "\n")
+            else:
+                line = lines[first]
+                code, mark, comment = line.partition("#")
+                tail = " #" + comment if mark else ("\n" if line.endswith("\n") else "")
+                lines[first] = code.rstrip() + " " + added + tail
         part = "".join(lines)
     if "custom_basis" in changes:
         from .mixed_basis import read_section,atom_rule
@@ -1101,7 +1135,7 @@ def patch_restored(text, index, before, after, n_atoms):
         if re.search(r"(?im)^[ \t]*" + re.escape(name) + r"\b", part):
             raise ValueError
         header = _COORD_HEADER.search(part)
-        at = header.start() if header else len(part)
+        at = header.start() if header and name.lower() != "%eprnmr" else len(part)
         part = part[:at].rstrip() + "\n\n" + block + "\n\n" + part[at:]
     # Switching between Bohr and angstroms must convert all three components
     # of the original (possibly user-edited) geometry in the same transaction.

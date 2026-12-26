@@ -30,30 +30,29 @@ class ParallelQueueMixin:
             return
         if not path.lower().endswith(".inp"):
             path += ".inp"
-        if self._scheduler.find_active(path):
-            QMessageBox.warning(
-                self,
-                tr("文件已在调度队列中"),
-                tr("该输入文件正处于排队或运行状态，请另存为新文件名以免覆盖待运行输入。"),
-            )
-            return
         from .overwrite import confirm
-        approved = confirm(self, path, run=not self.chk_sched_override.isChecked())
+        approved = confirm(self, path, run=not self.chk_sched_override.isChecked(), allow_queue=False)
         if approved is None:
             return
         import file_output
-        res = file_output.export_inp(Path(path), text, overwrite=True)
+        path = str(approved.path)
+        res = file_output.export_inp(Path(path), text, overwrite=True, target=approved.target)
         if not res.ok:
             QMessageBox.warning(self, tr("写入失败"), res.message)
             return
-        self._input_written(path)
-        self._persist_job_memory(extra_paths=[path])
-        self._scheduler.add_job(
-            path, overwrite=approved,
-            override=self.chk_sched_override.isChecked(),
-            nprocs=self.spin_sched_job_cores.value(),
-            maxcore_mb=self.spin_sched_job_mem.value(),
-        )
+        try:
+            approved.written(text)
+            self._input_written(path)
+            self._persist_job_memory(extra_paths=[path])
+            self._scheduler.add_job(
+                path, overwrite=approved,
+                override=self.chk_sched_override.isChecked(),
+                nprocs=self.spin_sched_job_cores.value(),
+                maxcore_mb=self.spin_sched_job_mem.value(),
+            )
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, tr("输入已保存，未加入队列"), f"{path}\n{exc}")
+            return
         self._refresh_parallel_queue_table()
 
     def _add_files_to_scheduler(self) -> None:
@@ -109,16 +108,23 @@ class ParallelQueueMixin:
                     if stamp!=_revision(p):
                         QMessageBox.warning(self,tr("无法启动计算"),tr("输入文件已更改，请重新确认。"))
                         continue
-                    self._scheduler.add_job(p,overwrite=approved,override=override,
-                        nprocs=self.spin_sched_job_cores.value(),maxcore_mb=self.spin_sched_job_mem.value(),
-                        verified=(stamp,peaks))
+                    try:
+                        self._scheduler.add_job(p,overwrite=approved,override=override,
+                            nprocs=self.spin_sched_job_cores.value(),maxcore_mb=self.spin_sched_job_mem.value(),
+                            verified=(stamp,peaks))
+                    except (OSError, ValueError) as exc:
+                        QMessageBox.warning(self, tr("无法启动计算"), f"{p}\n{exc}")
                 else:
                     job=self._scheduler.find_active(p)
                     if job is None or job.status!="queued":
                         return
-                    job.verified_revision=stamp
-                    if not job.override_resources:
-                        job.nprocs,job.maxcore_mb,job.peak_memory_mb=peaks
+                    from display.save_guard import review_job
+                    try:
+                        if not review_job(self, self._scheduler, job, stamp):
+                            return
+                    except (OSError, ValueError) as exc:
+                        QMessageBox.warning(self, tr("无法启动计算"), str(exc))
+                        return
             if not enqueue:
                 set_shared_scheduler_running(True)
             self._refresh_parallel_queue_table()
@@ -208,10 +214,12 @@ class ParallelQueueMixin:
             for c, txt in enumerate(vals):
                 existing = self.sched_table.item(i,c)
                 if existing is not None:
+                    existing.setToolTip(str(job.inp_path) if c != 4 else txt)
                     if existing.text()!=txt:
                         existing.setText(txt)
                     continue
                 it = QTableWidgetItem(txt)
+                it.setToolTip(str(job.inp_path) if c != 4 else txt)
                 it.setTextAlignment(
                     Qt.AlignmentFlag.AlignCenter if c > 0
                     else (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)

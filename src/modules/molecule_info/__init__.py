@@ -281,7 +281,7 @@ def electronic_structure_sections(doc: dict) -> list[tuple[str, list[tuple[str, 
              f"{r['energy_eh']:.8f} Eh") for r in nev["roots"][:12]
         ]))
     jobs = doc.get("jobs") or []
-    if len(jobs) > 1:
+    if len(jobs) > 1 and doc.get("format") != "gjf":
         out.append((tr("多作业输出"), [(tr("作业 {job}", job=j['job']),
                                     (f"{j['final_energy']:.8f} Eh" if j.get("final_energy") is not None else tr("无能量"))
                                     + (tr("（{contents}）", contents=tr("、").join(j['contains'])) if j.get("contains") else ""))
@@ -421,8 +421,6 @@ class StructureOverview(QScrollArea):
             elec_fields.append(("能量", f"{info['final_energy']:.6f} Eh"))
         add_section(tr("电子态与对称性"), elec_fields)
         if doc.get("vibration_pending") or doc.get("previous_vibration"):
-            from PySide6.QtWidgets import QPushButton, QLabel
-
             prior = doc.get("previous_vibration")
             label = (
                 tr("频率分析尚未完成")
@@ -447,23 +445,46 @@ class StructureOverview(QScrollArea):
         keywords = [line.lstrip()[1:].partition("#")[0].strip() for line in lines if line.lstrip().startswith("!")]
         route = " ".join(filter(None, keywords)) or (doc.get("route") or "").lstrip("! ").strip()
         jobs = doc.get("jobs") or []
-        if jobs:
+        self._refresh_summary = None
+        # A single imported structure should not create an empty calculation card.
+        if doc.get("program") == "Gaussian":
+            route = doc.get("gauss_route") or ""
+            if len(jobs) < 2:
+                jobs=[]
+        elif jobs:
             route = doc.get("route") or ""
-            from PySide6.QtWidgets import QComboBox, QLabel
+        if jobs:
             layout.addWidget(QLabel(tr("当前任务摘要"), body))
             choices = QComboBox(body)
             choices.addItems([tr("任务 {n}", n=j["job"]) for j in jobs])
-            detail = QLabel(body)
-            detail.setWordWrap(True)
-            detail.setTextFormat(Qt.PlainText)
+            detail = _WrappedValue("", body)
+            routes = [entry.get("gauss_route") for entry in (doc.get("job_results") or [])]
+            routes.append(doc.get("gauss_route"))
 
             def show_job(idx):
+                if idx not in range(len(jobs)):
+                    return
                 j = jobs[idx]
                 energy = j.get("final_energy")
-                detail.setText((j.get("route") or "—") + "\n" +
-                               tr("电荷 {q} · 多重度 {m}", q=j.get("charge"), m=j.get("multiplicity")) +
-                               "\n" + ("—" if energy is None else f"{energy:.10f} Eh"))
+                recorded = routes[idx] if len(routes) == len(jobs) else None
+                title = j.get("route") or recorded or j.get("title")
+                parts = [title] if title else []
+                if j.get("charge") is not None and j.get("multiplicity") is not None:
+                    parts.append(tr("电荷 {q} · 多重度 {m}", q=j["charge"], m=j["multiplicity"]))
+                if energy is not None:
+                    parts.append(f"{energy:.10f} Eh")
+                if "terminated_normally" in j:
+                    parts.append(tr("异常结束") if j.get("failed") else
+                                 tr("正常结束") if j["terminated_normally"] else tr("输出尚未结束"))
+                detail.setPlainText("\n".join(parts))
+                detail.setVisible(bool(parts))
 
+            def refresh():
+                for i, job in enumerate(jobs):
+                    choices.setItemText(i, tr("任务 {n}", n=job["job"]))
+                show_job(choices.currentIndex())
+
+            self._refresh_summary = refresh
             choices.currentIndexChanged.connect(show_job)
             choices.setCurrentIndex(len(jobs)-1)
             show_job(len(jobs)-1)
@@ -480,6 +501,10 @@ class StructureOverview(QScrollArea):
             add_section(tr("计算来源"), source, wrap=True)
         layout.addStretch(1)
         self.setWidget(body)
+
+    def on_language_changed(self):
+        if self._refresh_summary is not None:
+            self._refresh_summary()
 
     def _previous_vibration(self, group):
         """An isolated, read-only report. No actions touch the current molecule."""

@@ -16,7 +16,9 @@ from vendor.orcaview.publication import capture, render, legend_image
 from file_output import export_image
 
 
-def start(host, canvas, doc, path, options, fmt, transparent):
+def start(host, canvas, doc, path, options, fmt, transparent, *, target=None, increment=False):
+    from display import style_legend
+    key=style_legend.capture(canvas)
     w, h = options["width"], options["height"]
     try:
         scene = capture(canvas, w, h, "white" if options.get("white") else None,
@@ -115,11 +117,13 @@ def start(host, canvas, doc, path, options, fmt, transparent):
                 stage=lambda name: phase.__setitem__(0, name),
             )
             image = legend_image(image, scene.legend, options["legend"], options["legend_size"])
+            image = style_legend.composite(image,key,left=bool(scene.legend) and options["legend"]=="right")
             checkpoint()
             status[0] = 98
-            saved = export_image(path, image, fmt=fmt, overwrite=True, dpi=300)
+            saved = export_image(path, image, fmt=fmt, overwrite=not increment, target=target,
+                                 auto_increment=increment, dpi=300)
             saved.require_success()
-            return stats
+            return dict(stats, output=saved.path)
 
     def done(result, error):
         nonlocal finished
@@ -136,6 +140,6 @@ def start(host, canvas, doc, path, options, fmt, transparent):
         if error or not result:
             QMessageBox.warning(host, tr("导出失败"), str(error or tr("写入失败")))
         else:
-            host.lbl_status.setText(f"{title} · {w} × {h} · {result['seconds']:.1f} s · {path}")
+            host.lbl_status.setText(f"{title} · {w} × {h} · {result['seconds']:.1f} s · {result['output']}")
 
     run_in_background(work, on_done=done)

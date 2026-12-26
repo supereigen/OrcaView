@@ -914,9 +914,11 @@ class OrbitalLevelListWidget(QWidget):
         """导出全部轨道能量数据（CSV / TSV），经由唯一写出层 file_output.export_table 落盘。"""
         if not self._entries or self._uco:
             return False
+        guard = None
         path = out_path
         if not path:
-            path, _ = QFileDialog.getSaveFileName(
+            from display.save_guard import pick_output
+            path, guard = pick_output(
                 self,
                 tr("导出轨道能量"),
                 "orbital_energies.csv",
@@ -936,7 +938,7 @@ class OrbitalLevelListWidget(QWidget):
             fmt="txt" if is_tsv else "csv",
             delimiter="\t" if is_tsv else ",",
             excel_bom=not is_tsv,
-            overwrite=True,
+            overwrite=True, target=guard,
         )
         if res.ok and self.btn_export_energies.isVisible():
             import os

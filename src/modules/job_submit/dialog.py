@@ -399,7 +399,7 @@ class JobSubmitDialog(
 
         import file_output as _fo
         self._scheduler = get_shared_scheduler(
-            inp_writer=lambda p, txt: _fo.export_inp(p, txt, overwrite=True)
+            inp_writer=lambda p, txt: _fo.export_inp(p, txt, overwrite=False)
         )
 
         self._build_ui()
@@ -442,7 +442,7 @@ class JobSubmitDialog(
         self._help_button.setAccessibleName(tr("使用帮助"))
         self._fit_form_labels()
         if getattr(self,"_preview_checked",False):
-            self._check_manual_text(focus=False)
+            self._refresh_version_marks()
         self.method_options.refresh()
         if self.method_combo.panel is not None and self.method_combo.panel.isVisible():
             self.method_combo.panel.refresh()
@@ -615,10 +615,10 @@ class JobSubmitDialog(
             _add_block("%freq\n  DoVCD true\nend")
             target_tab = "task"
         elif k_low == "spec:nmr2d":
+            from .nmr_options import request
             _set_task("nmr")
-            nuc_lines = "\n".join(f"  Nuclei = all {el} {{ shift, ssall }}" for el in unique_elems)
-            _add_block(f"%eprnmr\n{nuc_lines}\nend")
-            target_tab = "resources"
+            _add_block(request(unique_elems, (), 5.))
+            target_tab = "task"
         elif k_low in ("spec:fluorescence", "spec:phosphorescence", "spec:esd_abs"):
             from .esd_options import BLOCK
             task = {"spec:fluorescence":"FLUOR", "spec:phosphorescence":"PHOSP",
@@ -771,10 +771,6 @@ class JobSubmitDialog(
         handle = splitter.handle(1)
         self._btn_to_form = handle.to_form
         self._btn_resync = handle.to_preview
-        self._btn_resync.setEnabled(False)
-        self._btn_resync.clicked.connect(self._regenerate_preview)
-        self._btn_to_form.setEnabled(False)
-        self._btn_to_form.clicked.connect(self._sync_preview_to_form)
         splitter.setSizes([608, 448])
         splitter.setStretchFactor(0, 57)
         splitter.setStretchFactor(1, 43)
@@ -1098,6 +1094,10 @@ class JobSubmitDialog(
         sv.addLayout(s_inner)
         self.scan_row.hide()
         lay.addWidget(self.scan_row)
+        from .nmr_options import NmrOptions
+        self.nmr_options = NmrOptions(self, page)
+        lay.addWidget(self.nmr_options)
+        self.nmr_options.hide()
 
         # ---- 固定于常规设置正下方的低调 4 字「高级设置」复选框 ----
         lay.addWidget(_hline(page))
@@ -2077,6 +2077,7 @@ class JobSubmitDialog(
         self.extra_blocks_edit = QPlainTextEdit(self._res_adv_box)
         self.extra_blocks_edit.setFont(_mono_font(8.8))
         self.extra_blocks_edit.setFixedHeight(104)
+        self.nmr_options.bind(self.extra_blocks_edit)
         self.extra_blocks_edit.setPlaceholderText("%output\n  Print[P_Basis] 2\nend")
         from .esd_options import EsdOptions
         self.esd_options = EsdOptions(self.extra_kw_edit, self.extra_blocks_edit, self._res_adv_box)
@@ -2724,8 +2725,7 @@ class JobSubmitDialog(
         if self._summary_user_edited:
             self._refresh_version_constraints(allow_fallback=False)
             self._refresh_task_method_templates()
-            self._check_manual_text(focus=False)
-            self._btn_to_form.setEnabled(True)
+            self._refresh_version_marks()
             return
         self._refresh_version_constraints(allow_fallback=True)
         self._on_method_changed()
@@ -2822,12 +2822,12 @@ class JobSubmitDialog(
             self._updating_summary = True
             self.summary_edit.setPlainText(raw_s)
             self._updating_summary = False
+            self._echo_baseline = self.collect_settings()
+            self._parsed_controls = None
             self._sync_badge.setText(tr("已恢复上次编辑"))
             self._sync_badge.setStyleSheet(
                 f"background: {T.ACCENT_SOFT}; color: {T.ACCENT}; border-radius: 9px; padding: 1px 7px;"
             )
-            self._btn_resync.setEnabled(True)
-            self._btn_to_form.setEnabled(True)
         else:
             self._force_refresh()
         return True
@@ -2853,12 +2853,10 @@ class JobSubmitDialog(
                     original = (seed[:simple.start()]+seed[simple.end():]).strip()
                     # Preserve comments, custom blocks and manual spelling on subsequent edits.
                     self.summary_edit.setPlainText(original)
-                    self._sync_preview_to_form()
                 return
             self.summary_edit.setPlainText(seed)
             self._verbatim_input = True
             self._geom_card.hide()
-            self._sync_preview_to_form()
             return
 
         # An explicit handoff takes precedence over a previous calculation on this document.
@@ -3147,6 +3145,7 @@ class JobSubmitDialog(
             self._verbatim_input = False
             self._geom_card.show()
             self._active_raw_template = raw_tpl
+            self._echo_baseline = self.collect_settings()
             self._summary_user_edited = True
             self._updating_summary = True
             self.summary_edit.setPlainText(raw_tpl)
@@ -3155,8 +3154,6 @@ class JobSubmitDialog(
             self._sync_badge.setStyleSheet(
                 f"background: {T.ACCENT_SOFT}; color: {T.ACCENT}; border-radius: 9px; padding: 1px 7px;"
             )
-            self._btn_resync.setEnabled(True)
-            self._btn_to_form.setEnabled(True)
             return
 
         tpl_jobs = tpl.get("jobs") or []
@@ -3341,6 +3338,7 @@ class JobSubmitDialog(
         self.nroots_row.setVisible(key in _TD_TASKS)
         self._neb_section.setVisible(key in _NEB_TASKS)
         self.scan_row.setVisible(key in ("scan", "scants"))
+        self.nmr_options.setVisible(key == "nmr")
         # 下方独立高级设置面板（展开时单列于复选框下方）
         self._task_adv_panel.setVisible(adv_task)
         self._geom_adv_box.setVisible(key in _OPT_TASKS)
@@ -3794,6 +3792,12 @@ class JobSubmitDialog(
         if not path.lower().endswith(".inp"):
             path += ".inp"
         target = Path(path)
+        from .overwrite import confirm
+        approved = confirm(self, target, run=run and not self.uses_ssh, allow_queue=not run)
+        if approved is None:
+            return
+        target = approved.path
+        path = str(target)
         if run and not self.uses_ssh:
             from core.esd import kind
             from core.esd_input import prepare
@@ -3804,41 +3808,39 @@ class JobSubmitDialog(
                     progress.pause()
                 else:
                     prepare(text, target)
-        from .overwrite import confirm
-        approved = confirm(self, target, run=run and not self.uses_ssh)
-        if approved is None:
-            return
         import file_output
 
         if progress:
             progress.stage(28, tr("正在保存输入文件…"))
-            res = progress.run(lambda: file_output.export_inp(target, text, overwrite=True))
+            res = progress.run(lambda: file_output.export_inp(target, text, overwrite=True, target=approved.target))
         else:
-            res = file_output.export_inp(target, text, overwrite=True)
+            res = file_output.export_inp(target, text, overwrite=True, target=approved.target)
         if not res.ok:
             QMessageBox.warning(self, tr("写入失败"), res.message)
             return
         if progress:
             progress.stage(46,tr("正在准备计算…"))
+        try:
+            approved.written(text)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, tr("已写入，文件已变化"), str(exc))
+            return
         self.saved_path = path
         self._input_written(path)
         self._memory_cleared_by_reset = False
         self._persist_job_memory(extra_paths=[path])
         if run and self.uses_ssh:
-            self._submit_remote([(target, text)])
+            self._submit_remote([(target, text)], expected={target: approved.input_stamp})
             return
         if run:
             if progress:
                 progress.stage(58,tr("正在启动 ORCA…"))
             try:
-                if approved:
-                    self._run_requested(path, overwrite=approved)
-                else:
-                    self._run_requested(path)
+                self._run_requested(path, overwrite=approved)
             except (OSError, ValueError) as exc:
                 if progress:
                     progress.pause()
-                QMessageBox.warning(self, tr("输入已保存，启动失败"), str(exc))
+                QMessageBox.warning(self, tr("输入已保存，启动失败"), f"{path}\n{exc}")
                 return
             if progress:
                 progress.finish()

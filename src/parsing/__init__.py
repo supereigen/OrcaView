@@ -82,6 +82,12 @@ def parse_file(path: str | Path, *, output_dir: str | Path | None = None,
 
     if kind == sniff.KIND_ORCA_OUT:
         doc = parse_orca_out(p, progress=progress)
+    elif kind == sniff.KIND_GAUSSIAN_OUT:
+        from .gaussian_output import parse_output
+        doc = parse_output(p, progress=progress)
+    elif kind == sniff.KIND_FCHK:
+        from core.fchk import metadata, read_fchk
+        doc = metadata(read_fchk(p,progress=progress))
     elif kind == sniff.KIND_ORCA_HESS:
         if progress:
             progress(40, "解析 ORCA Hessian 文件")

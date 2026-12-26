@@ -64,6 +64,7 @@ class Request:
     retry: str = ""
     version: str = ""
     size: int = 0
+    save_target: object = None
 
 
 @dataclass

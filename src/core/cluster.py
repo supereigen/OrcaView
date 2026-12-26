@@ -207,6 +207,10 @@ class _DependencyError(SSHError):
     pass
 
 
+class _NotSent(SSHError):
+    """Failure before the remote scheduler could receive an instruction."""
+
+
 def execute(profile, program):
     profile.validate()
     try:
@@ -219,7 +223,12 @@ def execute(profile, program):
     if proc.returncode == 74 and "exit 74" in program:
         raise _DependencyError(tr("集群缺少 base64，请改用远程 Hessian 路径。"))
     if proc.returncode == 255:
-        raise SSHError(_connection_error(proc.stderr))
+        message = _connection_error(proc.stderr)
+        if any(marker in proc.stderr.lower() for marker in
+               (b"host key verification", b"host identification has changed", b"permission denied (publickey",
+                b"unprotected private key", b"could not resolve hostname", b"connection refused")):
+            raise _NotSent(message)
+        raise SSHError(message)
     if proc.returncode:
         raise SSHError(tr("集群命令执行失败（退出码 {n}），请核对命令、环境和目录权限。", n=proc.returncode))
     return proc.stdout.decode("utf-8", "replace")
@@ -241,13 +250,21 @@ def submitted_id(kind, response):
     raise SSHError(tr("未识别提交返回的作业号。"))
 
 
-def submit_input(cluster, text, filename, *, dependencies=None, target=None):
+class UnknownSubmission(SSHError):
+    """The command could have reached the scheduler. Never enqueue it for retry."""
+    def __init__(self, receipt, name):
+        self.receipt = receipt
+        super().__init__(tr("提交未确认，请先在队列核对 {name}，避免重复提交。", name=name))
+
+
+def submit_input(cluster, text, filename, *, dependencies=None, target=None, receipt_source=None):
     from core.orca_scheduler import resource_peaks
     from core.cluster_jobs import Job
     cluster.validate(submit=True)
     if not text.strip() or "\x00" in text or len(text.encode("utf-8")) > 16 * 1024 * 1024:
         raise SSHError(tr("请选择非空且不超过 16 MiB 的文本输入文件。"))
     from core.esd import kind as esd_kind
+    original = text
     attachments = ""
     if esd_kind(text):
         from core.esd_input import prepare
@@ -275,15 +292,32 @@ cat > submit.sh <<'{delimiter}'
 {delimiter}
 chmod 700 submit.sh
 printf '%s\\n' 'OV_DIR_{nonce}' "$PWD"
-( {command} ) </dev/null
+if ( {command} ) </dev/null > .ov-response; then
+    mv .ov-response .ov-submitted
+    cat .ov-submitted
+else
+    printf '%s\\n' 'OV_REJECTED_{nonce}'
+fi
 """
+    from . import submission_receipts as receipts
+    record = receipts.begin(cluster, receipt_source, original, name) if receipt_source else None
     try:
-        reply = execute(cluster.profile, program)
+        reply = execute(cluster.profile, program).replace("\r\n", "\n")
         directory, response = reply.split("OV_DIR_" + nonce + "\n", 1)[1].split("\n", 1)
+        if response.strip() == "OV_REJECTED_" + nonce:
+            raise _DependencyError(tr("调度器拒绝提交，请检查脚本和队列设置。"))
         job_id = submitted_id(cluster.kind, response)
-    except _DependencyError:
+    except (_NotSent, SSHConfigurationError):
+        receipts.finish(record, "not-sent")
         raise
-    except (SSHError, IndexError, ValueError) as exc:
-        detail = str(exc) if isinstance(exc, SSHError) else ""
-        raise SSHError(tr("提交未确认，请先在队列核对 {name}，避免重复提交。", name=name) + detail) from None
+    except _DependencyError:
+        receipts.finish(record, "rejected")
+        raise
+    except (SSHError, IndexError, ValueError, OSError):
+        raise UnknownSubmission(record, name) from None
+    try:
+        receipts.finish(record, "confirmed", job_id)
+    except (OSError, ValueError, SSHError):
+        # The job id remains authoritative even if the local history is read-only.
+        pass
     return Job(job_id, "SUBMITTED", name, directory, directory + "/job.out")

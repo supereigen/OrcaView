@@ -327,6 +327,39 @@ class RayTests(unittest.TestCase):
         merged = a[...,:3]*opacity+255.*(1.-opacity)
         self.assertLessEqual(abs(merged-c[...,:3]).max(), 1.5)
 
+    def test_illustration_alpha_and_old_renderer_guard(self):
+        from unittest.mock import patch
+        from .geometry import icosphere
+        from vendor.orcaview.lighting import SURFACE_STYLE_PRESETS
+        from vendor.orcaview.colormap import get_esp_lut
+        lut = get_esp_lut("primary_r")
+        np.testing.assert_allclose(lut[::128], [[0, 0, 1], [1, 1, 1], [1, 0, 0]])
+        v, f = icosphere(3)
+        v = np.asarray(v, dtype=np.float32)
+        c = np.tile([.2, .4, .8], (len(v), 1))
+        camera = np.array([-1,1,0,2,0,0,0,-2,0,0,0,60,-.4,.65,.8,0])
+        for style, amount in (("esp_clear_rim", .26), ("esp_deep_glass", .7)):
+            cfg = SURFACE_STYLE_PRESETS[style]
+            flags = 10 | (cfg["esp_profile"] << 4)
+            part = (v*.88, f, v, c, amount, .1, 75., float(flags))
+            scene = publication.Scene([part], camera, [0,0,1,3], (1.,1.,1.))
+            scene.materials = np.tile([1.,0.,cfg["outline"],1.], (4,1))
+            with patch.object(publication, "library", return_value=object()):
+                with self.assertRaises(RuntimeError):
+                    publication.render(scene, 96, 96, 4, True)
+            im, _ = publication.render(scene, 96, 96, 4, True, workers=1)
+            self.assertEqual(im[1, 1, 3], 0)
+            self.assertGreater(im[48, 48, 3], 0)
+            self.assertGreater(int(im[48, 86, 3]) - int(im[48, 48, 3]), 45)
+            straight = im[..., :3].astype(float)
+            alpha = im[..., 3:] / 255.
+            white, _ = publication.render(scene, 96, 96, 4, False, workers=1)
+            self.assertLessEqual(np.abs(straight*alpha+255.*(1-alpha)-white[..., :3]).max(), 1.6)
+            scene.materials[2, 3] = 0
+            flat, _ = publication.render(scene, 96, 96, 4, True, workers=1)
+            self.assertAlmostEqual(float(flat[48, 48, 3]), amount*255, delta=1.)
+            self.assertAlmostEqual(float(flat[48, 86, 3]), amount*255, delta=1.)
+
     def test_esp_fill_light_and_alpha_leave_orbitals_independent(self):
         from .geometry import icosphere
         v, faces = icosphere(3)

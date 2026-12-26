@@ -64,6 +64,9 @@ class NMRRecords:
         self._invalid_pairs = set()
         self._shield_summary = set()
         self._tensor_pairs = set()
+        self._expected_pairs = None
+        self._isotopes = {}
+        self._masked = set()
         self._matrix_pairs = set()
         self._columns = []
         self._matrix_elements = set()
@@ -110,6 +113,19 @@ class NMRRecords:
         if k in self._invalid_pairs:
             return
         value *= unit
+        if not math.isfinite(value):
+            self._matrix_bad = True
+            return
+        if matrix and k not in self._tensor_pairs and not value and self._expected_pairs is not None:
+            # ORCA prints 0.000 for pairs excluded by SpinSpinAtomPairs or RThresh.
+            # A genuine computed zero has a tensor, or every pair was requested.
+            self._masked.add(k)
+        if k in self.pairs and not (matrix and k in self._matrix_pairs):
+            if not math.isclose(value, self.pairs[k]["j_hz"], abs_tol=0.001, rel_tol=1.e-7):
+                self._matrix_bad = True
+                self._invalid_pairs.add(k)
+                self.pairs.pop(k, None)
+                return
         if k in self._matrix_pairs and matrix:
             if not math.isclose(value, self.pairs[k]["j_hz"], abs_tol=1.0e-8, rel_tol=1.0e-8):
                 self._matrix_bad = True
@@ -227,6 +243,9 @@ class NMRRecords:
             self.section = "coupling"
             self._section_unit = self._coupling_unit = _hz(upper)
             self._invalid_pairs.clear()
+            self._expected_pairs = None
+            self._isotopes.clear()
+            self._masked.clear()
             self._matrix_bad = False
             self.coupling_done = False
             self.pairs.clear()
@@ -258,6 +277,11 @@ class NMRRecords:
                     self._add_shield(self._nucleus, round(iso * self._shield_unit, 9))
                 self._nucleus = None
         elif self.section == "coupling" or upper.startswith("NUCLEUS A"):
+            if upper.startswith("NUMBER OF NUCLEAR PAIRS TO CALCULATE SOMETHING"):
+                count = line.partition(":")[2].strip()
+                if count.isdigit() and len(count) <= 10:
+                    self._expected_pairs = int(count)
+                return None
             if m := _PAIR.match(line):
                 self.section = "coupling"
                 self._pair = _identity(m[1]), _identity(m[2])
@@ -277,6 +301,14 @@ class NMRRecords:
                 return "coupling"
             if not self._pair:
                 return None
+            if "GNA" in upper and "GNB" in upper:
+                masses = re.findall(r"(\d+)\s*([A-Za-z]{1,2})\s+gn[AB]\s*=", line, re.I)
+                if len(masses) == 2:
+                    for (idx, symbol), (mass, element) in zip(self._pair, masses):
+                        if element.capitalize() != symbol or self._isotopes.setdefault(idx, mass) != mass:
+                            self._matrix_bad = True
+                            self._invalid_pairs.add(tuple(sorted(a for a, _ in self._pair)))
+                return None
             if upper.startswith(("TOTAL SPIN-SPIN COUPLING", "TOTAL J COUPLING")):
                 self._coupling_unit = _hz(upper) or self._coupling_unit
                 self._tensor_total = True
@@ -290,8 +322,20 @@ class NMRRecords:
                 self._pair = None
         return None
 
+    def _unreported(self):
+        if self._expected_pairs is None:
+            return set()
+        n = len(self._matrix_elements)
+        if self._expected_pairs == n * (n - 1) // 2 and not self._tensor_pairs:
+            return set()
+        return self._masked - self._tensor_pairs
+
     def status(self):
+        omitted = self._unreported()
         partial_j = (
+            bool(omitted)
+            or (self._expected_pairs is not None and len(self.pairs) - len(omitted) != self._expected_pairs)
+            or
             self._matrix_bad
             or self._matrix_started
             and (
@@ -312,14 +356,27 @@ class NMRRecords:
         )
         return dict(
             shield_count=len(self.shields),
-            pair_count=len(self.pairs),
+            pair_count=len(self.pairs) - len(omitted),
+            skipped_pairs=len(omitted),
+            requested_pairs=self._expected_pairs,
             partial_shield=bool(partial_s),
             partial_j=bool(partial_j),
             conflicts=len(self._invalid_pairs),
         )
 
     def results(self):
-        return (list(self.shields.values()), [self.pairs[k] for k in sorted(self.pairs)], self.status())
+        missing = self._unreported() | self._invalid_pairs
+        rows = [dict(row, isotope=self._isotopes[i]) if i in self._isotopes else row
+                for i, row in self.shields.items()]
+        pairs = []
+        for key in sorted(self.pairs):
+            if key not in missing:
+                record = self.pairs[key].copy()
+                for side, num in zip(("a", "b"), key):
+                    if num in self._isotopes:
+                        record["isotope_" + side] = self._isotopes[num]
+                pairs.append(record)
+        return rows, pairs, self.status()
 
 
 def read_nmr(source, encoding=None):

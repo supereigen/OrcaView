@@ -150,3 +150,21 @@ ELEMENT_CATEGORY_COLORS = {
     "actinide": ("#FBECE6", "#9A3412"),
     "unknown": ("#F2F4F7", "#475467"),
 }
+
+# Scientific display palettes. Values are stored independently from UI themes.
+DISPLAY_PALETTES = {
+    "soft": ("#4882BD","#E18452","#47A38C","#9374B7","#CA697E","#97A63D","#50A4BC","#CA9041"),
+    "distinct": ("#0072B2","#E69F00","#009E73","#CC79A7","#56B4E9","#D55E00","#F0E442","#474747"),
+    "layers": ("#173E78","#275FA9","#3888BD","#4BADC0","#7DC9BA","#AACB8E","#E1B554","#E18A37"),
+    "single": ("#4385B8",),
+}
+DISPLAY_DIVERGING = ("#CF3232","#FFFDFC","#1559BC")
+DISPLAY_SEQUENTIAL = ("#EEFAF6","#75C9BE","#367DA8","#24335C")
+DISPLAY_MISSING = "#AAB0B9"
+DISPLAY_DIVERGING_SAFE = ("#C56516", "#FAFBFD", "#2755A2")
+DISPLAY_DEFAULT_BOND = "#929AA5"
+DISPLAY_SWATCHES = (
+    "#175DBB","#119FBC","#079475","#84B547","#F0C83B","#EE7D31","#EB3C46",
+    "#BD4189","#7E59C3","#312C6F","#243649","#626F7C","#BAC4D0","#FAFAFA",
+)
+DISPLAY_SEQUENTIAL_SAFE = ("#FFF8DE", "#E9B974", "#9C646E", "#3A284F")

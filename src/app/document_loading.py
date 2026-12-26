@@ -172,7 +172,7 @@ class DocumentLoadingMixin:
                 )
             return
         path = doc["path"]
-        if doc["kind"] == sniff.KIND_MOLDEN:
+        if doc["kind"] in (sniff.KIND_MOLDEN, sniff.KIND_FCHK):
             path = doc.get("molden_path", path)
             if "molden_result" in doc:
                 finish, result, error = doc.pop("molden_result")
@@ -210,7 +210,10 @@ class DocumentLoadingMixin:
                 self._emit_v2_progress(88, f"正在构建分子三维结构网格（{len(parsed.atoms)} 原子）…", doc=doc)
                 pre = precompute_structure_buffers(parsed.symbols, parsed.coords, quality_snap, app_snap)
                 self._emit_v2_progress(97, "正在准备分子轨道面板…", doc=doc)
-                context={}
+                context = dict(getattr(parsed, "metadata", {}))
+                if getattr(parsed,"provenance","")=="fchk":
+                    from core.fchk import orbital_rows
+                    context["orbital_energies"] = orbital_rows(parsed)
                 if str(original_wave).lower().endswith((".gbw",".molden",".molden.input")):
                     peer=Path(str(original_wave)[:-6] if str(original_wave).lower().endswith(".molden.input") else original_wave).with_suffix(".out")
                     try:
@@ -277,7 +280,8 @@ class DocumentLoadingMixin:
                     counts[s] = counts.get(s, 0) + 1
                 formula = hill_formula(counts)
                 self.setWindowTitle(f"{APP_NAME} — {doc['title']}")
-                self._set_header(formula, n_atoms=len(parsed.symbols), n_faces=self.canvas.face_count)
+                self._set_header(formula, context.get("charge"), context.get("multiplicity"),
+                                 n_atoms=len(parsed.symbols), n_faces=self.canvas.face_count)
                 self.lbl_status.setText(
                     tr("{name} · {atoms} 原子 · {count} 条分子轨道", name=doc["title"],
                        atoms=len(parsed.atoms), count=len(parsed.orbitals))
@@ -396,6 +400,13 @@ class DocumentLoadingMixin:
         load_gen = int(doc.get("_load_gen", 0)) + 1
         doc["_load_gen"] = load_gen
         doc["_file_sig"] = self._file_signature(doc.get("path"))
+        if str(doc.get("path")).lower().endswith((".inp", ".xyz")):
+            from core.file_guard import revision
+            try:
+                doc["_loaded_stamp"] = revision(doc["path"])
+            except OSError:
+                doc["_loaded_stamp"] = ()
+            doc.pop("_saved_stamp", None)
         self._show_loading(f"正在载入 {doc['title']} …", doc=doc)
 
         quality_snap = settings.get("mesh_quality", "high")
@@ -506,13 +517,16 @@ class DocumentLoadingMixin:
             run_in_background(_peek_loader, (path,), on_done=_peek_done, token=token)
             return
 
-        if doc["kind"] == sniff.KIND_ORCA_HESS:
+        if doc["kind"] in (sniff.KIND_ORCA_HESS, sniff.KIND_GAUSSIAN_OUT):
             def loader(p):
                 import parsing
                 data = parsing.parse_file(
                     p, write_json=True, async_write=True,
                     progress=lambda pct, st: self._emit_v2_progress(min(82, pct), st, doc=doc),
                 )
+                if doc["kind"] == sniff.KIND_GAUSSIAN_OUT:
+                    from core.fchk import companion
+                    data["_associated_wave"] = companion(p, data)
                 pre = None
                 if isinstance(data, dict) and data.get("geometry"):
                     self._emit_v2_progress(86, f"正在构建分子三维结构网格（{len(data['geometry'])} 原子）…", doc=doc)
@@ -642,7 +656,8 @@ class DocumentLoadingMixin:
         self.panel.set_quality(quality)
         self.panel.set_elements(symbols)
         self.panel.show_selection("")
-        self._restore_reload_camera(doc)
+        if not doc or not doc.get("_reload_display"):
+            self._restore_reload_camera(doc)
 
         counts: dict[str, int] = {}
         for s in symbols:
@@ -688,6 +703,13 @@ class DocumentLoadingMixin:
         if not (doc or {}).get("_ssh_mirror"):
             settings.set("last_dir", os.path.dirname(path))
         self._current_path = path
+        wave = data.pop("_associated_wave", None)
+        if doc is not None and wave is not None:
+            from display.right_panel import DeferredPage
+            doc["gaussian_partner"] = wave.source
+            doc["orbital_page"] = DeferredPage(
+                lambda: self._attach_orbital_panel(doc, wave.source, wave, select_tab=False, mount=False),
+                persistent=True)
         self._meta = data
         self._vib_base = None
         self._vib_active = None
@@ -774,8 +796,9 @@ class DocumentLoadingMixin:
 
         ver = data.get("orca_version") or "?"
         task = data.get("task") or "?"
-        self.lbl_status.setText(
-            f"{os.path.basename(path)} · ORCA {ver} · {task}")
+        program = data.get("program", "ORCA")
+        version = data.get("program_version") or (ver if program=="ORCA" else "")
+        self.lbl_status.setText(f"{os.path.basename(path)} · {program} {version} · {task}")
         # opt / TS / IRC / SCAN / NEB 任务：自动弹出能量曲线；非此类任务则清空隐藏旧曲线避免残留
         if (data.get("is_opt") or data.get("is_ts") or data.get("is_irc")
                 or data.get("is_scan") or data.get("is_neb")):
@@ -891,6 +914,9 @@ class DocumentLoadingMixin:
         quality = settings.get("mesh_quality", "high")
         self._quality = quality
         self.canvas.set_surface_context(source_path=path, charges=None)
+        self.canvas.explicit_graph=bool(self._meta.get("explicit_graph"))
+        if self.canvas.explicit_graph and not bonds:
+            precomputed=None
         self.canvas.load_structure(symbols, coords, quality, precomputed=precomputed, bond_overrides=bonds)
         self.panel.set_quality(quality)
         self.panel.set_elements(symbols)

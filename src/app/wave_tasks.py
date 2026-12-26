@@ -62,6 +62,9 @@ def association(host, doc, parsed):
     symbols, coords = host._extract_last_step_geometry(doc)
     if symbols and not host._orbital_geometry_matches(symbols, coords, parsed):
         return "mismatch"
+    if getattr(parsed, "provenance", "") == "fchk" and (doc.get("meta") or {}).get("program")=="Gaussian":
+        from core.fchk import matches
+        return "" if matches(doc["meta"],parsed) else "mismatch"
     rows = (doc.get("meta") or {}).get("orbital_energies")
     old = getattr(doc.get("orbital_panel"), "molden", None)
     if not rows and old and getattr(old, "complete", False):
@@ -121,7 +124,7 @@ def start(host, request, *, doc=None, opening=False, manual=False, error=None, f
                     if isValid(host):
                         host.lbl_status.setText(wave.message("storage") if err else tr("已生成：{path}", path=req.save))
                 run_in_background(_copy, (Path(req.source), Path(req.save), lambda *_: None),
-                                  kwargs={"overwrite": True}, on_done=saved)
+                                  kwargs={"overwrite": True, "guard": req.save_target}, on_done=saved)
             return
         request = req
     if not isValid(host) or doc is not None and not any(item is doc for item in host._docs):

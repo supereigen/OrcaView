@@ -149,30 +149,18 @@ def choose(parent, default_path, original, *, native=None):
         if Path(default_path).suffix.lower() == ".xyz":
             filters.reverse()
         name, selected = QFileDialog.getSaveFileName(
-            parent, tr("保存结构"), str(default_path), ";;".join(filters)
+            parent, tr("保存结构"), str(default_path), ";;".join(filters),
+            options=QFileDialog.DontConfirmOverwrite,
         )
         if not name:
             return None
         path = Path(name)
-        if not path.suffix:
-            path = path.with_suffix(".xyz" if "*.xyz" in selected else ".inp")
-            if path.exists():
-                from PySide6.QtWidgets import QMessageBox
-
-                if (
-                    QMessageBox.question(
-                        parent,
-                        tr("另存为"),
-                        tr("文件已存在，是否覆盖？\n{path}", path=str(path)),
-                        QMessageBox.Yes | QMessageBox.No,
-                        QMessageBox.No,
-                    )
-                    != QMessageBox.Yes
-                ):
-                    return None
+        if path.suffix.lower() not in (".xyz", ".inp"):
+            path = Path(str(path) + (".xyz" if "*.xyz" in selected else ".inp"))
         return SaveChoice(path, original)
     dialog = QFileDialog(parent)
     dialog.setOption(QFileDialog.DontUseNativeDialog, not native)
+    dialog.setOption(QFileDialog.DontConfirmOverwrite, True)
     dialog.setWindowTitle(tr("保存结构"))
     dialog.setAcceptMode(QFileDialog.AcceptSave)
     dialog.setFileMode(QFileDialog.AnyFile)
@@ -256,8 +244,8 @@ def choose(parent, default_path, original, *, native=None):
         if dialog.result() != QDialog.Accepted or not dialog.selectedFiles():
             return None
         chosen = Path(dialog.selectedFiles()[0])
-        if not chosen.suffix:
-            chosen = chosen.with_suffix(".xyz" if "*.xyz" in dialog.selectedNameFilter() else ".inp")
+        if chosen.suffix.lower() not in (".xyz", ".inp"):
+            chosen = Path(str(chosen) + (".xyz" if "*.xyz" in dialog.selectedNameFilter() else ".inp"))
         return SaveChoice(chosen, panel.text(), changed=panel.text() != original)
     finally:
         closed = True
@@ -280,6 +268,10 @@ def bind_target(window, doc, target, *, generated=False, snapshot=None):
     source = doc.get("path") or (getattr(window, "_current_path", None) if "path" not in doc else None)
     standalone = not source or doc.get("_named_structure") or doc.get("kind") in ("blank", "pasted")
     if generated and not standalone and Path(source).resolve() != path.resolve():
+        return
+    from display.save_guard import owner_of
+    if owner_of(path, doc):
+        window.lbl_status.setText(tr("另一个标签页正在编辑此文件。"))
         return
     doc["saved_path"] = str(path)
     doc["_saved_stamp"] = _stamp(path)
@@ -317,16 +309,26 @@ def bind_target(window, doc, target, *, generated=False, snapshot=None):
 
 
 def _stamp(path):
-    if not path or not path.exists():
-        return None
-    st = path.stat()
-    return st.st_size, st.st_mtime_ns, st.st_ino
+    from core.file_guard import revision
+    return revision(path) if path else None
+
+
+def external_change(window, doc, path):
+    if not hasattr(window, "reload_document"):
+        return "new"
+    from display.save_guard import decide
+    action = decide(window, tr("保存结构"), tr("磁盘上的文件已更改。"), path,
+                    [("reload", tr("重新载入")), ("new", tr("另存为")), ("replace", tr("确认替换"))])
+    if action == "reload":
+        window.reload_document(str(path))
+    return action
 
 
 def save_current(window, *, force_dialog=False):
     """Use the same geometry snapshot and file writer for Ctrl+S and toolbar saves."""
     from modules.structure_editor.io import geometry_snapshot, preview_inp, save_structure
     from modules.structure_editor.model import Atom, Structure
+    from display.save_guard import confirm
     import file_output
 
     doc = window._doc_by_path(None)
@@ -371,13 +373,26 @@ def save_current(window, *, force_dialog=False):
             and old.is_file()
             and (doc.get("_bound_target") or suffix == ".xyz")
         )
-        if direct and doc.get("_saved_stamp") and _stamp(old) != doc["_saved_stamp"]:
-            # Re-read edits by another program only after an explicit destination choice.
-            direct = False
-            before = None
         if direct:
+            captured = _stamp(old)
+            base = doc.get("_saved_stamp", doc.get("_loaded_stamp"))
+            outdated = captured != base if base is not None else (
+                doc.get("_file_sig") and window._file_signature(old) != doc["_file_sig"])
+            if outdated:
+                choice = external_change(window, doc, old)
+                if choice not in ("new", "replace"):
+                    return None
+                direct = choice == "replace"
+                before = None
+        if direct:
+            approved = confirm(window, old, run=False, current=doc, direct=True)
+            if approved is None or window._doc_by_path(None) is not doc:
+                return None
+            if approved.path == old and approved.target.stamp != captured:
+                raise OSError(tr("源文件已更改，请重新打开后再保存。"))
             try:
-                save_structure(struct, old, old, meta, frame, previous=before)
+                save_structure(struct, approved.path, old, meta, frame, previous=before, approval=approved)
+                approved.written()
             except OSError:
                 # Keep a multi-job/indirect geometry safe and offer Save As.
                 if (
@@ -387,7 +402,7 @@ def save_current(window, *, force_dialog=False):
                     raise
                 direct = False
             else:
-                target = old
+                target = approved.path
         if not direct:
             default = old or (source.with_suffix(".inp") if source else Path("structure.inp"))
             template = old if old and old.suffix.lower() == ".inp" and old.is_file() else source
@@ -411,7 +426,10 @@ def save_current(window, *, force_dialog=False):
                     or bool(template and template.suffix.lower() == ".inp" and safe),
                 )
                 return None
-            target = answer.target
+            approved = confirm(window, answer.target, run=False, current=doc)
+            if approved is None or window._doc_by_path(None) is not doc:
+                return None
+            target = approved.path
             if target.suffix.lower() == ".inp":
                 if not answer.text.removeprefix("\ufeff").strip():
                     raise OSError(tr("输入文件内容不能为空。"))
@@ -422,9 +440,11 @@ def save_current(window, *, force_dialog=False):
                         raise OSError(tr("源文件已更改，请重新打开后再保存。"))
                 if source and source != template and target.resolve() == source.resolve():
                     raise OSError(tr("无法安全替换原文件的坐标，请将当前结构另存为新文件。"))
-                file_output.export_text(target, answer.text, overwrite=True).require_success()
+                file_output.export_text(target, answer.text, overwrite=True, target=approved.target).require_success()
+                approved.written(answer.text)
             else:
-                save_structure(struct, target, source, meta, frame)
+                save_structure(struct, target, source, meta, frame, approval=approved)
+                approved.written()
         bind_target(window, doc, target, snapshot=geometry_snapshot(struct, meta))
         window.lbl_status.setText(tr("已保存：{path}", path=str(target)))
         return target

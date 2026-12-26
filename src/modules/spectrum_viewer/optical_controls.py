@@ -78,10 +78,14 @@ class LineControls:
         return "optical" if self.specs.get(name, {}).get("optical") else name
 
     def _shape_changed(self, *_):
+        if self._nmr_current():
+            return self._nmr_profile_changed()
         self._line_state.setdefault(self._line_key(), {})["shape"] = self.shape.currentData()
         self.plot.set_shape(self.shape.currentData())
 
     def _width_changed(self, width):
+        if self._nmr_current():
+            return self._nmr_profile_changed()
         if self.plot.width_unit:
             self._widths[self.plot.width_unit] = width
         else:
@@ -96,6 +100,31 @@ class LineControls:
             widget.setVisible(not (spec.get("is_2d") or spec.get("sampled")))
         self.plot.area_kernel = uv and self.area.isChecked()
         self.plot.normalize_curve = uv and self.normalize.isChecked()
+        one_d = spec.get("nucleus") and spec.get("nmr")
+        voigt = one_d and spec["options"]["shape"] == "voigt"
+        for widget in (self.nmr_gauss_label, self.nmr_gauss):
+            widget.setVisible(bool(voigt))
+        self.fwhm_label.setText(tr("洛伦兹宽度") if voigt else tr("半高全宽（FWHM）"))
+        with QSignalBlocker(self.shape):
+            index = self.shape.findData("voigt")
+            if one_d and index < 0:
+                self.shape.addItem("Voigt", "voigt")
+            if not one_d and index >= 0:
+                self.shape.removeItem(index)
+        if one_d:
+            options = spec["options"]
+            with QSignalBlocker(self.shape), QSignalBlocker(self.fwhm), QSignalBlocker(self.nmr_gauss):
+                self.shape.setCurrentIndex(self.shape.findData(options["shape"]))
+                self.fwhm.setDecimals(3)
+                self.fwhm.setRange(.001, 5000.)
+                self.fwhm.setSingleStep(.1)
+                self.fwhm.setSuffix(" Hz")
+                self.fwhm.setValue(options["width_hz"])
+                self.nmr_gauss.setValue(options["gaussian_hz"])
+                for field in (self.fwhm, self.nmr_gauss):
+                    field.setMinimumWidth(field.fontMetrics().horizontalAdvance("5000.000 Hz")+30)
+                self.fwhm.setAccessibleName(self.fwhm_label.text())
+            return spec["fwhm"]
         saved = self._line_state.get(self._line_key(), {})
         if uv:
             unit = self.width_axis.currentText()
@@ -131,6 +160,7 @@ class LineControls:
         return self.fwhm.value()
 
     def _wrap_toolbars(self):
+        self._fit_nmr()
         if not hasattr(self, "_wrapped_bars"):
             return
         # A field always wraps with its label. Use intrinsic widths so that
@@ -192,7 +222,8 @@ class LineControls:
             suffix = "/".join(spec.get("nuclei", ())).strip("/")
             return tr("J 耦合关联图") + (" · " + suffix if suffix else "")
         if spec.get("nucleus"):
-            return "NMR · " + spec["nucleus"]
+            from core.nmr_reference import display
+            return display(spec["nucleus"]) + " NMR"
         if spec.get("show_table"):
             return f"{tr(name)} · #{spec['table']}"
         return tr(name)

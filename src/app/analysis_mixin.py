@@ -307,8 +307,19 @@ class AnalysisMixin:
         specs = build_specs(getattr(self, "_meta", {}) or {}, nmr_references=refs)
         if not specs:
             return
+        page = getattr(self, "_spectrum_pages", {}).get("nmr")
+        if hasattr(page, "specs"):
+            for key, spec in page.specs.items():
+                if key in specs and spec.get("nmr"):
+                    specs[key] = dict(spec)
         self._spectrum_source = self._meta
         self._spectrum_win = win = open_window(specs, parent=self, start=start)
+        win.allow_nmr_partner = bool(self._meta.get("geometry") and self._meta.get("nmr"))
+        win.nmrPartnerRequested.connect(lambda: self._choose_nmr_partner(win))
+        def synced(name, updated, data=self._meta):
+            if self._meta is data and self._live_spectrum_window() is win and hasattr(page, "refresh"):
+                page.refresh(updated, prefer=name if updated.get(name, {}).get("nucleus") else None)
+        win.nmrChanged.connect(synced)
         self._track_child_window(win)
         owner = id(win)
 
@@ -358,10 +369,9 @@ class AnalysisMixin:
             finally:
                 self._syncing_spectrum = False
         elif kind == "atom" and self.canvas is not None:
-            idx = int(pid)
-            if 0 <= idx < len(self.canvas.symbols):
-                self.canvas.selected = [idx]
-                self.canvas._draw_selection()
+            atoms = list(pid) if isinstance(pid, (tuple, list)) else [int(pid)]
+            if all(0 <= idx < len(self.canvas.symbols) for idx in atoms):
+                self._select_nmr_atoms(atoms)
 
     def _sync_spectrum_to_mode(self) -> None:
         if getattr(self, "_syncing_spectrum", False):
@@ -725,13 +735,56 @@ class AnalysisMixin:
                 if w is not None and hasattr(w, "refresh_table_colors"):
                     w.refresh_table_colors()
 
-    def _nmr_reference_edited(self,panel):
+    def _choose_nmr_partner(self, win):
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from shiboken6 import isValid
+        from core.tasks import run_in_background
+        from core.file_guard import revision
+        from modules.spectrum_viewer.nmr_spin import verified_partner
+        from parsing.orca_out import parse_orca_out
+
+        if self._live_spectrum_window() is not win:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            win, tr("选择独立的耦合计算…"), "", "ORCA (*.out *.log)")
+        if not path:
+            return
+        data = self._meta
+
+        def read():
+            stamp = revision(path)
+            combined = verified_partner(data, parse_orca_out(path))
+            if not stamp or revision(path) != stamp:
+                raise ValueError(tr("源文件已更改，请重新打开后再保存。"))
+            return combined
+
+        def ready(paired, error):
+            if not isValid(self) or self._meta is not data or self._live_spectrum_window() is not win:
+                return
+            win.nmr_details.setEnabled(True)
+            if error:
+                QMessageBox.warning(win, tr("耦合与等价核"), str(error))
+                return
+            if self.nmr_panel:
+                self.nmr_panel.paired = paired
+                win.update_nmr(paired, self.nmr_panel.refs)
+                win.statusBar().showMessage(tr("已载入耦合常数。") + "  " + path, 6000)
+
+        win.nmr_details.setEnabled(False)
+        run_in_background(read, on_done=ready)
+
+    def _nmr_reference_edited(self, panel):
+        if panel is not self.nmr_panel:
+            return
+        data = getattr(panel, "paired", self._meta)
+        win = self._live_spectrum_window()
+        if win is not None:
+            win.update_nmr(data, panel.refs)
+            return
         page = getattr(self, "_spectrum_pages", {}).get("nmr")
-        if panel is self.nmr_panel and hasattr(page, "refresh"):
+        if hasattr(page, "refresh"):
             from modules.spectrum_viewer.nmr import nmr_specs
-            page.refresh(nmr_specs(self._meta, panel.refs))
-        if panel is self.nmr_panel and (win:=self._live_spectrum_window()) is not None:
-            win.update_nmr(self._meta,panel.refs)
+            page.refresh(nmr_specs(data, panel.refs))
 
     def _sync_nmr_3d_labels(self, st: dict) -> None:
         from core.nmr_reference import nucleus, value

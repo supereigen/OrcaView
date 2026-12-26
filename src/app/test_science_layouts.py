@@ -229,11 +229,11 @@ class PresentationTests(unittest.TestCase):
         for lang in ("en_US", "zh_CN", "en_US"):
             i18n.set_language(lang, persist=False)
             self.app.processEvents()
-            for nucleus in ("H", "13C"):
-                w.combo.setCurrentIndex(w.combo.findText("NMR · " + nucleus))
+            for nucleus in ("¹H", "¹³C"):
+                w.combo.setCurrentIndex(w.combo.findText(nucleus + " NMR"))
                 self.app.processEvents()
-                self.assertEqual(w.combo.currentText(), "NMR · " + nucleus)
-                for box in (w.combo, w.shape):
+                self.assertEqual(w.combo.currentText(), nucleus + " NMR")
+                for box in (w.combo, w.shape, w.nmr_mode):
                     opt = QStyleOptionComboBox()
                     box.initStyleOption(opt)
                     field = box.style().subControlRect(

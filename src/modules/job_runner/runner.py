@@ -104,6 +104,8 @@ def launch(inp_path: str | Path, orca_dir: str | None = None):
         raise
     if os.name == "nt":
         proc._orca_job_handle = _win32_create_and_assign_job(proc)  # type: ignore[attr-defined]
+    from core.job_files import launched
+    launched(inp, proc)
     return proc
 
 
@@ -928,3 +930,11 @@ class JobResourceMonitor:
             "scratch_mb": self._scratch_mb,
             "scratch_files": self._scratch_files,
         }
+
+def _active_writer(output):
+    """Fresh ownership evidence for restarting a monitor. Discard cached samples."""
+    from .output_owner import _matching_process
+    processes = _win32_snapshot_processes() if os.name == "nt" else _posix_snapshot_processes()
+    candidates = {pid for pid, _, name in processes
+                  if name.casefold() in ("orca", "orca.exe") or name.casefold().startswith("orca_")}
+    return candidates and _matching_process(output, candidates)

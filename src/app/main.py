@@ -168,6 +168,19 @@ from app.playback import PlaybackMixin
 from app.monitoring import MonitoringMixin
 
 
+def _external_job_writer(output):
+    from modules.job_runner.runner import _active_writer
+    return _active_writer(output)
+
+
+def _validate_queued_input(text):
+    from modules.job_submit.basis_advice import input_issues
+    from modules.job_submit.builder import validate_centers
+    if issue := input_issues(text):
+        raise ValueError(issue[1])
+    validate_centers(text)
+
+
 class MainWindow(
     DocumentTabsMixin,
     DocumentLoadingMixin,
@@ -180,6 +193,8 @@ class MainWindow(
 ):
     def __init__(self):
         super().__init__()
+        from core.job_files import register_probe
+        register_probe(_external_job_writer, _validate_queued_input)
         self._init_v2_bridge()
         self.setWindowTitle(f"{APP_NAME} {VERSION}")
         self._apply_default_window_geometry()
@@ -679,6 +694,8 @@ class MainWindow(
         from modules.structure_editor.fragment_bar import FragmentBarPreferences
         from modules.structure_editor.wheel_tools import WheelPreferences
         dlg = SettingsDialog(self, initial_tab=initial_tab)
+        from app.style_session import open_current
+        dlg.display_layers_requested = lambda: open_current(self)
         dlg.wheel_dialog = WheelPreferences
         dlg.elements_dialog = ElementPreferences
         dlg.fragments_dialog = FragmentBarPreferences
@@ -960,6 +977,9 @@ class MainWindow(
         if getattr(self, "_v2_priority_panel", None) is not None and hasattr(self._v2_priority_panel, "retranslate_ui"):
             self._v2_priority_panel.retranslate_ui()
         for idx, doc in enumerate(self._docs):
+            canvas=doc.get("canvas")
+            if getattr(canvas,"refresh_display_legend",None) and getattr(canvas,"display_state",None):
+                canvas.refresh_display_legend()
             if doc.get("_header_fields"):
                 header = self._header_text(*doc["_header_fields"])
                 if doc.get("stats_text"):
@@ -1107,6 +1127,9 @@ class MainWindow(
         """重新载入同名文档后无损还原用户原先的三维视角。"""
         if not doc or self.canvas is None:
             return
+        if doc.get("_reload_display") and not doc.get("_preview_rendered"):
+            from .style_tracking import apply_reload
+            apply_reload(self,doc)
         snap = doc.pop("_reload_camera", None)
         if not snap:
             return
@@ -1153,6 +1176,8 @@ class MainWindow(
             except (OSError, ValueError):
                 return False
             return bool(d.get("geometry")) and bool(d.get("frequencies"))
+        if kind == sniff.KIND_FCHK:
+            return self._file_contains(path, (b"Alpha MO coefficients",))
         if kind in (sniff.KIND_ORCA_OUT, sniff.KIND_MOLDEN):
             # 检索词按文件自身编码（含 UTF-16）编码后再查找，避免 UTF-16 输出永远预检失败
             from core.textio import detect_encoding, encode_needle
@@ -1314,6 +1339,9 @@ class MainWindow(
             coords=np.asarray([[a["x"],a["y"],a["z"]] for a in atoms],dtype=float)
             if not np.isfinite(coords).all():
                 raise ValueError
+            if kind == sniff.KIND_GAUSSIAN_OUT:
+                from core.fchk import companion
+                data["_associated_wave"] = companion(path, data)
             data["_precomputed_mesh"]=precompute_structure_buffers(symbols,coords,quality,appearance)
             return data
 
@@ -1380,7 +1408,7 @@ class MainWindow(
             return False
         is_active = idx == self._active
         kind=doc.get("kind")
-        if _prepared is None and kind in (sniff.KIND_ORCA_OUT,sniff.KIND_ORCA_HESS,sniff.KIND_STRUCTURE_XYZ):
+        if _prepared is None and kind in (sniff.KIND_ORCA_OUT,sniff.KIND_GAUSSIAN_OUT,sniff.KIND_ORCA_HESS,sniff.KIND_STRUCTURE_XYZ):
             if (doc.get("dirty") or doc.get("edited") or is_active and self._editing) and not steal_focus:
                 self.lbl_status.setText(tr("已保留未保存的编辑，请手动同步。"))
                 return False
@@ -1461,6 +1489,10 @@ class MainWindow(
             self._stop_vibration()
             if getattr(self, "frame_dot_strip", None) is not None:
                 self.frame_dot_strip.pause()
+        if is_active and getattr(self,"_appearance_dlg",None) is not None:
+            self._appearance_dlg.close()
+        from .style_tracking import capture_reload
+        keep["_reload_display"]=capture_reload(canvas,doc)
         self._dispose_doc_widgets(doc)
         doc.update(keep)
         doc.update({"orbital_win": None, "frame_idx": 0, "vib_offsets": {}})
@@ -1839,6 +1871,9 @@ class MainWindow(
         }
         from core.orca_coordinates import attributes, fields, inline
 
+        if self._meta.get("program") == "Gaussian":
+            structure.update(initial_route="",initial_task="",orca_version="",source_input="",
+                             initial_symmetry="",external_geometry=None)
         raw = save_draft or restored_input or structure["source_input"]
         try:
             known = electronic
@@ -1872,6 +1907,8 @@ class MainWindow(
             pick_atoms=self._pick_atoms_from_viewport,
             initial_tab=initial_tab,
         )
+        dlg._source_doc = doc
+
         def input_saved(path):
             from app.save_preview import bind_target
             if doc is not None and any(item is doc for item in self._docs):
@@ -2194,30 +2231,24 @@ class MainWindow(
                     "jpg": "JPEG (*.jpg);;PNG (*.png);;TIFF (*.tiff);;BMP (*.bmp)",
                     "bmp": "BMP (*.bmp);;PNG (*.png);;TIFF (*.tiff);;JPEG (*.jpg)",
                 }
-                chosen, sel_filter = QFileDialog.getSaveFileName(
+                from display.save_guard import pick_output
+                chosen, guard = pick_output(
                     self, title, default, filter_map.get(chosen_fmt, filter_map["png"]),
-                )
+                    suffixes=("." + chosen_fmt, ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp"))
                 if not chosen:
                     return None
-                if not _P(chosen).suffix:
-                    uf = (sel_filter or "").upper()
-                    ext_pick = (
-                        "png" if "PNG" in uf else
-                        "tiff" if "TIFF" in uf else
-                        "jpg" if "JPEG" in uf else
-                        "bmp" if "BMP" in uf else
-                        chosen_fmt or "png"
-                    )
-                    chosen = f"{chosen}.{ext_pick}"
                 target_path = chosen
                 overwrite = True
                 auto_inc = False
             else:
                 target_path = default
+                guard = None
                 overwrite = False
                 auto_inc = True
         else:
+            from core.file_guard import Target
             target_path = str(path)
+            guard = Target.capture(target_path)
             overwrite = True
             auto_inc = False
 
@@ -2227,7 +2258,7 @@ class MainWindow(
         # 固定出版尺寸的高清离屏超采样渲染（突出原子细节与高光，不受屏幕分辨率制约）
         if opts.get("renderer")=="cpu":
             from app.publication import start
-            start(self,active_canvas,doc,target_path,opts,fmt,transparent_bg)
+            start(self,active_canvas,doc,target_path,opts,fmt,transparent_bg, target=guard, increment=auto_inc)
             return None
         payload = None
         try:
@@ -2246,10 +2277,12 @@ class MainWindow(
                     supersample=supersample,
                 )
             else:
-                arr = active_canvas.render(
-                    size=(export_w, export_h),
-                    bgcolor=(0.0, 0.0, 0.0, 0.0) if transparent_bg else None,
-                )
+                from vendor.orcaview.style_layers import clean_export
+                with clean_export(editing_vc or active_canvas):
+                    arr = active_canvas.render(
+                        size=(export_w, export_h),
+                        bgcolor=(0.0, 0.0, 0.0, 0.0) if transparent_bg else None,
+                    )
             if arr is None or not getattr(arr,"size",0):
                 raise ValueError(tr("导出失败"))
             payload=np.ascontiguousarray(arr,dtype=np.uint8)
@@ -2258,6 +2291,9 @@ class MainWindow(
                 from vendor.orcaview.publication import legend_image
                 payload=legend_image(payload,(surface["scale"],active_canvas._esp_unit,surface["legend_lut"]),
                                      opts.get("legend","right"),opts.get("legend_size",1.))
+            from display import style_legend
+            key=style_legend.capture(editing_vc or active_canvas)
+            payload=style_legend.composite(payload,key,left=bool(surface) and opts.get("legend","right")=="right")
         except Exception as exc:
             self.lbl_status.setText(tr("图像导出失败：{message}",message=exc))
             if ask_path:
@@ -2266,7 +2302,7 @@ class MainWindow(
 
         def save():
             return file_output.export_image(target_path,payload,fmt=fmt,overwrite=overwrite,
-                                            auto_increment=auto_inc,dpi=300)
+                                            auto_increment=auto_inc,dpi=300,target=guard)
         def saved(res,error):
             from shiboken6 import isValid
             if not isValid(self) or self._doc_by_path(None) is not doc:
@@ -2287,50 +2323,32 @@ class MainWindow(
         return res.path if res.ok else None
 
     def _export_svg(self) -> None:
-        """出版级矢量导出（SVG，经 file_output 统一调度）。"""
-        import file_output
-        from PySide6.QtWidgets import QFileDialog
-        if self.canvas is None or not len(self.canvas.symbols):
-            return
-        default = (os.path.splitext(self._current_path)[0] + ".svg") if self._current_path else "orca_view.svg"
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出 SVG 矢量图", default, "SVG (*.svg)")
-        if not path:
-            return
-        bonds, orders = self.canvas._current_bonds()
-        scene = {
-            "symbols": list(self.canvas.symbols),
-            "coords": self.canvas.coords,
-            "camera": self.canvas.view.camera,
-            "bonds": bonds,
-            "bond_orders": orders,
-            "appearance": dict(self.canvas.appearance),
-        }
-        res = file_output.export_vector(path, scene, fmt="svg", overwrite=True)
-        self.lbl_status.setText(f"已导出 SVG：{res.path}" if res.ok else f"SVG 导出失败：{res.message}")
+        self._export_structure_vector("svg")
 
     def _export_pdf(self) -> None:
-        """出版级矢量导出（PDF，经 file_output 统一调度）。"""
+        self._export_structure_vector("pdf")
+
+    def _export_structure_vector(self,fmt):
         import file_output
-        from PySide6.QtWidgets import QFileDialog
-        if self.canvas is None or not len(self.canvas.symbols):
+        from display.save_guard import pick_output
+        canvas=self.canvas
+        if canvas is None or not len(canvas.symbols):
             return
-        default = (os.path.splitext(self._current_path)[0] + ".pdf") if self._current_path else "orca_view.pdf"
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出 PDF 矢量图", default, "PDF (*.pdf)")
-        if not path:
+        if (canvas.has_orbitals or canvas._surface_kind or canvas._dipole_arrow is not None
+                or canvas.appearance.get("publication") or canvas._attr_colors is not None):
+            self.lbl_status.setText(tr("当前图层或光照需要使用位图导出。"))
             return
-        bonds, orders = self.canvas._current_bonds()
-        scene = {
-            "symbols": list(self.canvas.symbols),
-            "coords": self.canvas.coords,
-            "camera": self.canvas.view.camera,
-            "bonds": bonds,
-            "bond_orders": orders,
-            "appearance": dict(self.canvas.appearance),
-        }
-        res = file_output.export_vector(path, scene, fmt="pdf", overwrite=True)
-        self.lbl_status.setText(f"已导出 PDF：{res.path}" if res.ok else f"PDF 导出失败：{res.message}")
+        tag=fmt.upper()
+        default=(os.path.splitext(self._current_path)[0] if self._current_path else "orca_view")+"."+fmt
+        path,guard=pick_output(self,tr("导出 {fmt} 矢量图",fmt=tag),default,f"{tag} (*.{fmt})")
+        if not path or canvas is not self.canvas:
+            return
+        bonds,orders=canvas._display_raw or canvas._current_bonds()
+        scene=dict(symbols=list(canvas.symbols),coords=canvas.coords,camera=canvas.view.camera,
+                   bonds=bonds,bond_orders=orders,appearance=canvas.vector_appearance())
+        result=file_output.export_vector(path,scene,fmt=fmt,overwrite=True,target=guard)
+        self.lbl_status.setText(tr("已导出：{path}",path=result.path) if result.ok else
+                                tr("图像导出失败：{message}",message=result.message))
 
     @staticmethod
     def _style_btn(btn: QPushButton, primary=False):
@@ -2687,6 +2705,13 @@ class MainWindow(
                             zip(self.canvas.symbols, self.canvas.coords)])
         from core.orca_coordinates import restore_centers
         restore_centers(struct, self._meta)
+        if getattr(self.canvas,"explicit_graph",False):
+            for bond in struct.bonds():
+                struct.set_bond_order(bond.i,bond.j,0)
+        base_style=getattr(self.canvas,"display_state",None)
+        if base_style is not None and base_style.symbols==tuple(self.canvas.symbols):
+            for atom,uid in zip(struct.atoms,base_style.ids):
+                atom._display_uid=uid
         for i, j, order in self.canvas.bond_overrides:
             struct.set_bond_order(i, j, order)
         doc = self._doc_by_path(self._current_path)
@@ -2719,6 +2744,10 @@ class MainWindow(
         vc.open_files_requested = self._pick_file
         vc.inspect_internals = self._open_internals
         vc.appearance_requested = self._open_appearance_dialog
+        if doc is not None:
+            from app.style_session import attach
+            vc.display_state=base_style
+            attach(self,doc,vc)
         vc.settings_requested = lambda: self._open_settings("display")
         vc.preset_changed_requested = self._on_preset_selected
         vc.quality_requested = self._on_quality
@@ -2727,6 +2756,8 @@ class MainWindow(
         vc.export_requested = self._export_view
         vc.set_label_mode(self.canvas.label_mode)
         vc._rebuild()
+        if base_style is not None and doc is not None:
+            vc.refresh_display_legend()
         vc._refresh_builder()
 
         # 编辑画布切进 _canvas_stack（保持顶栏与 Chrome 标签栏始终在最上方）
@@ -2894,6 +2925,7 @@ class MainWindow(
         vc.selection_tools_changed = None
         vc.symmetry_geometry_changed = None
         vc.atom_groups_changed = None
+        vc.display_requested = vc.refresh_display_legend = None
         edit_label_mode = vc.label_mode
 
         # 销毁编辑画布前保存精确视角与像素/Å 缩放比例
@@ -2956,7 +2988,18 @@ class MainWindow(
                     swallowed("app.main._exit_edit_mode")
 
         # 编辑结果回写查看画布 + 无损恢复编辑态视角与像素比例（零缩放跳动）
+        state=getattr(vc,"display_state",None)
+        if self.canvas is not None and state is not None:
+            state.rebind(symbols,vc.display_ids())
+            self.canvas.display_state=state
+            if not edited:
+                self.canvas.apply_display_state(state)
+            if vc.display_preset!=self.canvas.display_preset:
+                self.canvas.set_display_preset(vc.display_preset,persist=False)
+            if self.canvas.refresh_display_legend:
+                self.canvas.refresh_display_legend()
         if edited and self.canvas is not None:
+            self.canvas.explicit_graph=False
             self.canvas.set_attribute_colors(None)
             self.canvas.set_dipole(None)
             self._hide_colorbar()

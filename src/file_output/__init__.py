@@ -13,9 +13,13 @@ import csv
 import io
 import json
 import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from core.file_guard import Target, path_key, publish
+from core.i18n import tr
 
 IMAGE_FORMATS = ("png", "jpg", "jpeg", "bmp", "tif", "tiff")
 VECTOR_FORMATS = ("svg", "pdf")
@@ -39,6 +43,7 @@ class OutputRequest:
     options: dict[str, Any] = field(default_factory=dict)
     overwrite: bool = False
     auto_increment: bool = False
+    target: Target | None = None
 
 
 @dataclass
@@ -70,42 +75,23 @@ def resolve_output_path(path: str | Path, *, overwrite: bool = False,
     p = Path(path)
     if p.parent and str(p.parent) not in ("", "."):
         p.parent.mkdir(parents=True, exist_ok=True)
-    if auto_increment and not overwrite and p.exists():
-        stem, suffix, parent = p.stem, p.suffix, p.parent
-        idx = 2
-        while True:
-            cand = parent / f"{stem}_{idx}{suffix}"
-            if not cand.exists():
-                return cand
-            idx += 1
+    if not overwrite and os.path.lexists(p):
+        if not auto_increment:
+            raise FileExistsError(tr("文件已存在。\n{path}", path=p))
+        from core.file_guard import numbered
+        for n in range(2, 100001):
+            candidate = numbered(p, n)
+            if not os.path.lexists(candidate):
+                return candidate
+        raise FileExistsError(tr("无法找到可用的文件名。"))
     return p
 
 
-def _atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> int:
-    """原子写入：同目录唯一临时文件 + os.replace（被杀毒 / 索引进程短暂占用时重试）。"""
-    import threading
-    import time
-
+def _write_text(path: Path, text: str, encoding: str = "utf-8") -> int:
     size = 0
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        with tmp.open("wb") as fh:
-            for chunk in ((text,) if isinstance(text,str) else text):
-                size+=fh.write(chunk.encode(encoding))
-        for attempt in range(6):
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError:
-                if attempt == 5:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    with path.open("wb") as fh:
+        for chunk in ((text,) if isinstance(text, str) else text):
+            size += fh.write(chunk.encode(encoding))
     return size
 
 
@@ -195,7 +181,7 @@ def _export_vector_impl(dest: Path, payload: Any, fmt: str,
 
     # 1. 字符串 SVG 直接落盘
     if isinstance(payload, str) and fmt == "svg":
-        n = _atomic_write_text(dest, payload)
+        n = _write_text(dest, payload)
         return OutputResult(True, str(dest), n, "svg", "导出 SVG 成功")
 
     # 2. 3D 分子矢量场景字典（走 vendor.orcaview.svg_export，真正矢量 SVG / PDF）
@@ -284,7 +270,7 @@ def _export_vector_impl(dest: Path, payload: Any, fmt: str,
             svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}">'
                    f'<image href="data:image/png;base64,{b64}" width="{w}" height="{h}"/>'
                    f'</svg>\n')
-            n = _atomic_write_text(dest, svg)
+            n = _write_text(dest, svg)
             return OutputResult(True, str(dest), n, "svg", "导出 SVG 成功")
 
     return OutputResult(False, str(dest), 0, fmt, "不支持的矢量导出载荷类型")
@@ -307,14 +293,14 @@ def _export_table_impl(dest: Path, payload: Any, fmt: str,
     for row in rows:
         writer.writerow(row)
     enc = "utf-8-sig" if (fmt == "csv" and options.get("excel_bom", True)) else "utf-8"
-    n = _atomic_write_text(dest, buf.getvalue(), encoding=enc)
+    n = _write_text(dest, buf.getvalue(), encoding=enc)
     return OutputResult(True, str(dest), n, fmt, f"导出 {fmt.upper()} 数据成功")
 
 
 def _export_xyz_impl(dest: Path, payload: Any) -> OutputResult:
     lines: list[str] = []
     if isinstance(payload, str):
-        n = _atomic_write_text(dest, payload)
+        n = _write_text(dest, payload)
         return OutputResult(True, str(dest), n, "xyz", "导出 XYZ 成功")
 
     frames = payload.get("frames") if isinstance(payload, dict) else None
@@ -343,48 +329,73 @@ def _export_xyz_impl(dest: Path, payload: Any) -> OutputResult:
     else:
         return OutputResult(False, str(dest), 0, "xyz", "XYZ 数据格式无效")
 
-    n = _atomic_write_text(dest, "\n".join(lines) + "\n")
+    n = _write_text(dest, "\n".join(lines) + "\n")
     return OutputResult(True, str(dest), n, "xyz", "导出 XYZ 成功")
 
 
-def dispatch(req: OutputRequest) -> OutputResult:
-    """统一文件输出调度入口。"""
-    try:
-        dest = resolve_output_path(req.path, overwrite=req.overwrite,
-                                   auto_increment=req.auto_increment)
-    except OSError as exc:
-        return OutputResult(False, str(req.path), 0, req.fmt, str(exc))
+def _stage(req: OutputRequest, dest: Path, fmt: str) -> OutputResult:
     kind = req.kind.strip().lower()
-    fmt = normalize_format(req.fmt, dest)
+    if kind == "image":
+        return _export_image_impl(dest, req.payload, fmt, req.options)
+    if kind == "vector":
+        return _export_vector_impl(dest, req.payload, fmt, req.options)
+    if kind == "table":
+        return _export_table_impl(dest, req.payload, fmt, req.options)
+    if kind == "inp":
+        n = _write_text(dest, str(req.payload))
+        return OutputResult(True, str(dest), n, "inp", "写出 ORCA 输入文件成功")
+    if kind == "xyz":
+        return _export_xyz_impl(dest, req.payload)
+    if kind == "cube":
+        n = _write_text(dest, req.payload, encoding="ascii")
+        return OutputResult(True, str(dest), n, "cube", "写出 Gaussian .cube 成功")
+    if kind == "json":
+        indent = req.options.get("indent", 2)
+        text = json.dumps(req.payload, ensure_ascii=False, indent=indent)
+        n = _write_text(dest, text)
+        return OutputResult(True, str(dest), n, "json", "写出 JSON 成功")
+    if kind == "text":
+        n = _write_text(dest, str(req.payload))
+        return OutputResult(True, str(dest), n, fmt or "txt", "写出文本成功")
+    return OutputResult(False, str(dest), 0, fmt, f"未知输出类型：{kind}")
+
+
+def dispatch(req: OutputRequest) -> OutputResult:
+    """All writers, including Qt image writers, render to a unique sibling first."""
+    path = Path(req.path)
+    fmt = normalize_format(req.fmt, path)
+    staged = None
     try:
-        if kind == "image":
-            return _export_image_impl(dest, req.payload, fmt, req.options)
-        if kind == "vector":
-            return _export_vector_impl(dest, req.payload, fmt, req.options)
-        if kind == "table":
-            return _export_table_impl(dest, req.payload, fmt, req.options)
-        if kind == "inp":
-            n = _atomic_write_text(dest, str(req.payload))
-            return OutputResult(True, str(dest), n, "inp", "写出 ORCA 输入文件成功")
-        if kind == "xyz":
-            return _export_xyz_impl(dest, req.payload)
-        if kind == "cube":
-            n = _atomic_write_text(dest, req.payload, encoding="ascii")
-            return OutputResult(True, str(dest), n, "cube", "写出 Gaussian .cube 成功")
-        if kind == "json":
-            indent = req.options.get("indent", 2)
-            text = json.dumps(req.payload, ensure_ascii=False, indent=indent)
-            n = _atomic_write_text(dest, text)
-            return OutputResult(True, str(dest), n, "json", "写出 JSON 成功")
-        if kind == "text":
-            n = _atomic_write_text(dest, str(req.payload))
-            return OutputResult(True, str(dest), n, fmt or "txt", "写出文本成功")
-        return OutputResult(False, str(dest), 0, fmt, f"未知输出类型：{kind}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        dest = resolve_output_path(path, overwrite=req.overwrite, auto_increment=req.auto_increment)
+        if req.target is not None:
+            req.target.verify(path)
+            target = req.target
+        elif req.overwrite:
+            target = Target.capture(path)
+        else:
+            target = Target(path.absolute(), path_key(path), None)
+        if not req.overwrite and target.stamp is not None:
+            raise FileExistsError(tr("文件已存在。\n{path}", path=path))
+        fd, name = tempfile.mkstemp(prefix=".ov-", suffix=path.suffix, dir=path.parent)
+        os.close(fd)
+        staged = Path(name)
+        result = _stage(req, staged, fmt)
+        result.path = str(dest)
+        if result.ok:
+            published = publish(staged, target, increment=req.auto_increment and not req.overwrite)
+            result.path = str(published if published != path.absolute() else path)
+        return result
     except PermissionError:
-        from core.i18n import tr
-        return OutputResult(False, str(dest), 0, fmt, tr("目标文件不可写。请检查权限或另存为新文件。"))
-    except Exception as exc:  # noqa: BLE001
-        return OutputResult(False, str(dest), 0, fmt, str(exc))
+        return OutputResult(False, str(path), 0, fmt, tr("目标文件不可写。请检查权限或另存为新文件。"))
+    except Exception as exc:
+        return OutputResult(False, str(path), 0, fmt, str(exc))
+    finally:
+        if staged:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- 便捷函数
@@ -392,21 +403,21 @@ def dispatch(req: OutputRequest) -> OutputResult:
 def export_image(path: str | Path, image_or_widget: Any, *, fmt: str = "",
                  scale: float = 1.0, quality: int | None = None,
                  dpi: int = 300,
-                 overwrite: bool = False, auto_increment: bool = False) -> OutputResult:
+                 overwrite: bool = False, auto_increment: bool = False, target: Target | None = None) -> OutputResult:
     opts: dict[str, Any] = {"scale": scale, "dpi": int(dpi)}
     if quality is not None:
         opts["quality"] = int(quality)
     return dispatch(OutputRequest(
         "image", path, image_or_widget, fmt=fmt,
         options=opts,
-        overwrite=overwrite, auto_increment=auto_increment,
+        overwrite=overwrite, target=target, auto_increment=auto_increment,
     ))
 
 
 def export_vector(path: str | Path, source: Any, *, fmt: str = "",
                   width: int | None = None, height: int | None = None,
                   dpi: int = 300, overwrite: bool = False,
-                  auto_increment: bool = False) -> OutputResult:
+                  auto_increment: bool = False, target: Target | None = None) -> OutputResult:
     opts: dict[str, Any] = {"dpi": dpi}
     if width is not None:
         opts["width"] = width
@@ -414,57 +425,58 @@ def export_vector(path: str | Path, source: Any, *, fmt: str = "",
         opts["height"] = height
     return dispatch(OutputRequest(
         "vector", path, source, fmt=fmt, options=opts,
-        overwrite=overwrite, auto_increment=auto_increment,
+        overwrite=overwrite, target=target, auto_increment=auto_increment,
     ))
 
 
 def export_table(path: str | Path, headers: list[str], rows: list[list[Any]], *,
                  fmt: str = "", delimiter: str | None = None,
                  comments: list[str] | None = None, excel_bom: bool = True,
-                 overwrite: bool = True, auto_increment: bool = False) -> OutputResult:
+                 overwrite: bool = True, auto_increment: bool = False, target: Target | None = None) -> OutputResult:
     return dispatch(OutputRequest(
         "table", path, {"headers": headers, "rows": rows}, fmt=fmt,
         options={"delimiter": delimiter, "comments": comments, "excel_bom": excel_bom},
-        overwrite=overwrite, auto_increment=auto_increment,
+        overwrite=overwrite, target=target, auto_increment=auto_increment,
     ))
 
 
 def export_inp(path: str | Path, content: str, *,
-               overwrite: bool = True, auto_increment: bool = False) -> OutputResult:
+               overwrite: bool = True, auto_increment: bool = False, target: Target | None = None) -> OutputResult:
     return dispatch(OutputRequest(
         "inp", path, content, fmt="inp",
-        overwrite=overwrite, auto_increment=auto_increment,
+        overwrite=overwrite, target=target, auto_increment=auto_increment,
     ))
 
 
 def export_xyz(path: str | Path, symbols: list[str], coords: Any, *,
                comment: str = "", overwrite: bool = True,
-               auto_increment: bool = False) -> OutputResult:
+               auto_increment: bool = False, target: Target | None = None) -> OutputResult:
     return dispatch(OutputRequest(
         "xyz", path, {"symbols": symbols, "coords": coords, "comment": comment},
-        fmt="xyz", overwrite=overwrite, auto_increment=auto_increment,
+        fmt="xyz", overwrite=overwrite, target=target, auto_increment=auto_increment,
     ))
 
 
 def export_cube(path: str | Path, content: str, *,
-                overwrite: bool = True, auto_increment: bool = False) -> OutputResult:
+                overwrite: bool = True, auto_increment: bool = False, target: Target | None = None) -> OutputResult:
     return dispatch(OutputRequest(
         "cube", path, content, fmt="cube",
-        overwrite=overwrite, auto_increment=auto_increment,
+        overwrite=overwrite, target=target, auto_increment=auto_increment,
     ))
 
 
 def export_json(path: str | Path, data: Any, *, indent: int | None = 2,
-                overwrite: bool = True) -> OutputResult:
+                overwrite: bool = True, auto_increment: bool = False,
+                target: Target | None = None) -> OutputResult:
     return dispatch(OutputRequest(
         "json", path, data, fmt="json", options={"indent": indent},
-        overwrite=overwrite, auto_increment=False,
+        overwrite=overwrite, target=target, auto_increment=auto_increment,
     ))
 
 
 def export_text(path: str | Path, text: str, *,
-                overwrite: bool = True, auto_increment: bool = False) -> OutputResult:
+                overwrite: bool = True, auto_increment: bool = False, target: Target | None = None) -> OutputResult:
     return dispatch(OutputRequest(
         "text", path, text, fmt="txt",
-        overwrite=overwrite, auto_increment=auto_increment,
+        overwrite=overwrite, target=target, auto_increment=auto_increment,
     ))

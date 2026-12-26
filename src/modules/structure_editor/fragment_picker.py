@@ -1656,12 +1656,13 @@ class FragmentPickerPopover(Popover):
     def export_library(self, cat_key: str | None) -> None:
         label = tr("常用") if cat_key == FAVORITES else next(
             (lbl for k, lbl in self.lib.custom_libraries() if k == cat_key), tr("片段库"))
-        path, _sel = QFileDialog.getSaveFileName(self, tr("导出片段库"), f"{label}.ovfrag.json",
+        from display.save_guard import pick_output
+        path, guard = pick_output(self, tr("导出片段库"), f"{label}.ovfrag.json",
                                                  fragment_library.LIBRARY_FILTER)
         if not path:
             return
         try:
-            self.lib.export_to(path, cat_key)
+            self.lib.export_to(path, cat_key, target=guard)
         except Exception as exc:  # noqa: BLE001
             self._set_hint(tr("导出失败：{exc}", exc=exc), T.DANGER)
             return

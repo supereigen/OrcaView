@@ -303,14 +303,14 @@ def write_gaussian_cube(path: str | Path, symbols: list[str], coords: np.ndarray
                         grid: Grid, values: np.ndarray,
                         comment1: str = "ORCA View Electrostatic Potential (ESP) Cube",
                         comment2: str = "Units: Bohr, Hartree/e (a.u.)",
-                        step_vec_ang: np.ndarray | None = None, *, nuclear_charges=None) -> Path:
+                        step_vec_ang: np.ndarray | None = None, *, nuclear_charges=None, target=None) -> Path:
     """写出标准 Gaussian .cube 文件（Bohr 单位，6 列科学计数，VMD/Multiwfn/GV6/ORCA 通用）。"""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     from core.volume import iter_cube
     import file_output
     text=iter_cube(symbols,coords,grid,values,comment1,comment2,step_vec_ang, nuclear_charges=nuclear_charges)
-    file_output.export_cube(out_path, text, overwrite=True).require_success()
+    file_output.export_cube(out_path, text, overwrite=True, target=target).require_success()
     return out_path
 
 

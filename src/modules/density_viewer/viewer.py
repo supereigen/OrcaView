@@ -427,13 +427,14 @@ class EspWindow(QMainWindow):
         field=self._field
         if not result or not field or "scale" not in result:
             return
-        name,_=QFileDialog.getSaveFileName(self,tr("导出当前 ESP"),"esp.cube","Cube (*.cube)")
+        from display.save_guard import pick_output
+        name,guard=pick_output(self,tr("导出当前 ESP"),"esp.cube","Cube (*.cube)")
         if not name:
             return
         self._export.setEnabled(False)
         def work():
             from core.volume import iter_text
-            return file_output.export_cube(name,iter_text(field),overwrite=True).require_success()
+            return file_output.export_cube(name,iter_text(field),overwrite=True,target=guard).require_success()
         def done(saved,error):
             if isValid(self):
                 self._export.setEnabled(True)

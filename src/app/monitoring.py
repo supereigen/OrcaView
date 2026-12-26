@@ -200,35 +200,78 @@ class MonitoringMixin:
             return
         settings.set("last_dir", os.path.dirname(os.path.abspath(path)))
 
-        p = Path(path).resolve()
-        out_p = p.with_suffix(".out")
-        gbw_p = p.with_suffix(".gbw")
-        if gbw_p.exists() and not out_p.exists():
-            self._show_job_monitor(str(out_p))
-            return
-        if out_p.exists():
-            ans = QMessageBox.question(
-                self,
-                tr("检测到已有计算文件"),
-                tr(
-                    "目录中已存在同名 .out 或 .gbw 文件：\n{name}\n\n"
-                    "选择「是」直接打开已有输出实时监控；选择「否」取消，以免误覆盖已有计算结果。"
-                ).format(name=p.name),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if ans == QMessageBox.StandardButton.Yes:
-                self._show_job_monitor(str(out_p if out_p.exists() else p), require_start=False)
-            return
+        self._choose_local_action(path)
 
+    def _choose_local_action(self, path, *, activate=True):
+        """Single and multi-select have exactly the same non-destructive default."""
+        from pathlib import Path
+        from PySide6.QtWidgets import QMessageBox
+        from core import job_files, textio
+        from core.orca_scheduler import get_shared_scheduler
+        from display.save_guard import alternative, confirm, decide, monitor_of
+        import file_output
+
+        path = Path(path).resolve()
+        out = path.with_suffix(".out")
+        gbw = path.with_suffix(".gbw")
+        parent = self._monitor_dialog_parent()
         try:
-            self._show_job_monitor(str(p), require_start=True)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(
-                self,
-                tr("启动 ORCA 计算失败"),
-                str(exc),
-            )
+            if get_shared_scheduler().find_active(path):
+                return self._show_job_monitor(str(path), activate=activate)
+            active = monitor_of(path)
+            if active is not None:
+                active()
+                return None
+            if job_files.busy(path):
+                if out.is_file():
+                    return self._show_job_monitor(str(out), activate=activate)
+                QMessageBox.warning(parent, tr("启动计算"),
+                                    tr("同名任务正在排队或运行，请等待结束或另存文件。"))
+                return None
+            approved = job_files.Approval(path, run=True)
+            if approved.input_stamp is None:
+                raise FileNotFoundError(str(path))
+            actions = []
+            message = tr("此输入还没有输出。是否启动本机计算？\n{path}", path=path)
+            if out in approved:
+                message = tr("此任务已有输出。")
+                actions.append(("view", tr("查看已有结果")))
+            elif gbw in approved:
+                message = tr("只有 GBW 文件，缺少输出日志。")
+                actions.append(("wave", tr("打开 GBW")))
+            if approved:
+                message += "\n" + tr("启动前将旧结果备份至 .OrcaView-history。")
+                actions.extend([("run", tr("备份后重跑")), ("copy", tr("另存为新任务"))])
+            else:
+                actions.append(("run", tr("启动计算")))
+            action = decide(parent, tr("启动计算"), message,
+                            "\n".join(map(str, [path, *approved])) if approved else "", actions)
+            if action == "view":
+                return self._show_job_monitor(str(out), activate=activate)
+            if action == "wave":
+                self.open_file(str(gbw))
+                return None
+            if action == "copy":
+                dest = alternative(parent, path)
+                if not dest:
+                    return None
+                if job_files.same_path(dest, path):
+                    raise FileExistsError(tr("请另存为新文件。"))
+                copy = confirm(parent, dest, run=True, allow_alternative=False)
+                if copy is None:
+                    return None
+                text = textio.read_text(path)[0]
+                approved.verify_input(path)
+                file_output.export_inp(dest, text, target=copy.target).require_success()
+                copy.written(text)
+                path, approved = dest, copy
+            elif action != "run":
+                return None
+            return self._show_job_monitor(str(path), require_start=True, overwrite=approved,
+                                          activate=activate)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(parent, tr("启动 ORCA 计算失败"), str(exc))
+            return None
 
     def _open_job_monitor(self, *, force_choose=False) -> None:
         """The main button recalls a task. The plus button always adds one."""
@@ -252,27 +295,10 @@ class MonitoringMixin:
         last_page = None
         for path in paths:
             chosen = Path(path)
-            if (
-                len(paths) > 1
-                and chosen.suffix.lower() == ".inp"
-                and not chosen.with_suffix(".out").exists()
-                and not chosen.with_suffix(".gbw").exists()
-            ):
-                from core.orca_scheduler import get_shared_scheduler
-
-                if (
-                    not get_shared_scheduler().find_active(chosen)
-                    and QMessageBox.question(
-                        self,
-                        tr("启动计算"),
-                        tr("此输入还没有输出。是否启动本机计算？\n{path}", path=path),
-                        QMessageBox.Yes | QMessageBox.No,
-                        QMessageBox.No,
-                    )
-                    != QMessageBox.Yes
-                ):
-                    continue
-            page = self._show_job_monitor(path, activate=len(paths) == 1)
+            if chosen.suffix.lower() == ".inp":
+                page = self._choose_local_action(chosen, activate=len(paths) == 1)
+            else:
+                page = self._show_job_monitor(path, activate=len(paths) == 1)
             if page is not None:
                 last_page = page
         if len(paths) > 1 and last_page is not None:
@@ -305,13 +331,7 @@ class MonitoringMixin:
             raise FileExistsError(tr("此任务已打开，请先停止活动作业。"))
         if existing:
             if require_start:
-                sampled = existing.session._last_res
-                if (
-                    not overwrite
-                    or existing.session._is_running()
-                    or sampled.get("orca_alive")
-                    and sampled.get("attributed")
-                ):
+                if existing.session._is_running():
                     raise FileExistsError(tr("此任务已打开，请先停止活动作业。"))
             else:
                 if scheduled:
@@ -321,9 +341,7 @@ class MonitoringMixin:
                 return existing.session
 
         # A queued input may have a stale output from an older run. Never launch it here.
-        if scheduled or (
-            not require_start and (Path(output).is_file() or Path(output).with_suffix(".gbw").exists())
-        ):
+        if scheduled or not require_start:
             path = output
         if path.lower().endswith(".inp") and not running and not progress:
             if not self._ensure_orca_dir(
@@ -332,6 +350,7 @@ class MonitoringMixin:
                 self.lbl_status.setText(tr("已取消提交计算：未指定 ORCA 安装目录"))
                 return
         win = self._create_monitor(path, scheduled=scheduled)
+        win._request_launch = self._choose_local_action
 
         def handle_wave():
             from app.wave_tasks import start
@@ -366,12 +385,10 @@ class MonitoringMixin:
                         win.start_orca(raise_error=True)
                         if win._proc is None:
                             raise OSError(tr("同名任务正在排队或运行，请等待结束或另存文件。"))
-            except OSError:
+            except (OSError, ValueError):
                 win.close()
                 win.deleteLater()
                 raise
-        elif path.lower().endswith(".inp"):
-            win.start_orca()
         if existing:
             hub.close_task(existing.uid)
         self._register_monitor(win, activate=activate)

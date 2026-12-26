@@ -23,6 +23,7 @@ from core.nmr_records import read_nmr
 from core.textio import char_width, detect_encoding, read_text
 from core.frequencies import classify
 from .output_scope import Scope
+from core.display_metadata import from_output as display_records
 from .esd import read_esd
 from .orca_extras import (
     parse_bond_orders_extra,
@@ -1274,7 +1275,9 @@ def _parse_text(text: str, encoding: str, path: Path,
     md_complete = bool(is_md and ("FINISHED MD RUN" in text.upper() or Scope(text).normal()))
     irc_points = parse_irc_summary(text)
 
+    visual_meta = display_records(Scope(text), atoms, input_echo, origin["job"])
     nmr,nmr_2d,nmr_status = read_nmr(text)
+    nmr_status.update(job=origin["job"], run=run_number, normal=Scope(text).normal())
     uvvis_tables = _uv_tables(text)
     uvvis = uvvis_tables[-1]["rows"] if uvvis_tables else []
     epr = _epr_from_text(text)
@@ -1326,7 +1329,7 @@ def _parse_text(text: str, encoding: str, path: Path,
         "source_path": str(path),
         "source_file": path.name,
         "file_kind": "orca_out",
-        "origin": origin, **vibration_meta,
+        "origin": origin, **vibration_meta, **visual_meta,
         "encoding": encoding,
         "opt_curve": curve_for_output(text, path, meta, freqs, version=mver[1] if mver else None),
         "orca_version": mver.group(1) if mver else None,
@@ -1509,7 +1512,9 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
         freqs, normal_modes, raman, vcd, thermo = _vibration_result(mm, n_at, search_enc, provenance=vibration_meta,
                                                                     geometry=atoms,energy=final_energy)
 
+        visual_meta = display_records(Scope(mm,search_enc), atoms, input_echo, origin["job"])
         nmr,nmr_2d,nmr_status = read_nmr(mm,search_enc)
+        nmr_status.update(job=origin["job"], run=run_number, normal=Scope(mm, search_enc).normal())
         uvvis_tables = _uv_tables(mm,search_enc)
         uvvis = uvvis_tables[-1]["rows"] if uvvis_tables else []
         p_abs = _rfind_plain_mm(mm, eb(_ABS_TITLE), eb("CORRECTED"), search_enc)
@@ -1680,7 +1685,7 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
         "source_path": str(path),
         "source_file": path.name,
         "file_kind": "orca_out",
-        "origin": origin, **vibration_meta,
+        "origin": origin, **vibration_meta, **visual_meta,
         "opt_curve": curve,
         "encoding": report_enc,
         "orca_version": mver.group(1) if mver else None,

@@ -169,7 +169,12 @@ def read_orca_inp(text: str, base_dir: Path | None = None, *, replacement=None) 
     from core.orca_coordinates import attach, read_centers
 
     centers = read_centers(text, base_dir, replacement=replacement)
-    return attach(Structure([Atom(c.symbol, *c.xyz) for c in centers]), centers)
+    from core.display_metadata import declarations
+    from core.orca_coordinates import NEW_JOB
+    struct=attach(Structure([Atom(c.symbol, *c.xyz) for c in centers]), centers)
+    struct.input_metadata.update(declarations(NEW_JOB.split(text)[0],[a.symbol for a in centers],
+                                               struct.input_metadata.get("xyz_labels")))
+    return struct
 
 
 def read_bare_coords(text: str) -> Structure:
@@ -210,9 +215,16 @@ def load_frames(path, *, strict=False):
                         raise ValueError(tr("原子数不一致"))
             struct=Structure([Atom(_norm_sym(a["symbol"]),a["x"],a["y"],a["z"]) for a in atoms])
             struct.input_metadata = {
-                k: parsed[k] for k in ("charge", "multiplicity") if parsed.get(k) is not None
+                k: parsed[k] for k in ("charge", "multiplicity", "program", "jobs", "job", "format", "cell", "periodic") if parsed.get(k) is not None
             }
             struct.input_bonds = list(parsed.get("bonds") or [])
+            if any("residue" in a for a in atoms):
+                struct.input_metadata["residues"]=[{k:a.get(k,"") for k in
+                    ("model","chain","residue","residue_name","alt","insertion","serial","name")} for a in atoms]
+            if all("atom_id" in a for a in atoms) and len({a["atom_id"] for a in atoms})==len(atoms):
+                struct.input_metadata["source_ids"]=[a["atom_id"] for a in atoms]
+            if parsed.get("format")=="gjf" and parsed.get("bonds") is not None:
+                struct.input_metadata["explicit_graph"]=True
             if any("formal_charge" in a for a in atoms):
                 struct.input_metadata["formal_charges"]=[a.get("formal_charge",0) for a in atoms]
             return struct, frames if len(frames)>1 else []

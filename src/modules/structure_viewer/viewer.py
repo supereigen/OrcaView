@@ -121,6 +121,11 @@ def _mesh_lod(n: int, quality: str, animating: bool = False) -> tuple[int, int]:
 _INSTANCE_MIN_ATOMS = 192
 
 
+def _stick_orders(app, orders):
+    """Only the presentation preset simplifies sticks. Keep all chemistry intact."""
+    return [1.] * len(orders) if app.get("preset") == "esp_cyan_cpk" else orders
+
+
 def precompute_structure_buffers(
     symbols: list[str], coords: np.ndarray, quality: str = "high",
     appearance: dict | None = None, *, bond_overrides=(),
@@ -161,7 +166,7 @@ def precompute_structure_buffers(
         symbols, coords, bonds, radial,
         radius=float(app["bond_radius"]),
         scheme=app["scheme"], mono=tuple(app["mono_color"]),
-        bond_color=app["bond_color"], bond_orders=orders,
+        bond_color=app["bond_color"], bond_orders=_stick_orders(app, orders),
         color_overrides=app.get("color_overrides"),
     )
     tv, tf = icosphere(subdiv)
@@ -174,7 +179,7 @@ def precompute_structure_buffers(
     sphere_n = np.tile(tpl_fv.reshape(-1, 3), (len(symbols), 1)) if len(am["faces"]) else None
     bond_n = None
     if len(bm["faces"]):
-        _, bond_n = build_bond_fast_buffers(coords, bonds, orders, radial, float(app["bond_radius"]), symbols)
+        _, bond_n = build_bond_fast_buffers(coords, bonds, _stick_orders(app, orders), radial, float(app["bond_radius"]), symbols)
     return {
         "quality": quality,
         "preset": app.get("preset", "motong"),
@@ -298,6 +303,17 @@ class StructureCanvas(
         # 使用说明 / 功能介绍回调
         self.help_requested = None
 
+        palette=settings.get("display_palette",{})
+        self._display_defaults=(dict(palette) if isinstance(palette,dict) else {},settings.get("display_scheme",""))
+        self.display_state = None
+        self.display_requested = None
+        self._display_plan = None
+        self._display_raw = None
+        self.display_frame_changed = None
+        self.refresh_display_legend=None
+        self._display_remapped=False
+        self._display_tracking=False
+        self.explicit_graph = False
         self.symbols: list[str] = []
         self.coords: np.ndarray = np.zeros((0, 3))
         self.face_count = 0
@@ -464,6 +480,12 @@ class StructureCanvas(
                        bond_overrides=(), precomputed: dict | None = None,
                        refit: bool = True) -> None:
         coords = np.asarray(coords, dtype=np.float64)
+        if self.display_state is not None and tuple(symbols)!=self.display_state.symbols:
+            self.display_state = None
+            self._display_plan = None
+        if self.display_state is None and any(self._display_defaults):
+            from core.display_style import new_state
+            self.display_state=new_state(symbols,None,*self._display_defaults)
         if list(symbols) != list(self.symbols):
             self._attr_colors = None
             self.set_dipole(None)
@@ -614,7 +636,9 @@ class StructureCanvas(
         self._vib_base = None
         self._attr_colors = None
         self._surface_charges = None
+        self.display_state=self._display_plan=self._display_raw=None
         for cb in (
+            "display_requested","display_frame_changed","refresh_display_legend",
             "selection_changed", "edit_requested", "save_requested",
             "results_menu_requested", "quick_panels_menu_requested",
             "quality_requested", "export_requested", "export_svg_requested",
@@ -682,11 +706,47 @@ class StructureCanvas(
         return bool(self._instance_support and (len(self.symbols) >= _INSTANCE_MIN_ATOMS
                     or (len(self.symbols) >= 64 and self._anim_mode))
                     and not self._hidden and not self._show_nonbonded
+                    and (self._display_plan is None or not self._display_plan.hidden and not self._display_plan.translucent)
                     and not getattr(self, "_exporting_high_res", False))
+
+    def apply_display_state(self, state):
+        """Only mesh-affecting fields invalidate geometry. A colour preview reuses it."""
+        from vendor.orcaview import style_layers
+        self.display_state=state
+        if not len(self.symbols):
+            return
+        base=self._display_raw
+        if base is None:
+            base=(self._cached_bonds,self._cached_orders) if not self._hidden else self._current_bonds()
+        bonds, orders=base
+        app=self.appearance
+        new=style_layers.prepare(self,self.symbols,bonds,orders,app,self._hidden,self._attr_colors)
+        old=self._display_plan
+        self._display_raw=base
+        reference=None
+        if (old is None)!=(new is None):
+            sizes={s:atom_radius(s)*float(app["atom_scale"]) for s in set(self.symbols)}
+            reference=[sizes[s] for s in self.symbols]
+        if style_layers.color_only(new,old,self.symbols,bonds,orders,
+                    reference,
+                    float(app["bond_radius"]),self._hidden):
+            self._display_plan=new
+            self._recolor_molecule()
+        else:
+            self._rebuild_meshes()
+            self._rebuild_atom_labels()
+        if getattr(self,"refresh_display_legend",None):
+            self.refresh_display_legend()
+        self.update()
+
+    def display_hidden(self):
+        plan=getattr(self,"_display_plan",None)
+        return plan.hidden if plan is not None else self._hidden
 
     def _rebuild_meshes(self, precomputed: dict | None = None) -> None:
         """（重）建球棍网格，用当前 self.symbols / self.coords / self._hidden。不重置相机。"""
         self._instanced = False
+        self._display_plan = self._display_raw = None
         self._atom_exposure = self._color_segments = None
         if not len(self.symbols):
             self._clear_overlays()
@@ -722,8 +782,16 @@ class StructureCanvas(
             m.parent = None
         self._mesh_nonbonded = []
 
+        from vendor.orcaview import style_layers
         app = self.appearance
-        vis_idx = [i for i in range(len(self.symbols)) if i not in self._hidden]
+        plan = None
+        if self.display_state is not None and self.display_state.active:
+            self._display_raw=self._current_bonds()
+            plan=self._display_plan=style_layers.prepare(
+                self,self.symbols,*self._display_raw,app,self._hidden,self._attr_colors)
+            precomputed=None
+        hidden = self.display_hidden()
+        vis_idx = [i for i in range(len(self.symbols)) if i not in hidden]
         vis_syms = [self.symbols[i] for i in vis_idx]
         vis_coords = self.coords[vis_idx] if vis_idx else np.zeros((0, 3))
         vis_attr = (self._attr_colors[vis_idx]
@@ -738,12 +806,14 @@ class StructureCanvas(
             and precomputed.get("preset", app.get("preset")) == app.get("preset")
         )
         if self._use_instances():
-            bonds, orders = ((precomputed["bonds"], precomputed["orders"])
+            bonds, orders = ((plan.bonds, plan.orders) if plan is not None else
+                             (precomputed["bonds"], precomputed["orders"])
                              if use_pre else self._current_bonds())
             try:
                 exposure = (precomputed.get("exposure") if use_pre
                             and precomputed.get("atom_scale") == app["atom_scale"] else None)
-                atoms, sticks = instances.build_instances(self, subdiv, radial, bonds, orders, exposure)
+                atoms, sticks = instances.build_instances(
+                    self, subdiv, radial, bonds, _stick_orders(app, orders), exposure)
             except Exception:
                 self._instance_support = False
                 swallowed("structure_viewer.build_instances")
@@ -782,14 +852,15 @@ class StructureCanvas(
                                      scheme=app["scheme"],
                                      mono=tuple(app["mono_color"]),
                                      scale=float(app["atom_scale"]),
-                                     atom_colors=vis_attr,
+                                     atom_colors=vis_attr if plan is None else plan.atom_colors()[vis_idx],
+                                     radii=None if plan is None else plan.radii[vis_idx],
                                      color_overrides=app.get("color_overrides"))
             else:
                 am = {"vertices": np.zeros((0, 3)),
                       "faces": np.zeros((0, 3), dtype=np.int64),
                       "colors": np.zeros((0, 3))}
 
-            all_bonds, all_orders = self._current_bonds()
+            all_bonds, all_orders = self._current_bonds() if plan is None else (plan.bonds, plan.orders)
             bonds = []
             orders = []
             ghost_bonds = []
@@ -807,9 +878,9 @@ class StructureCanvas(
                                  scheme=app["scheme"],
                                  mono=tuple(app["mono_color"]),
                                  bond_color=app["bond_color"],
-                                 bond_orders=orders,
+                                 bond_orders=_stick_orders(app, orders),
                                  color_overrides=app.get("color_overrides"),
-                                 atom_colors=self._attr_colors)
+                                 atom_colors=self._attr_colors, plan=plan)
             self.face_count = len(am["faces"]) + len(bm["faces"])
 
             # 缓存动画直写参数（球模板、半径、键拓扑与键级），振动时零重建直刷 GPU 缓冲
@@ -824,6 +895,8 @@ class StructureCanvas(
             self._anim_radii = np.array(
                 [atom_radius(s) * float(app["atom_scale"]) for s in vis_syms],
                 dtype=np.float32)
+            if plan is not None:
+                self._anim_radii = plan.radii[vis_idx]
             sphere_n_pre = None
             bond_n_pre = None
 
@@ -867,7 +940,7 @@ class StructureCanvas(
                     bn = bond_n_pre
                 else:
                     _, bn = build_bond_fast_buffers(
-                        self.coords, bonds, orders, radial, float(app["bond_radius"]), self.symbols)
+                        self.coords, bonds, _stick_orders(app, orders), radial, float(app["bond_radius"]), self.symbols, plan=plan)
                 f_bond.set_normals_fast(bn)
             self.view.add(self._mesh_bonds)
         else:
@@ -881,7 +954,8 @@ class StructureCanvas(
         self._anim_ghost_orders = []
         self._anim_ghost_radial = min(radial, 10)
         self._cached_pivot = None
-        if self._hidden:
+        style_layers.blending(plan,self._mesh_atoms,self._mesh_bonds)
+        if self._hidden and plan is None:
             hid_idx = [i for i in range(len(self.symbols)) if i in self._hidden]
             if hid_idx:
                 g_subdiv = min(subdiv, 2)
@@ -924,7 +998,7 @@ class StructureCanvas(
                     self.symbols, self.coords, ghost_bonds, g_rad,
                     radius=float(app["bond_radius"]),
                     scheme=app["scheme"], mono=tuple(app["mono_color"]),
-                    bond_color=app["bond_color"], bond_orders=ghost_orders)
+                    bond_color=app["bond_color"], bond_orders=_stick_orders(app, ghost_orders))
                 if len(gbm["faces"]):
                     gb_rgba = np.hstack([
                         gbm["colors"],
@@ -940,7 +1014,7 @@ class StructureCanvas(
                     if f_gb is not None and hasattr(f_gb, "set_normals_fast"):
                         f_gb._skip_auto_normals = True
                         _, gbn = build_bond_fast_buffers(
-                            self.coords, ghost_bonds, ghost_orders, g_rad,
+                            self.coords, ghost_bonds, _stick_orders(app, ghost_orders), g_rad,
                             float(app["bond_radius"]), self.symbols)
                         f_gb.set_normals_fast(gbn)
                     self._mesh_bonds_ghost.order = 3
@@ -950,7 +1024,7 @@ class StructureCanvas(
         self._mesh_nonbonded = []
         if self._show_nonbonded and vis_idx:
             contacts = [c for c in guess_nonbonded_contacts(self.symbols, self.coords)
-                        if c[1] not in self._hidden and c[2] not in self._hidden]
+                        if c[1] not in hidden and c[2] not in hidden]
             by_kind: dict[str, list] = {"HB": [], "XB": [], "ChB": []}
             for kind, i, j in contacts:
                 by_kind[kind].append((i, j))
@@ -990,13 +1064,34 @@ class StructureCanvas(
 
     def set_trajectory_frame(self, symbols, coords, quality, *, refit=False):
         """Reuse buffers only if the new frame still has the same colored bond segments."""
+        remapped=getattr(self,"_display_remapped",False)
+        self._display_remapped=False
         if list(symbols) != list(self.symbols) or self.coords.shape != coords.shape:
             self.load_structure(symbols, coords, quality, preserve_view=True, refit=refit)
+            if getattr(self,"display_frame_changed",None) and self.display_state:
+                stamp=self._display_raw[0] if self._display_raw else self._cached_bonds
+                if self.display_frame_changed(self,stamp):
+                    self.apply_display_state(self.display_state)
+            if getattr(self,"refresh_display_legend",None):
+                self.refresh_display_legend()
             return
         self.coords = np.asarray(coords, dtype=np.float64)
         self._cached_pivot = None
         self._vib_base = self._vib_vectors = None
         bonds, orders = self._current_bonds()
+        changed=getattr(self,"display_frame_changed",None) and self.display_frame_changed(self,bonds)
+        rebuild=getattr(self,"_display_plan",None) is not None and (bonds,orders)!=self._display_raw
+        if rebuild:
+            self._rebuild_meshes()
+            if getattr(self,"refresh_display_legend",None):
+                self.refresh_display_legend()
+        elif remapped or changed:
+            self._display_raw=(bonds,orders)
+            self.apply_display_state(self.display_state)
+        elif getattr(self,"_display_plan",None) is None:
+            self._display_raw=None
+        if getattr(self,"_display_plan",None) is not None:
+            bonds,orders=self._display_plan.bonds,self._display_plan.orders
         visible, ghost = [], []
         for pair, order in zip(bonds, orders):
             target = ghost if pair[0] in self._hidden or pair[1] in self._hidden else visible
@@ -1063,8 +1158,8 @@ class StructureCanvas(
 
         if self._mesh_bonds is not None and self._cached_bonds:
             bv, bn = build_bond_fast_buffers(
-                self.coords, self._cached_bonds, self._cached_orders,
-                self._anim_radial, float(self.appearance["bond_radius"]), self.symbols)
+                self.coords, self._cached_bonds, _stick_orders(self.appearance, self._cached_orders),
+                self._anim_radial, float(self.appearance["bond_radius"]), self.symbols, plan=self._display_plan)
             self._mesh_bonds._vertices.set_data(bv, convert=False)
             f_bond = self._mesh_bonds.shading_filter
             if f_bond is not None and hasattr(f_bond, "set_normals_fast"):
@@ -1085,7 +1180,7 @@ class StructureCanvas(
 
         if self._mesh_bonds_ghost is not None and getattr(self, "_anim_ghost_bonds", None):
             gbv, gbn = build_bond_fast_buffers(
-                self.coords, self._anim_ghost_bonds, self._anim_ghost_orders,
+                self.coords, self._anim_ghost_bonds, _stick_orders(self.appearance, self._anim_ghost_orders),
                 self._anim_ghost_radial, float(self.appearance["bond_radius"]), self.symbols)
             self._mesh_bonds_ghost._vertices.set_data(gbv, convert=False)
             f_gb = self._mesh_bonds_ghost.shading_filter
@@ -1108,6 +1203,9 @@ class StructureCanvas(
         if np.array_equal(self._attr_colors, rgb):
             return
         self._attr_colors = None if rgb is None else rgb.copy()
+        if self._display_plan is not None:
+            self.apply_display_state(self.display_state)
+            return
         if self._mesh_bonds is not None and self._color_segments is None:
             self._rebuild_meshes()
         else:
@@ -1117,44 +1215,28 @@ class StructureCanvas(
 
     def _recolor_molecule(self):
         """Retain geometry, selection, exposure, motion, shader and camera."""
+        from vendor.orcaview.style_layers import paint
         app = self.appearance
         rgb = self._attr_colors
-        if rgb is None:
+        plan=self._display_plan
+        if plan is not None:
+            rgb=plan.atom_colors()
+        elif rgb is None:
             palette = {s: instances.atom_color(s, app["scheme"], tuple(app["mono_color"]),
                        color_overrides=app.get("color_overrides")) for s in set(self.symbols)}
             rgb = np.array([palette[s] for s in self.symbols], dtype="f4")
-
-        def apply(mesh, values, exposure=None):
-            if self._instanced:
-                mesh.set_colors(values)
-                return
-            data = mesh.mesh_data
-            colors = np.repeat(values, len(data.get_vertices())//len(values), axis=0)
-            if exposure is not None:
-                colors *= exposure[:,None]
-            data.set_vertex_colors(colors)
-            if not getattr(mesh, "_data_changed", True):
-                try:
-                    buffer = mesh.shared_program.vert["base_color"]
-                    if hasattr(buffer, "set_data"):
-                        rgba = data.get_vertex_colors(indexed="faces")
-                        buffer.set_data(np.ascontiguousarray(rgba, dtype="f4"), convert=False)
-                        mesh.update()
-                        return
-                except (KeyError, AttributeError, ValueError):
-                    pass
-            mesh.mesh_data_changed()
-
         if self._mesh_atoms is not None:
-            apply(self._mesh_atoms, rgb if self._instanced else rgb[self._anim_vis_idx], self._atom_exposure)
+            paint(self._mesh_atoms, rgb if self._instanced else rgb[self._anim_vis_idx], self._atom_exposure,
+                  instanced=self._instanced)
         if self._mesh_bonds is not None:
-            pairs, second, mixed = self._color_segments
-            sticks = rgb[np.where(second, pairs[:,1], pairs[:,0])]
-            if self._attr_colors is None and app["bond_color"] is not None:
-                sticks[:] = app["bond_color"][:3]
-            elif mixed is not None and mixed.any():
-                sticks[mixed] = rgb[pairs[mixed]].mean(axis=1)
-            apply(self._mesh_bonds, sticks)
+            pairs, second, _ = self._color_segments
+            if plan is not None:
+                sticks=plan.sticks(pairs,second)
+            else:
+                sticks = rgb[np.where(second, pairs[:,1], pairs[:,0])]
+                if self._attr_colors is None and app["bond_color"] is not None:
+                    sticks[:] = app["bond_color"][:3]
+            paint(self._mesh_bonds,sticks,instanced=self._instanced)
 
     def set_dipole(self, vector, *, scale: float = 1.0, origin_mode: str = "geometry"):
         """绘制分子偶极矩箭头（对标 GaussView 6：支持自定义长度倍率与几何/质心/核电荷起点）。"""
@@ -1206,7 +1288,7 @@ class StructureCanvas(
         atom_scale = float(self.appearance.get("atom_scale", 1.0) or 0.0)
         offsets = np.array([atom_radius(s) * atom_scale * 0.92 for s in self.symbols], dtype=np.float64)
         geo = build_arrow_mesh(np.zeros_like(vecs), vecs, scale=float(self._vib_arrow_scale),
-                               skip=set(self._hidden), offsets=offsets)
+                               skip=set(self.display_hidden()), offsets=offsets)
         if not len(geo["faces"]):
             self.update()
             return
@@ -1366,7 +1448,7 @@ class StructureCanvas(
         resolved = resolve_preset_appearance(preset, bg=bg, base=self.appearance)
         patch = {k: resolved[k] for k in (
             "preset", "bg", "scheme", "atom_scale", "bond_radius",
-            "bond_color", "color_overrides", "publication", "mono_color",
+            "bond_color", "bond_uniform_explicit", "color_overrides", "publication", "mono_color",
         ) if k in resolved}
         self.set_appearance(persist=persist, **patch)
 
@@ -1464,6 +1546,12 @@ class StructureCanvas(
         rw = max(tw, int(round(tw * scale_cap)))
         rh = max(th, int(round(th * scale_cap)))
 
+        # Composite the illustration profiles in the same display space as GL.
+        # Resolve directly onto the chosen background only after antialiasing.
+        illustration = (self._surface_kind == "esp" and self._surface_mesh is not None
+                        and self._surface_mesh.visible
+                        and SURFACE_STYLE_PRESETS.get(self._surface_style, {}).get("esp_profile"))
+        use_alpha = transparent or bool(illustration)
         orig_quality = self._quality
         orig_bg = self.bgcolor
         upgraded_lod = False
@@ -1474,7 +1562,7 @@ class StructureCanvas(
                 self._rebuild_meshes()
                 upgraded_lod = True
 
-            render_bg = (0.0, 0.0, 0.0, 0.0) if transparent else ("white" if white else self.appearance.get("bg", "#FFFFFF"))
+            render_bg = (0.0, 0.0, 0.0, 0.0) if use_alpha else ("white" if white else self.appearance.get("bg", "#FFFFFF"))
             from vispy import gloo
             self.set_current()
             pw, ph = (float(max(1, self.physical_size[0])), float(max(1, self.physical_size[1])))
@@ -1504,8 +1592,10 @@ class StructureCanvas(
                 if hasattr(self.view, "_update_scene_clipper"):
                     self.view._update_scene_clipper()
                 self._export_pixels=(rw,rh)
-                self._draw_scene(bgcolor=render_bg)
-                arr = fbo.read()
+                from vendor.orcaview.style_layers import clean_export
+                with clean_export(self):
+                    self._draw_scene(bgcolor=render_bg)
+                    arr = fbo.read()
             finally:
                 self._export_pixels=None
                 self.pop_fbo()
@@ -1529,12 +1619,14 @@ class StructureCanvas(
 
         # 透明 FBO 在 SRC_ALPHA / ONE_MINUS_SRC_ALPHA + ONE / ONE_MINUS_SRC_ALPHA 下输出精确预乘 RGBA；
         # 在预乘空间完成平滑下采样后再转换为直通 RGBA，彻底消除透明边缘黑晕并完整保留半透明轨道/表面！
-        src_fmt = QImage.Format_RGBA8888_Premultiplied if transparent else QImage.Format_RGBA8888
-        if transparent or arr.shape[1] != tw or arr.shape[0] != th:
+        src_fmt = QImage.Format_RGBA8888_Premultiplied if use_alpha else QImage.Format_RGBA8888
+        if use_alpha or arr.shape[1] != tw or arr.shape[0] != th:
             qimg = QImage(
                 arr.data, arr.shape[1], arr.shape[0], arr.shape[1] * 4, src_fmt,
             ).copy()
-            if arr.shape[1] != tw or arr.shape[0] != th:
+            if illustration and (arr.shape[1] != tw or arr.shape[0] != th):
+                qimg = qimg.scaled(tw, th, _QtCore.IgnoreAspectRatio, _QtCore.SmoothTransformation)
+            elif arr.shape[1] != tw or arr.shape[0] != th:
                 from PySide6.QtGui import QColorSpace
                 srgb=QColorSpace(QColorSpace.SRgb)
                 qimg.setColorSpace(srgb)
@@ -1557,12 +1649,20 @@ class StructureCanvas(
             ) * (1.0 / 16.0)
             sharp = np.clip(rgb + 0.34 * (rgb - blur), 0.0, 255.0)
             arr = arr.copy()
-            if transparent:
+            if use_alpha:
                 opaque_mask = (arr[..., 3] >= 250)[..., None]
                 arr[..., :3] = np.where(opaque_mask, sharp, rgb).astype(np.uint8)
             else:
                 arr[..., :3] = sharp.astype(np.uint8)
 
+        if illustration and not transparent:
+            from vispy.color import Color
+            bg = Color("white" if white else self.appearance.get("bg", "white")).rgb
+            # Limit scratch space for 4K exports.
+            for row in range(0, th, 128):
+                band = arr[row:row+128]
+                opacity = band[..., 3:] / np.float32(255)
+                band[..., :3] = np.rint(band[..., :3]*opacity + bg*255*(1-opacity))
         if not transparent:
             arr[..., 3] = 255
         return arr
@@ -1907,7 +2007,7 @@ class StructureCanvas(
         idx_out: list[int] = []
         txt_out: list[str] = []
         for i, sym in enumerate(self.symbols):
-            if i in self._hidden:
+            if i in self.display_hidden():
                 continue
             parts: list[str] = []
             if mode == "index":
@@ -2034,8 +2134,8 @@ class StructureCanvas(
         cached = getattr(self, "_cached_pivot", None)
         if cached is not None:
             return cached
-        if self._hidden:
-            vis = [i for i in range(len(self.coords)) if i not in self._hidden]
+        if self.display_hidden():
+            vis = [i for i in range(len(self.coords)) if i not in self.display_hidden()]
             arr = self.coords[vis] if vis else self.coords
         else:
             arr = self.coords
@@ -2084,7 +2184,7 @@ class StructureCanvas(
         valid: list[int] = []
         for idx in (initial or ()):
             i = int(idx)
-            if 0 <= i < n and i not in self._hidden and i not in valid:
+            if 0 <= i < n and i not in self.display_hidden() and i not in valid:
                 valid.append(i)
         if mode == "ordered" and count is not None:
             valid = valid[:count]
@@ -2108,7 +2208,7 @@ class StructureCanvas(
         valid: list[int] = []
         for idx in indices:
             i = int(idx)
-            if 0 <= i < n and i not in self._hidden and i not in valid:
+            if 0 <= i < n and i not in self.display_hidden() and i not in valid:
                 valid.append(i)
         if ext.get("mode") == "ordered" and ext.get("count") is not None:
             valid = valid[:ext["count"]]
@@ -2232,23 +2332,23 @@ class StructureCanvas(
             if 0 <= i < n and 0 <= j < n:
                 adj[i].append(j)
                 adj[j].append(i)
-        seen = {int(s) for s in seeds if 0 <= int(s) < n and int(s) not in self._hidden}
+        seen = {int(s) for s in seeds if 0 <= int(s) < n and int(s) not in self.display_hidden()}
         stack = list(seen)
         while stack:
             u = stack.pop()
             for nb in adj[u]:
-                if nb not in seen and nb not in self._hidden:
+                if nb not in seen and nb not in self.display_hidden():
                     seen.add(nb)
                     stack.append(nb)
         return sorted(seen)
 
     def select_all(self) -> None:
-        self.selected = [i for i in range(len(self.symbols)) if i not in self._hidden]
+        self.selected = [i for i in range(len(self.symbols)) if i not in self.display_hidden()]
         self._draw_selection()
 
     def invert_selection(self) -> None:
         cur = set(self.selected)
-        self.selected = [i for i in range(len(self.symbols)) if i not in self._hidden and i not in cur]
+        self.selected = [i for i in range(len(self.symbols)) if i not in self.display_hidden() and i not in cur]
         self._draw_selection()
 
     def select_connected_molecules(self) -> None:
@@ -2260,7 +2360,7 @@ class StructureCanvas(
     def select_by_element(self, symbol: str) -> None:
         self.selected = [
             i for i, sym in enumerate(self.symbols)
-            if i not in self._hidden and sym == symbol
+            if i not in self.display_hidden() and sym == symbol
         ]
         self._draw_selection()
 
@@ -2432,7 +2532,7 @@ class StructureCanvas(
         w = np.where(proj[:, 3:4] == 0, 1.0, proj[:, 3:4])
         px = proj[:, :2] / w
         return [(i, float(px[i, 0]), float(px[i, 1]))
-                for i in range(len(self.coords)) if i not in self._hidden]
+                for i in range(len(self.coords)) if i not in self.display_hidden()]
 
     def _finish_box_select(self, mods=()):
         self._clear_sel_overlay()
@@ -2577,6 +2677,9 @@ class StructureCanvas(
     # ------------------------------------------------------------ 矢量导出
 
     def _current_bonds(self):
+        if getattr(self,"explicit_graph",False):
+            specified=[(i,j,q) for i,j,q in self.bond_overrides if q>0 and max(i,j)<len(self.symbols)]
+            return [(i,j) for i,j,q in specified],[q for i,j,q in specified]
         # Verlet list with a 0.5 Å skin. At most 0.25 Å motion per atom
         # keeps the candidate superset valid. Always re-test actual distances.
         if len(self.symbols)<128:
@@ -2614,19 +2717,24 @@ class StructureCanvas(
         return sorted_bonds, [overrides.get(pair, order)
                               for pair, order in zip(sorted_bonds, orders)]
 
+    def vector_appearance(self):
+        from display.style_legend import capture
+        return dict(self.appearance,_resolved=self._display_plan,_attribute=self._attr_colors,
+                    _hidden=set(self.display_hidden()),_legend=capture(self))
+
     def export_svg(self, path) -> None:
         """把当前视角下的分子导出为出版级 SVG（可插图 Word/LaTeX）。"""
         from vendor.orcaview.svg_export import export_svg
         bonds, orders = self._current_bonds()
         export_svg(self.symbols, self.coords, self.view.camera, bonds,
-                   self.appearance, str(path), bond_orders=orders)
+                   self.vector_appearance(), str(path), bond_orders=orders)
 
     def export_pdf(self, path) -> None:
         """把当前视角下的分子导出为 PDF（Qt QSvgRenderer + QPdfWriter）。"""
         from vendor.orcaview.svg_export import export_pdf
         bonds, orders = self._current_bonds()
         export_pdf(self.symbols, self.coords, self.view.camera, bonds,
-                   self.appearance, str(path), bond_orders=orders)
+                   self.vector_appearance(), str(path), bond_orders=orders)
 
 
 def run(path: str, quality: str = "high") -> None:

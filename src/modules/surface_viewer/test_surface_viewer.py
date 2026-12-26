@@ -6,6 +6,32 @@ from . import build_widget
 
 
 class SurfaceViewerTests(unittest.TestCase):
+    def test_optional_esp_profiles(self):
+        QApplication.instance() or QApplication([])
+        w = build_widget()
+        self.addCleanup(w.close)
+        seen = []
+        w.config_changed.connect(seen.append)
+        w.sync_state(kind="esp", style="esp_spectrum", opacity=.61, show_atoms=False,
+                     colormap="turbo_r", skeleton_preset="motong")
+        for style, percent in (("esp_clear_rim", 26), ("esp_deep_glass", 70)):
+            w.combo_style.setCurrentIndex(w.combo_style.findData(style))
+            self.assertEqual(seen[-1].style, style)
+            self.assertEqual(seen[-1].colormap, "turbo_r")
+            self.assertEqual(seen[-1].skeleton_preset, "motong")
+            self.assertEqual(w.slider_op.value(), percent)
+            self.assertTrue(w.chk_atoms.isChecked())
+        w.combo_kind.setCurrentIndex(w.combo_kind.findData("vdw"))
+        self.assertEqual(seen[-1].style, "esp_spectrum")
+        self.assertEqual(seen[-1].opacity, .61)
+        self.assertFalse(w.chk_atoms.isChecked())
+        self.assertEqual(w.combo_style.findData("esp_clear_rim"), -1)
+        w.sync_state(kind="esp", style="esp_deep_glass", opacity=.72, colormap="primary_r")
+        self.assertEqual(w.combo_style.currentData(), "esp_deep_glass")
+        self.assertEqual(w._palette_key(), "primary_r")
+        self.assertEqual(w.slider_op.value(), 72)
+        self.assertEqual(w.combo_style.count(), 7)
+
     def test_surface_control(self):
         QApplication.instance() or QApplication([])
         w = build_widget()
@@ -92,7 +118,8 @@ class SurfaceViewerTests(unittest.TestCase):
         fields.iso_unit.setCurrentIndex(1)
         self.assertAlmostEqual(fields.values()[0]["level"], .002)
         self.assertFalse(fields.values()[0]["auto_level"])
-        self.assertEqual(ui.combo_cmap.count(), 6)
+        self.assertEqual(ui.combo_cmap.count(), 7)
+        self.assertEqual(ui.combo_cmap.itemData(6), "primary")
         ui.flip_cmap.click()
         self.assertEqual(ui.cfg.colormap, "bwr_r")
         ui.combo_cmap.setCurrentIndex(ui.combo_cmap.findData("pwo"))
@@ -114,7 +141,13 @@ class SurfaceViewerTests(unittest.TestCase):
         w = build_widget()
         self.addCleanup(w.close)
         try:
+            w.sync_state(kind="esp", style="esp_clear_rim", opacity=.26,
+                         skeleton_preset="esp_cyan_cpk", colormap="primary_r")
             i18n.set_language("en_US", persist=False)
+            self.assertEqual(w.combo_style.currentText(), "Clear rim")
+            self.assertEqual(w.combo_cmap.currentText(), "Linear RWB")
+            self.assertEqual(w.combo_skeleton.currentText(), "Bright cyan")
+            self.assertEqual(w._palette_key(), "primary_r")
             texts = []
             for cls in (QLabel, QPushButton, QCheckBox):
                 texts.extend(obj.text() for obj in w.findChildren(cls) if obj.text())

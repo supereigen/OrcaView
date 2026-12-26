@@ -365,9 +365,12 @@ def build(symbols, xyz, quality, mapping, source, req, *, checked=None, refresh=
     return result
 
 
-def export(result, dest, progress=None):
+def export(result, dest, progress=None, *, target=None):
     """Never switch the preview's density or potential model while saving."""
     from .surfaces import write_gaussian_cube
+    from core.file_guard import Target
+    if target is None:
+        target = Target.capture(dest)
 
     if "esp_values" not in result:
         raise ValueError(tr("电势为空或含无效值。"))
@@ -423,7 +426,7 @@ def export(result, dest, progress=None):
         result["coords"],
         grid,
         values,
-        nuclear_charges=result.get("nuclei"),
+        nuclear_charges=result.get("nuclei"), target=target,
         comment1=f"OrcaView Electrostatic Potential ({label})",
         comment2="Bohr, Hartree/e (a.u.) | "
         + ("total density" if result["real_density"] else "approximate surface"),

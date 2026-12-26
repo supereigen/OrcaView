@@ -11,7 +11,8 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from core import textio, ui_tokens as T
-from core.cluster import Cluster, submit_input
+from core.cluster import Cluster, submit_input, UnknownSubmission
+from core import submission_receipts as receipts
 from core.i18n import attach_retranslator, tr
 from core.orca_scheduler import find_orca_exe, resource_peaks
 from core.ssh_monitor import SSHError
@@ -22,8 +23,8 @@ from display.ui_kit import SegmentedControl
 
 def _revision(path):
     try:
-        st=Path(path).stat()
-        return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns
+        from core.file_guard import revision
+        return revision(path)
     except OSError:
         return None
 
@@ -39,11 +40,13 @@ class _Sending(QDialog):
         self.version = parent.current_orca_version() if hasattr(parent, "current_orca_version") else None
         self.jobs = []
         self.error = ""
+        self.unknown = None
         self.stopping = False
         self.session = session_for(config)
         layout = QVBoxLayout(self)
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.pause = QPushButton(tr("当前提交结束后暂停"))
         self.pause.clicked.connect(self.reject)
@@ -68,17 +71,23 @@ class _Sending(QDialog):
             try:
                 if text is None and path.stat().st_size > 16 * 1024 * 1024:
                     raise SSHError(tr("请选择非空且不超过 16 MiB 的文本输入文件。"))
+                if path in self.revisions and _revision(path) != self.revisions[path]:
+                    raise SSHError(tr("输入文件已更改，请重新确认。"))
                 data = text if text is not None else textio.read_text(path)[0]
                 from .basis_advice import input_issues
+                from .builder import validate_centers
+                validate_centers(data)
                 if problem := input_issues(data, self.version):
                     step, detail = problem
                     return None, path.name + " · " + tr("第 {n} 步 · 方法与基组", n=step) + "\n" + detail
-                if text is None and (not self.revisions.get(path) or self.revisions[path]!=_revision(path)):
+                if path in self.revisions and (not self.revisions[path] or self.revisions[path] != _revision(path)):
                     raise SSHError(tr("输入文件已更改，请重新确认。"))
                 if path in self.approved:
                     return submit_input(config, data, path.stem, target=path,
-                                        dependencies=self.approved[path]), ""
-                return submit_input(config, data, path.stem), ""
+                                        dependencies=self.approved[path], receipt_source=path), ""
+                return submit_input(config, data, path.stem, receipt_source=path), ""
+            except UnknownSubmission as exc:
+                return None, str(exc), exc.receipt
             except SSHError as exc:
                 return None, str(exc)
             except ValueError as exc:
@@ -89,7 +98,11 @@ class _Sending(QDialog):
         def ready(result, err):
             if not isValid(self):
                 return
-            job, self.error = result or (None, tr("提交状态未知，请检查队列。"))
+            job, self.error, *uncertain = result or (None, tr("提交状态未知，请检查队列。"))
+            if uncertain:
+                self.unknown = uncertain[0]
+            if self.error:
+                self.error = str(path) + "\n" + self.error
             if job:
                 self.jobs.append(job)
                 self.session.submitted(job)
@@ -115,6 +128,7 @@ class TargetMixin:
         layout.addWidget(self.target_note)
         self.target.currentChanged.connect(self._target_changed)
         self._pending = []
+        self._pending_stamps = {}
         self._cluster_view = None
 
     @property
@@ -186,6 +200,8 @@ class TargetMixin:
             self._cluster_view.hide()
             self._cluster_view.deleteLater()
             self._cluster_view = None
+        if hasattr(self, "receipt_button"):
+            self.receipt_button.setVisible(any(receipts.unresolved(Cluster.load())))
         self._ssh_batch_note.setText(self.target_note.text())
         self._ssh_batch_note.setStyleSheet(self.target_note.styleSheet())
 
@@ -199,7 +215,14 @@ class TargetMixin:
         layout.addWidget(self._ssh_batch_note)
         hint = QLabel(tr("每个输入文件单独提交，文件内的串联步骤保持原顺序。并发和资源分配由集群调度器管理。"))
         hint.setWordWrap(True)
-        layout.addWidget(hint)
+        hint_line = QHBoxLayout()
+        hint_line.addWidget(hint, 1)
+        self.receipt_button = QPushButton(tr("核对回执"))
+        self.receipt_button.setAutoDefault(False)
+        self.receipt_button.setVisible(any(receipts.unresolved(Cluster.load())))
+        self.receipt_button.clicked.connect(self._check_receipt)
+        hint_line.addWidget(self.receipt_button)
+        layout.addLayout(hint_line)
         self.pending_list = QListWidget()
         self.pending_list.setMinimumHeight(85)
         layout.addWidget(self.pending_list)
@@ -219,6 +242,22 @@ class TargetMixin:
                 row.addWidget(btn)
             layout.addLayout(row)
         return page
+
+    def _check_receipt(self):
+        from .receipts import check
+        config = Cluster.load()
+        outstanding = list(receipts.unresolved(config))
+        if not outstanding:
+            self.receipt_button.hide()
+            return
+        if len(outstanding) == 1:
+            check(self, config, outstanding[0])
+            return
+        from PySide6.QtWidgets import QInputDialog
+        names = [f"{r['source']} · {r['name']}" for r in outstanding]
+        name, ok = QInputDialog.getItem(self, tr("核对回执"), config.profile.host, names, 0, False)
+        if ok:
+            check(self, config, outstanding[names.index(name)])
 
     def _show_cluster_view(self):
         config = Cluster.load()
@@ -249,17 +288,29 @@ class TargetMixin:
         if not self._validate_all_jobs():
             return
         path, _ = QFileDialog.getSaveFileName(self, tr("保存 ORCA 输入"),
-                                             self._suggested_input(), "ORCA (*.inp)")
+                                             self._suggested_input(), "ORCA (*.inp)",
+                                             options=QFileDialog.DontConfirmOverwrite)
         if not path:
             return
         target = Path(path if path.lower().endswith(".inp") else path + ".inp")
-        if target in self._pending or self._scheduler.find_active(target):
+        if target in self._pending:
             QMessageBox.warning(self, tr("提示"), tr("文件已在调度队列中"))
             return
         import file_output
-        result = file_output.export_inp(target, self._final_text(), overwrite=True)
+        from .overwrite import confirm
+        approval = confirm(self, target, run=False, allow_queue=False)
+        if approval is None:
+            return
+        target = approval.path
+        text = self._final_text()
+        result = file_output.export_inp(target, text, overwrite=True, target=approval.target)
         if not result.ok:
             QMessageBox.warning(self, tr("写入失败"), result.message)
+            return
+        try:
+            approval.written(text)
+        except OSError as exc:
+            QMessageBox.warning(self, tr("写入失败"), str(exc))
             return
         self._input_written(target)
         self._persist_job_memory(extra_paths=[str(target)])
@@ -273,15 +324,20 @@ class TargetMixin:
         if not hasattr(self,"pending_list") and hasattr(self,"_build_batch_pages"):
             self._build_batch_pages()
         for path in paths:
+            path = Path(path).absolute()
             if path not in self._pending:
+                self._pending_stamps[path] = _revision(path)
                 self._pending.append(path)
                 self.pending_list.addItem(str(path))
+                self.pending_list.item(len(self._pending)-1).setToolTip(str(path))
 
     def _move_pending(self, delta):
         i = self.pending_list.currentRow()
         if i >= 0 and 0 <= i + delta < len(self._pending):
             item = self.pending_list.takeItem(i)
             path = self._pending.pop(i)
+            if not delta:
+                self._pending_stamps.pop(path, None)
             if delta:
                 self._pending.insert(i + delta, path)
                 self.pending_list.insertItem(i + delta, item)
@@ -295,7 +351,14 @@ class TargetMixin:
             return
         self._submit_remote([(path, None) for path in self._pending], batch=True)
 
-    def _submit_remote(self, inputs, *, batch=False):
+    def _remove_pending(self, path):
+        if path in self._pending:
+            index = self._pending.index(path)
+            self._pending.pop(index)
+            self._pending_stamps.pop(path, None)
+            self.pending_list.takeItem(index)
+
+    def _submit_remote(self, inputs, *, batch=False, expected=None):
         config = Cluster.load()
         try:
             config.validate(submit=True)
@@ -303,7 +366,11 @@ class TargetMixin:
         except SSHError as exc:
             QMessageBox.warning(self, tr("无法启动计算"), str(exc))
             return
-        revisions={p:_revision(p) for p,content in inputs if content is None}
+        if getattr(self, "_checking_receipt", False):
+            return
+        from display.save_guard import decide
+        revisions = dict(expected or {})
+        reviewed = []
         from core.esd_input import dependencies
         approved = {}
         descriptions = []
@@ -311,8 +378,35 @@ class TargetMixin:
             for path, content in inputs:
                 if content is None and path.stat().st_size > 16 * 1024**2:
                     raise ValueError(tr("请选择非空且不超过 16 MiB 的文本输入文件。"))
-                refs, _ = dependencies(content if content is not None else textio.read_text(path)[0],
-                                       path, remote=True)
+                stamp = _revision(path)
+                if path in revisions and stamp != revisions[path]:
+                    raise ValueError(tr("输入文件已更改，请重新确认。"))
+                data = content if content is not None else textio.read_text(path)[0]
+                if content is None or stamp:
+                    if not stamp or stamp != _revision(path):
+                        raise ValueError(tr("输入文件已更改，请重新确认。"))
+                    revisions[path] = stamp
+                if batch and stamp != self._pending_stamps.get(path):
+                    cores, memory, _ = resource_peaks(data)
+                    action = decide(self, tr("输入文件已更改，请重新确认。"),
+                                    tr("新输入使用 {cores} 核，每核 {memory} MB。", cores=cores, memory=memory),
+                                    path, [("update", tr("采用新内容并重新校验")), ("skip", tr("跳过此任务"))])
+                    if action == "skip":
+                        continue
+                    if action != "update":
+                        return
+                    self._pending_stamps[path] = stamp
+                previous = receipts.pending(config, path, data)
+                if previous:
+                    from .receipts import check
+                    if batch:
+                        self._remove_pending(path)
+                    if hasattr(self, "receipt_button"):
+                        self.receipt_button.show()
+                    check(self, config, previous)
+                    return
+                reviewed.append((path, content))
+                refs, _ = dependencies(data, path, remote=True)
                 if refs:
                     approved[path] = refs
                     for raw, item in refs.items():
@@ -320,6 +414,9 @@ class TargetMixin:
                                             (tr("核对远程文件") + "  " + raw))
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, tr("无法启动计算"), str(exc))
+            return
+        inputs = reviewed
+        if not inputs:
             return
         confirm = QMessageBox(self)
         confirm.setTextFormat(Qt.TextFormat.PlainText)
@@ -335,17 +432,21 @@ class TargetMixin:
             notice = tr("只上传输入和脚本。外部依赖文件请预先放到远程，并使用远程绝对路径。可能产生计算费用。")
         confirm.setInformativeText(config.workdir + "\n" + notice)
         confirm.setDetailedText((config.submit + "\n" + config.script if batch else command + "\n" + script)
-                                + "\n" + "\n".join(path.name for path, _ in inputs) + "\n" + details)
+                                + "\n" + "\n".join(str(path) for path, _ in inputs) + "\n" + details)
         confirm.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
         confirm.setDefaultButton(QMessageBox.Cancel)
         if confirm.exec() != QMessageBox.Yes:
+            if not batch and expected:
+                self.target_note.setText(tr("输入已保存，未提交。") + " " + str(inputs[0][0]))
+                self.target_note.setToolTip(str(inputs[0][0]))
             return
         sending = _Sending(self, config, inputs, revisions, approved)
         sending.exec()
+        if sending.unknown and hasattr(self, "receipt_button"):
+            self.receipt_button.show()
         if batch:
-            for _ in sending.jobs:
-                self._pending.pop(0)
-                self.pending_list.takeItem(0)
+            for path, _ in inputs[:len(sending.jobs) + int(sending.unknown is not None)]:
+                self._remove_pending(path)
             self._show_cluster_view()
         elif sending.jobs:
             job = sending.jobs[0]
@@ -353,7 +454,8 @@ class TargetMixin:
                 self._cluster_monitor(config, job.output, job.id)
             self.accept()
         if sending.error:
-            QMessageBox.warning(self, tr("已暂停提交"), sending.error)
+            QMessageBox.warning(self, tr("回执未确认") if sending.unknown else tr("已暂停提交"),
+                                (tr("输入已保存。") + "\n" if not batch and expected else "") + sending.error)
         sending.deleteLater()
 
 class ClusterBatchPanel(TargetMixin, QWidget):
@@ -363,6 +465,7 @@ class ClusterBatchPanel(TargetMixin, QWidget):
     def __init__(self, monitor):
         super().__init__()
         self._pending = []
+        self._pending_stamps = {}
         self._cluster_view = None
         self._cluster_monitor = monitor
         layout = QVBoxLayout(self)

@@ -181,7 +181,9 @@ void main() {
     vec2 trim = min(a_trim, vec2(len * .28));
     vec3 normal = a_template.x * right + a_template.y * up;
     float u = mix(a_segment.y, a_segment.z, a_template.z);
-    vec3 point = origin + (trim.x + u * (len - trim.x - trim.y)) * axis
+    float distance = u <= .5 ? trim.x + u*(len - 2.*trim.x)
+                              : u*len - (2.*u - 1.)*trim.y;
+    vec3 point = origin + distance * axis
                  + (normal + 2.4 * a_segment.x * right) * a_color_radius.w;
     $normal_out = normal;
     gl_Position = $transform(vec4(point, 1.0));
@@ -356,7 +358,8 @@ Template = create_visual_node(TemplateVisual)
 
 def build_instances(canvas, subdiv, radial, bonds, orders, exposure=None):
     app, syms, xyz = canvas.appearance, canvas.symbols, canvas.coords
-    colors = canvas._attr_colors
+    plan = getattr(canvas,"_display_plan",None)
+    colors = plan.rgb if plan is not None else canvas._attr_colors
     if colors is None:
         palette = {s: atom_color(s, app["scheme"], tuple(app["mono_color"]),
                                  color_overrides=app.get("color_overrides")) for s in set(syms)}
@@ -364,7 +367,7 @@ def build_instances(canvas, subdiv, radial, bonds, orders, exposure=None):
     colors = _float(colors)[:, :3]
     radii = np.array([atom_radius(s) for s in syms])
     template = icosphere(subdiv)
-    sizes = _float(radii * float(app["atom_scale"]))
+    sizes = _float(radii * float(app["atom_scale"]) if plan is None else plan.radii)
     if app["publication"]:
         if exposure is None or exposure.size != len(template[0]) * len(syms):
             exposure = ambient_exposure(template[0], xyz, sizes)
@@ -380,7 +383,12 @@ def build_instances(canvas, subdiv, radial, bonds, orders, exposure=None):
         stick_colors = colors[color_index]
         if canvas._attr_colors is None and app["bond_color"] is not None:
             stick_colors[:] = app["bond_color"][:3]
-        sticks = Template(cylinder_template(radial), stick_colors, app["bond_radius"], xyz,
+        widths=app["bond_radius"]
+        if plan is not None:
+            widths=plan.widths[parent]
+            radii=np.minimum(radii,plan.radii)
+            stick_colors=plan.sticks(pairs,segments[:,1]>=.5)
+        sticks = Template(cylinder_template(radial), stick_colors, widths, xyz,
                           pairs, segments, radii[pairs] * .42)
     for item, spec in ((atoms, 1.), (sticks, .45)):
         if item is not None:

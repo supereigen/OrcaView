@@ -219,7 +219,6 @@ class DialogTests(unittest.TestCase):
         self.assertLessEqual(box.mapTo(viewport, QPoint()).y()+box.height(), viewport.height())
         raw = "! PBE0 def2-TZVP Opt Freq\n%pal nprocs 12 end\n%maxcore 3000\n# keep this"
         d.summary_edit.setPlainText(raw)
-        d._btn_to_form.click()
         self.assertFalse(d._btn_to_form.isEnabled())
         self.assertEqual(d.nprocs_spin.value(),12)
         self.assertEqual(d.maxcore_spin.value(),3000)
@@ -231,10 +230,10 @@ class DialogTests(unittest.TestCase):
         self.assertIn("# keep this",d._final_text())
         self.assertEqual(d._final_text().count("* xyz"),1)
         d._btn_resync.click()
-        self.assertFalse(d._summary_user_edited)
+        self.assertTrue(d._summary_user_edited)
         d.maxcore_spin.setValue(4096)
         self.assertIn("4096",d.summary_edit.toPlainText())
-        self.assertNotIn("# keep this",d._final_text())
+        self.assertIn("# keep this",d._final_text())
 
     def test_preview_import_is_atomic_and_retains_serial_geometry(self):
         _get_app()
@@ -346,7 +345,8 @@ class DialogTests(unittest.TestCase):
         dlg.chk_compact.click()
         self.assertIn("# retain", dlg._final_text())
         dlg._btn_resync.click()
-        self.assertFalse(dlg._verbatim_input)
+        self.assertTrue(dlg._verbatim_input)
+        self.assertIn("# retain", dlg._final_text())
         self.assertEqual(dlg._final_text().count("$new_job"), 1)
         self.assertIn('NewGTO O "def2-tzvp" end', dlg._final_text())
 

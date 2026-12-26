@@ -21,7 +21,7 @@ from typing import Any
 from core.settings import cache_dir, source_cache_key
 from core.cancellation import parsing_checkpoint
 
-CACHE_REVISION = 13
+CACHE_REVISION = 14
 MOLDEN_REVISION = 2
 OPT_FRAME_REVISION = 1
 

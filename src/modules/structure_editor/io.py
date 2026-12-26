@@ -189,9 +189,13 @@ def _replace_geometry(text, struct, ext, frame_index, *, previous=None, meta=Non
     return "".join(lines)
 
 
-def save_structure(struct, target, source, meta=None, frame_index=None, *, previous=None):
+def save_structure(struct, target, source, meta=None, frame_index=None, *, previous=None, approval=None):
     import file_output
     target = Path(target)
+    guard = None
+    if approval is not None:
+        guard = approval.target
+        guard.verify(target)
     ext = target.suffix.lower()
     if ext == ".xyz":
         from core.orca_coordinates import editor_metadata, ghost
@@ -211,27 +215,27 @@ def save_structure(struct, target, source, meta=None, frame_index=None, *, previ
         except (ValueError, StopIteration, IndexError):
             if not overwrite_source:
                 if ext == ".inp":
-                    return write_inp(struct, target, parse_data=meta)
-                return write_xyz(struct, target)
+                    return write_inp(struct, target, parse_data=meta, guard=guard)
+                return write_xyz(struct, target, guard=guard)
             raise OSError(tr("无法安全替换原文件的坐标，请将当前结构另存为新文件。")) from None
         if updated != text or not overwrite_source:
-            file_output.export_text(target, updated, overwrite=True).require_success()
+            file_output.export_text(target, updated, overwrite=True, target=guard).require_success()
     elif ext == ".inp":
-        write_inp(struct, target, parse_data=meta)
+        write_inp(struct, target, parse_data=meta, guard=guard)
     elif ext == ".xyz":
-        write_xyz(struct, target)
+        write_xyz(struct, target, guard=guard)
     else:
         raise OSError(tr("请选择 .inp 或 .xyz 文件。"))
 
-def write_xyz(struct: Structure, path: str | Path, comment: str = "") -> None:
+def write_xyz(struct: Structure, path: str | Path, comment: str = "", *, guard=None) -> None:
     import file_output
-    file_output.export_text(path, struct.to_xyz(comment), overwrite=True).require_success()
+    file_output.export_text(path, struct.to_xyz(comment), overwrite=True, target=guard).require_success()
 
 
 def render_inp(struct: Structure, parse_data: dict | None = None) -> str:
     """Make exactly the text that is shown in the editable save preview."""
     pd = parse_data if isinstance(parse_data, dict) else {}
-    route = (pd.get("route") or "").strip()
+    route = "" if pd.get("program")=="Gaussian" else (pd.get("route") or "").strip()
     if route.startswith("!"):
         route = route.lstrip("!").strip()
     if not route:
@@ -275,9 +279,9 @@ def preview_inp(struct, source=None, meta=None, frame_index=None, *, previous=No
     return render_inp(struct, meta), True
 
 
-def write_inp(struct: Structure, path: str | Path, parse_data: dict | None = None) -> None:
+def write_inp(struct: Structure, path: str | Path, parse_data: dict | None = None, *, guard=None) -> None:
     import file_output
-    file_output.export_inp(path, render_inp(struct, parse_data), overwrite=True).require_success()
+    file_output.export_inp(path, render_inp(struct, parse_data), overwrite=True, target=guard).require_success()
 
 
 

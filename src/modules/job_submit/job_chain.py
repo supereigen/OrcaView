@@ -243,14 +243,17 @@ class JobChainMixin:
             return
         self._sync_active_job()
         self._active_job_idx = idx
+        self._parsed_controls = None
         self._load_job_into_controls(self._jobs[idx])
         if self._echo_baseline is not None:
             self._echo_baseline = self.collect_settings()
         self._refresh_summary()
 
     def _add_chained_job(self) -> None:
+        if any(not issue.warning for issue in self.summary_edit.issues):
+            return
         self._sync_active_job()
-        original = self.summary_edit.toPlainText() if self._verbatim_input else None
+        original = self.summary_edit.toPlainText() if self._summary_user_edited else None
         prev = copy.deepcopy(self._jobs[-1])
         next_task = "sp" if prev.get("task") in _OPT_TASKS or prev.get("task") in ("freq", "numfreq") else "freq"
         prev["task"] = next_task
@@ -269,39 +272,46 @@ class JobChainMixin:
             from .builder import build_multi_job_summary
             extra = build_multi_job_summary(self._jobs, self.n_atoms,
                                             compact=self.chk_compact.isChecked()).rsplit("$new_job", 1)[-1]
-            self._updating_summary = True
-            self.summary_edit.setPlainText(original.rstrip() + "\n\n$new_job" + extra)
-            self._updating_summary = False
+            self._write_preview(original.rstrip() + "\n\n$new_job" + extra)
+            self._parsed_controls = None
+            self._refresh_version_marks()
             self._echo_baseline = self.collect_settings()
         else:
             self._force_refresh()
 
     def _remove_current_job(self) -> None:
-        if len(self._jobs) <= 1:
+        if len(self._jobs) <= 1 or any(not issue.warning for issue in self.summary_edit.issues):
             return
         original = None
-        if self._verbatim_input:
+        if self._summary_user_edited:
             from .builder import _JOB_BOUNDARY, _COORD_HEADER
             parts = _JOB_BOUNDARY.split(self.summary_edit.toPlainText())
             idx = self._active_job_idx
             if (len(parts) != 2*len(self._jobs)-1
-                    or (idx == 0 and not _COORD_HEADER.search(parts[2]))):
+                    or (self._verbatim_input and idx == 0 and not _COORD_HEADER.search(parts[2]))):
                 QMessageBox.warning(self, tr("请核对原文"), tr("请在原文中调整任务和继承的坐标。"))
                 return
             if idx:
                 del parts[2*idx-1:2*idx+1]
             else:
                 del parts[:2]
+            if not self._verbatim_input:
+                import re
+                for n in range(0, len(parts), 2):
+                    parts[n] = re.sub(r"(?m)^# <<< GEOMETRY_JOB_\d+:",
+                                      f"# <<< GEOMETRY_JOB_{n//2+1}:", parts[n])
             original = "".join(parts)
         self._jobs.pop(self._active_job_idx)
         self._active_job_idx = max(0, min(self._active_job_idx, len(self._jobs) - 1))
         self._jobs[0]["inherit_geometry"] = False
+        if original and not self._verbatim_input and idx == 0:
+            original = original.replace("# (Inherits final geometry, charge, and multiplicity from previous job)", "", 1)
         self._rebuild_job_selector()
         self._load_job_into_controls(self._jobs[self._active_job_idx])
         if original:
-            self._updating_summary = True
-            self.summary_edit.setPlainText(original)
-            self._updating_summary = False
+            self._write_preview(original)
+            self._parsed_controls = None
+            self._refresh_version_marks()
             self._echo_baseline = self.collect_settings()
         else:
             self._force_refresh()

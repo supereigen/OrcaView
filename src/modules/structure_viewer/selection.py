@@ -65,7 +65,7 @@ class SelectionMixin:
                 self.selected = self.selected[-2:]
         self._draw_selection()
 
-    def _pick_atom(self, mpos, *, include_hidden: bool = False, only_hidden: bool = False):
+    def _pick_atom(self, mpos, *, include_hidden: bool = False, only_hidden: bool = False, exact=False):
         """按屏幕视半径 + 深度优先（前景优先）拾取原子。
 
         默认（左键点选）跳过已隐藏原子实现穿透；右键菜单传 only_hidden=True 可精准拾取已隐藏原子以单独取消隐藏。
@@ -91,14 +91,17 @@ class SelectionMixin:
         atom_scale = float(self.appearance.get("atom_scale", 1.0))
         radii_px = np.array([atom_radius(s) * atom_scale * px_per_ang for s in self.symbols],
                             dtype=np.float64)
+        plan = getattr(self,"_display_plan",None)
+        if plan is not None:
+            radii_px=plan.radii*px_per_ang
         if only_hidden:
             mask = np.ones(len(d), dtype=bool)
             for hi in self._hidden:
                 if 0 <= hi < len(d):
                     mask[hi] = False
             d[mask] = 1e9
-        elif not include_hidden and self._hidden:
-            for hi in self._hidden:
+        elif not include_hidden:
+            for hi in (plan.hidden if plan is not None else self._hidden):
                 if 0 <= hi < len(d):
                     d[hi] = 1e9
 
@@ -119,6 +122,8 @@ class SelectionMixin:
             near_front = direct[front_z <= best_z + 0.0010]
             return int(near_front[int(np.argmin(d[near_front]))])
 
+        if exact:
+            return None
         halo_r = np.maximum(radii_px * 1.35, 18.0)
         halo = np.where(d <= halo_r)[0]
         if len(halo) == 0:
@@ -127,7 +132,7 @@ class SelectionMixin:
 
     # ------------------------------------------------------------ 右键菜单
 
-    def _build_context_menu(self, *, hidden_hit: int | None = None):
+    def _build_context_menu(self, *, hidden_hit: int | None = None, pos=None):
         """查看模式右键菜单：支持右键命中已隐藏原子单独/按片段取消隐藏、编辑入口、选择与结果查看。"""
         from PySide6 import QtWidgets
         menu = QtWidgets.QMenu(self.native)
@@ -199,7 +204,9 @@ class SelectionMixin:
             act.setCheckable(True)
             act.setChecked(cur_lbl == mode_key)
         menu.addAction(tr("重置视角\tR"), self._fit_camera)
-        if self.appearance_requested is not None:
+        if getattr(self,"display_requested",None):
+            self.display_requested(menu,pos)
+        elif self.appearance_requested is not None:
             menu.addAction(tr("显示设置…"), self.appearance_requested)
         if self.export_requested is not None:
             sub = menu.addMenu(tr("导出图像"))
@@ -208,18 +215,27 @@ class SelectionMixin:
                                 and self._dipole_arrow is None
                                 and not self.appearance["publication"]
                                 and self._attr_colors is None)
-            if self.export_svg_requested is not None:
-                sub.addAction(tr("SVG 矢量图…"), self.export_svg_requested).setEnabled(vector_available)
-            if self.export_pdf_requested is not None:
-                sub.addAction(tr("PDF 矢量图…"), self.export_pdf_requested).setEnabled(vector_available)
+            sub.setToolTipsVisible(True)
+            for text,request in ((tr("SVG 矢量图…"),self.export_svg_requested),
+                                 (tr("PDF 矢量图…"),self.export_pdf_requested)):
+                if request is not None:
+                    action=sub.addAction(text,request)
+                    action.setEnabled(vector_available)
+                    if not vector_available:
+                        action.setToolTip(tr("当前图层或光照需要使用位图导出。"))
         return menu
 
     def _context_menu(self, pos):
         from PySide6 import QtCore
         hidden_hit = self._pick_atom(pos, only_hidden=True) if self._hidden else None
-        menu = self._build_context_menu(hidden_hit=hidden_hit)
+        menu = self._build_context_menu(hidden_hit=hidden_hit,pos=pos)
         gpos = self.native.mapToGlobal(QtCore.QPoint(int(pos[0]), int(pos[1])))
-        menu.exec_(gpos)
+        try:
+            menu.exec(gpos)
+        finally:
+            from shiboken6 import isValid
+            if isValid(menu):
+                menu.deleteLater()
 
     def _open_in_editor(self):
         """把当前结构交给 app 壳进编辑模式（单窗口合并：不另开窗口）；无壳则回退临时 .xyz + 外部编辑器进程。"""
@@ -332,13 +348,14 @@ class SelectionMixin:
 
     def _draw_selection(self):
         self._clear_overlays()
-        sel = [i for i in self.selected if 0 <= i < len(self.symbols) and i not in self._hidden]
-        group = sorted(i for i in self.group_highlights - self._hidden - set(sel)
+        masked = self.display_hidden() if hasattr(self, "display_hidden") else self._hidden
+        sel = [i for i in self.selected if 0 <= i < len(self.symbols) and i not in masked]
+        group = sorted(i for i in self.group_highlights - masked - set(sel)
                        if 0 <= i < len(self.symbols))
         if group:
             self._draw_atom_halo(group, (0.94, 0.43, 0.12), (1.0, 0.82, 0.62))
         frozen = sorted(
-            i for i in self._frozen_atoms - self._hidden
+            i for i in self._frozen_atoms - masked
             if 0 <= i < len(self.symbols)
         )
         if frozen:

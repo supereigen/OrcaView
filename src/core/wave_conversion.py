@@ -49,7 +49,13 @@ def revision(path):
     return [str(path.absolute()), st.st_size, st.st_mtime_ns, digest.hexdigest()]
 
 
-def _copy(path, dest, progress, *, overwrite=False):
+def _copy(path, dest, progress, *, overwrite=False, guard=None):
+    from .file_guard import Target, publish
+    if guard is None:
+        guard = Target.capture(dest)
+    if guard.stamp is not None and not overwrite:
+        raise FileExistsError(str(dest))
+    guard.verify(dest)
     total = path.stat().st_size
     with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
         part = Path(tmp.name)
@@ -60,10 +66,7 @@ def _copy(path, dest, progress, *, overwrite=False):
                 dst.write(chunk)
                 progress(dst.tell(), total)
         checkpoint()
-        if overwrite:
-            os.replace(part, dest)
-        else:
-            os.link(part, dest)
+        publish(part, guard)
     finally:
         part.unlink(missing_ok=True)
 
@@ -79,6 +82,8 @@ def validate(file, fmt, progress=None, *, generated=True):
         if b"$coord" not in head or b"$end" not in tail or b"$basis" not in head and not _has_basis(file):
             raise Failure("invalid")
         return None
+    if not generated and file.suffix.lower() in (".fch",".fchk"):
+        return parse_molden(file,progress=progress)
     if b"[molden format]" not in head and head[:2] not in (b"\xff\xfe",b"\xfe\xff"):
         raise Failure("invalid")
     try:
@@ -140,6 +145,11 @@ def convert(req, report=lambda *args: None, *, root=None):
         report(stage, last, done, total)
 
     try:
+        if req.save:
+            from .file_guard import Target
+            if req.save_target is None:
+                req.save_target = Target.capture(req.save)
+            req.save_target.verify(req.save)
         progress("inspect", 2)
         source = Path(req.source)
         suffix = source.suffix.lower()
@@ -222,7 +232,7 @@ def convert(req, report=lambda *args: None, *, root=None):
             if req.save and Path(req.save).resolve() != target.resolve():
                 if not req.remote and Path(req.save).resolve() == source.resolve():
                     raise Failure("permission")
-                _copy(target, Path(req.save), lambda n, size: progress("save", 93 + 3*n/size, n, size), overwrite=True)
+                _copy(target, Path(req.save), lambda n, size: progress("save", 93 + 3*n/size, n, size), overwrite=True, guard=req.save_target)
             if req.tool and tool.name and not req.existing and tool.mode == "local":
                 if any(t == tool for t in wave.tools()) and settings.get("wave_last") != tool.name:
                     settings.set("wave_last", tool.name)
@@ -232,6 +242,8 @@ def convert(req, report=lambda *args: None, *, root=None):
         result.category, result.detail = error.category, error.detail
         if error.code is not None:
             result.code = error.code
+    except FileExistsError as exc:
+        result.category, result.detail = "changed", str(exc)
     except PermissionError:
         result.category = "permission"
     except OSError:

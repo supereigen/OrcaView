@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
     QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
@@ -37,7 +37,7 @@ MODULE_INFO = {
 
 
 def _write_inp(path: Path, text: str) -> object:
-    return file_output.export_inp(path, text, overwrite=True)
+    return file_output.export_inp(path, text, overwrite=False)
 
 
 class JobSchedulerDialog(QDialog):
@@ -163,6 +163,10 @@ class JobSchedulerDialog(QDialog):
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         lay.addWidget(self.table, 1)
 
+        if not self._shared:
+            self._pulse = QTimer(self)
+            self._pulse.timeout.connect(self.engine.request_tick)
+            self._pulse.start(1000 * self.engine.poll_interval_sec)
         self.engine.add_listener(self._refresh_table)
         self._refresh_table()
         from core.i18n import attach_retranslator
@@ -180,22 +184,39 @@ class JobSchedulerDialog(QDialog):
             set_shared_scheduler_interval(val)
         else:
             self.engine.poll_interval_sec = int(val)
+            if hasattr(self, "_pulse"):
+                self._pulse.setInterval(int(val)*1000)
 
     def _add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(
             self, tr("选择要排队运行的输入文件"), "", tr("ORCA 输入 (*.inp);;所有文件 (*)")
         )
+        from display.save_guard import confirm
         for p in paths:
-            self.engine.add_job(
-                p,
-                override=self.cb_override.isChecked(),
-                nprocs=self.spin_job_cores.value(),
-                maxcore_mb=self.spin_job_mem.value(),
-            )
+            override = self.cb_override.isChecked()
+            approval = confirm(self, p, save=False, run=not override)
+            if approval is None:
+                continue
+            try:
+                self.engine.add_job(
+                    p, overwrite=approval, override=override,
+                    nprocs=self.spin_job_cores.value(), maxcore_mb=self.spin_job_mem.value(),
+                )
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, tr("无法启动计算"), str(exc))
         self._refresh_table()
 
     def _toggle_run(self):
         if not self.engine.is_running:
+            from display.save_guard import review_job
+            from core.file_guard import revision
+            try:
+                for job in list(self.engine.jobs):
+                    if job.status == "queued" and not review_job(self, self.engine, job, revision(job.inp_path)):
+                        return
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, tr("无法启动计算"), str(exc))
+                return
             if not find_orca_exe():
                 exe, _ = QFileDialog.getOpenFileName(
                     self, tr("指定 ORCA 可执行文件"), "", "ORCA (orca.exe orca);;All Files (*)"
@@ -207,7 +228,8 @@ class JobSchedulerDialog(QDialog):
                 set_shared_scheduler_running(True)
             else:
                 self.engine.is_running = True
-                self.engine.tick(count_external=self.cb_ext.isChecked())
+                self.engine.count_external = self.cb_ext.isChecked()
+                self.engine.request_tick()
         else:
             if self._shared:
                 set_shared_scheduler_running(False)
@@ -267,6 +289,7 @@ class JobSchedulerDialog(QDialog):
             ]
             for c, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)
+                it.setToolTip(str(job.inp_path) if c != 4 else txt)
                 it.setTextAlignment(Qt.AlignCenter if c > 0 else Qt.AlignLeft | Qt.AlignVCenter)
                 self.table.setItem(i, c, it)
 

@@ -16,20 +16,24 @@ class DocumentTabsMixin:
     def _pick_file(self):
         from PySide6.QtWidgets import QFileDialog
         last = settings.get("last_dir", "")
+        from core.i18n import tr
+        patterns = (
+            "*.out *.inp *.xyz *.trj *.mol *.sdf *.sd *.mol2 *.pdb *.ent *.cif *.mmcif *.cml *.gjf *.com "
+            "*.mae *.c3xml *.c3d *.c3t *.cc1 *.cc2 *.alc *.ct *.mcm *.msm *.smd *.sml *.mop *.mopin "
+            "*.int *.gro *.vasp *.cdxml *.cdx *.molden *.fch *.fchk *.cube *.gbw *.hess "
+            "*.spectrum *.spectrum.root* *.log *.txt"
+        )
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "打开结构或 ORCA 文件", last,
-            "ORCA / 结构文件 (*.out *.inp *.xyz *.trj *.mol *.sdf *.sd *.mol2 *.pdb *.ent "
-            "*.cif *.mmcif *.cml *.gjf *.com *.mae *.c3xml *.c3d *.c3t *.cc1 *.cc2 "
-            "*.alc *.ct *.mcm *.msm *.smd *.sml *.mop *.mopin *.int *.gro *.vasp "
-            "*.cdxml *.cdx *.molden *.cube *.gbw *.hess *.spectrum *.spectrum.root* *.log *.txt);;所有文件 (*)")
+            self, tr("打开结构或 ORCA 文件"), last,
+            tr("ORCA / 结构文件") + f" ({patterns});;" + tr("所有文件") + " (*)")
         if paths:
             self.open_files(paths)
 
     def _add_file_tab(self, path: str) -> int | None:
         """为文件创建（或定位已有）标签页，不立即触发载入，供批量拖入与单文件打开复用。"""
         kind = sniff.sniff(path)
-        if kind == sniff.KIND_ESD:
-            self._open_sampled_spectrum(path)
+        if kind in (sniff.KIND_ESD, sniff.KIND_NMR_PEAKS):
+            self._open_sampled_spectrum(path, nmr=kind == sniff.KIND_NMR_PEAKS)
             return None
         if kind == sniff.KIND_UNKNOWN:
             self.lbl_status.setText(tr("无法识别文件类型：{name}", name=os.path.basename(path)))
@@ -53,7 +57,8 @@ class DocumentTabsMixin:
         self._docs.append(doc)
         return self._add_chrome_tab(doc["title"], key)
 
-    def _open_sampled_spectrum(self, path):
+    def _open_sampled_spectrum(self, path, *, nmr=False):
+        from core.nmr_peaks import read_peaks
         from pathlib import Path
         from shiboken6 import isValid
         from core.esd import read_spectrum
@@ -67,14 +72,14 @@ class DocumentTabsMixin:
                 self.lbl_status.setText(tr("读取失败：{error}", error=error))
                 return
             # A standalone Energy/TotalSpectrum table does not identify the process.
-            specs = build_specs(dict(esd=dict(kind="", state="ready"), esd_curves=[curve]))
-            win = open_window(specs, parent=self, start="ESD")
+            specs = build_specs(curve) if nmr else build_specs(dict(esd=dict(kind="", state="ready"), esd_curves=[curve]))
+            win = open_window(specs, parent=self, start="NMR" if nmr else "ESD")
             win.setWindowTitle(Path(path).name)
             win.btn_calc_spec.hide()
             self._track_child_window(win)
-            self.lbl_status.setText(tr("已载入光谱 {file}", file=curve["file"]))
+            self.lbl_status.setText(tr("已载入光谱 {file}", file=Path(path).name if nmr else curve["file"]))
 
-        run_in_background(read_spectrum, (path,), on_done=ready)
+        run_in_background(read_peaks if nmr else read_spectrum, (path,), on_done=ready)
 
     def open_file(self, path: str):
         # Do not tear down the current editor until a supported tab exists.
@@ -122,9 +127,12 @@ class DocumentTabsMixin:
             if 0 <= idx < len(self._docs):
                 return self._docs[idx]
             return None
-        key = os.path.abspath(path)
+        key = os.path.normcase(os.path.abspath(path))
+        active = self._doc_by_path(None)
+        if active and active.get("path") and os.path.normcase(os.path.abspath(active["path"])) == key:
+            return active
         for d in self._docs:
-            if d["path"] == key:
+            if d.get("path") and os.path.normcase(os.path.abspath(d["path"])) == key:
                 return d
         return None
 

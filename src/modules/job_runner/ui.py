@@ -2400,8 +2400,18 @@ class JobRunnerWindow(
             return
         if self._is_running():
             self._confirm_stop()
+        elif getattr(self, "_request_launch", None):
+            self._request_launch(self.inp_path)
         else:
-            self.start_orca()
+            from display.save_guard import confirm
+            from core.job_files import reserve
+            approved = confirm(self, self.inp_path, run=True, save=False)
+            if approved is not None:
+                try:
+                    with reserve(self.inp_path, approved):
+                        self.start_orca(raise_error=True)
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(self, tr("启动 ORCA 计算失败"), str(exc))
 
     def _sync_buttons(self) -> None:
         running = self._is_running()

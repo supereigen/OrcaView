@@ -142,6 +142,7 @@ class PeakList(QWidget):
                 self.table.replace_rows(0, None)
         self._spec_name = name
         self.ir = name.upper().startswith("IR")
+        self.nmr = bool(spec.get("nucleus"))
         self.options.setVisible(self.ir)
         self.summary.setVisible(self.ir)
         self.setMinimumWidth(max(300, self.options.sizeHint().width()+6) if self.ir else 214)
@@ -153,7 +154,9 @@ class PeakList(QWidget):
             headers = [tr("模式"), tr("波数\ncm⁻¹"), tr("IR 强度\nkm/mol"), tr("归属")]
         else:
             headers = [tr("位置"),tr("强度"),tr("归属")]
-            if spec.get("sampled"):
+            if self.nmr:
+                headers = [f"{spec['coordinate']} / ppm", tr("相对权重"), tr("归属")]
+            elif spec.get("sampled"):
                 headers = [self.plot.display_unit, tr("原始强度"), tr("光谱分量")]
             elif spec.get("optical"):
                 headers = [self.plot.display_unit,"f",tr("跃迁")]
@@ -243,7 +246,7 @@ class PeakList(QWidget):
             assignment = f"{match[0].notation}  {match[1]}%" if match else "?"
             values = (str(peak_id) if peak_id is not None else "—", f"{x:.1f}",f"{y:.4g}",assignment)
         else:
-            values = (f"{x:.6g}",f"{y:.5g}",self.labels[source])
+            values = (f"{x:.6f}" if self.nmr else f"{x:.6g}", f"{y:.5g}", self.labels[source])
         items = []
         for value in values:
             cell = QTableWidgetItem(value)

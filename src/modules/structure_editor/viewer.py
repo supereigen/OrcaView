@@ -204,6 +204,9 @@ class ViewerCanvas(
         self.open_files_requested = None
         self.status_changed = None
         self.atom_groups_changed = None   # 原子群/冻结态变更实时回调（供主窗口 SSOT 同步）
+        self.display_state = self._display_plan = self.display_requested = None
+        self.refresh_display_legend = None
+        self._style_segments = None
         self.appearance_requested = None  # 右键「显示设置…」回调（由 app 壳注入）
         self.settings_requested = None    # 右键「系统设置…」回调（由 app 壳注入）
         self.preset_changed_requested = None  # 右键「骨架样式」切换回调（由 app 壳注入，实现全窗口联动）
@@ -420,6 +423,74 @@ class ViewerCanvas(
         resolved = resolve_preset_appearance(preset_key, bg=cur_app.get("bg"), base=cur_app)
         self.apply_appearance(resolved, material=preset_material(preset_key))
 
+    def display_hidden(self):
+        plan = getattr(self,"_display_plan",None)
+        return plan.hidden if plan is not None else self._hidden
+
+    def display_ids(self):
+        from core.display_style import key
+        state=getattr(self,"display_state",None)
+        used=set()
+        ids=[]
+        for atom in self.struct.atoms:
+            uid=getattr(atom,"_display_uid",None)
+            if not uid or uid in used or state and state.identities.get(uid,atom.symbol)!=atom.symbol:
+                uid=atom._display_uid=key()
+            used.add(uid)
+            ids.append(uid)
+        return ids
+
+    def _style_for_atoms(self, appearance, bonds, orders):
+        from vendor.orcaview.style_layers import prepare
+        state=getattr(self,"display_state",None)
+        if state is not None:
+            state.rebind(self._symbols,self.display_ids())
+            if state.data.get("property"):
+                from core import display_properties
+                display_properties.refresh(state,self._coords,bonds)
+            state.recheck_shapes(self._coords)
+            state.references={name:[state.ids[i] for i in v["atoms"] if 0<=i<len(state.ids)]
+                              for name,v in self.struct.atom_groups.items()}
+            plan=prepare(self,self._symbols,bonds,orders,appearance,self._hidden)
+            if self.refresh_display_legend:
+                self.refresh_display_legend()
+            return plan
+        return None
+
+    def apply_display_state(self, state):
+        from vendor.orcaview import style_layers
+        self.display_state=state
+        if not self._symbols:
+            return
+        app,_=self._resolved_appearance()
+        bonds=[(b.i,b.j) for b in self._display_bonds]
+        orders=[b.order for b in self._display_bonds]
+        new=self._style_for_atoms(app,bonds,orders)
+        reference=self.np.asarray([style_layers.atom_radius(s)*app["atom_scale"] for s in self._symbols])
+        if (not style_layers.color_only(new,self._display_plan,self._symbols,bonds,orders,
+                                      reference,app["bond_radius"],self._hidden)):
+            self._rebuild()
+            return
+        self._display_plan=new
+        if new is not None:
+            rgb=new.atom_colors()
+        else:
+            rgb=self.np.asarray([style_layers.display_color(
+                s,app.get("scheme","bright"),app.get("mono_color"),app.get("color_overrides"))
+                for s in self._symbols],dtype="f4")
+        if self._mesh_atoms is not None:
+            ids=self._mesh_atom_cache["vis_idx"]
+            style_layers.paint(self._mesh_atoms,rgb[ids])
+        if self._mesh_bonds is not None and self._style_segments is not None:
+            pairs,second=self._style_segments
+            colors=rgb[self.np.where(second,pairs[:,1],pairs[:,0])]
+            if new is not None:
+                colors=new.sticks(pairs,second)
+            elif app.get("bond_color") is not None:
+                colors[:]=app["bond_color"][:3]
+            style_layers.paint(self._mesh_bonds,colors)
+        self.canvas.update()
+
     def _rebuild(self) -> None:
         """整张网格一次 draw call：所有原子拼一个 Mesh、所有键拼一个 Mesh。"""
         from . import geometry
@@ -442,7 +513,13 @@ class ViewerCanvas(
             except Exception:  # noqa: BLE001
                 pass
 
+        self._style_segments=None
+        self._display_plan=None
         if not self._symbols:
+            if self.display_state is not None:
+                self.display_state.rebind((),())
+                if self.refresh_display_legend:
+                    self.refresh_display_legend()
             self._mesh_atoms = None
             self._mesh_bonds = None
             self._display_bonds = []
@@ -465,12 +542,23 @@ class ViewerCanvas(
         mono = tuple(int(c) for c in mono_raw[:3]) if mono_raw else None
 
         # 可见原子与键（不透明渲染 + 精确解析法线，彻底消除近景球/柱粗糙棱角与穿模）
-        vis_idx = [i for i in range(len(self._symbols)) if i not in self._hidden]
+        from vendor.orcaview.style_layers import blending
+        all_bond_objs = self._display_bonds = self.struct.bonds()
+        plan=self._display_plan=self._style_for_atoms(app_ov, [(b.i,b.j) for b in all_bond_objs],
+                                                         [b.order for b in all_bond_objs])
+        hidden=self.display_hidden()
+        self._proj_cache_key=None
+        self._atom_radii=(plan.radii/max(1.e-6,atom_scale) if plan is not None
+                          else self.np.array([geometry.atom_radius(s) for s in self._symbols]))
+        vis_idx = [i for i in range(len(self._symbols)) if i not in hidden]
         if vis_idx:
             vis_syms = [self._symbols[i] for i in vis_idx]
             vis_coords = self._coords[vis_idx]
             am = geometry.build_atom_mesh(
                 vis_syms, vis_coords, subdiv, scale=atom_scale,
+                radii=plan.radii[vis_idx] if plan is not None else None,
+                atom_colors=plan.rgb[vis_idx] if plan is not None else None,
+                alpha=plan.opacity[vis_idx] if plan is not None else None,
                 color_overrides=color_overrides, scheme=scheme, mono=mono,
             )
             self._mesh_atoms = self.scene.visuals.Mesh(
@@ -489,6 +577,8 @@ class ViewerCanvas(
                 [geometry.atom_radius(s) * atom_scale for s in vis_syms],
                 dtype=self.np.float32,
             )
+            if plan is not None:
+                vis_radii=plan.radii[vis_idx]
             base_atom_fv = (
                 tpl_fv[None, :, :, :] * vis_radii[:, None, None, None]
                 + vis_coords.astype(self.np.float32)[:, None, None, :]
@@ -503,7 +593,6 @@ class ViewerCanvas(
         else:
             self._mesh_atoms = None
 
-        all_bond_objs = self._display_bonds = self.struct.bonds()
         bonds = [(b.i, b.j) for b in all_bond_objs
                  if b.i not in self._hidden and b.j not in self._hidden]
         bond_orders = [b.order for b in all_bond_objs
@@ -512,13 +601,18 @@ class ViewerCanvas(
                        if b.i in self._hidden or b.j in self._hidden]
         ghost_orders = [b.order for b in all_bond_objs
                         if b.i in self._hidden or b.j in self._hidden]
+        if plan is not None:
+            bonds,bond_orders=plan.bonds,plan.orders
+        if app_ov.get("preset")=="esp_cyan_cpk":
+            bond_orders=[1.]*len(bonds)
         if bonds:
             bm = geometry.build_bond_mesh(
                 self._coords, self._symbols, bonds, radial,
-                radius=bond_radius, bond_orders=bond_orders,
+                radius=bond_radius, bond_orders=bond_orders, plan=plan,
                 bond_color=bond_color, atom_scale=atom_scale,
                 color_overrides=color_overrides, scheme=scheme, mono=mono,
             )
+            self._style_segments=bm.get("color_ids")
             self._mesh_bonds = self.scene.visuals.Mesh(
                 vertices=bm["vertices"], faces=bm["faces"],
                 vertex_colors=bm["colors"], shading=None)
@@ -543,7 +637,8 @@ class ViewerCanvas(
             self._mesh_bonds = None
 
         # 隐藏原子：95% 透明淡淡幽灵轮廓（不写深度、鼠标点击完全穿透到内层原子）
-        if self._hidden:
+        blending(plan,self._mesh_atoms,self._mesh_bonds)
+        if self._hidden and plan is None:
             hid_idx = [i for i in range(len(self._symbols)) if i in self._hidden]
             if hid_idx:
                 gam = geometry.build_atom_mesh(
@@ -582,7 +677,7 @@ class ViewerCanvas(
         # 未连接自由价空键（GaussView 风格淡银蓝短棒，提示开放配位方向，可点击直接续接原子/基团）
         ovs = [
             (ai, uv, order) for ai, uv, order in self.struct.bond_sites
-            if 0 <= ai < len(self._coords) and ai not in self._hidden
+            if 0 <= ai < len(self._coords) and ai not in self.display_hidden()
         ]
         if ovs:
             np = self.np
@@ -698,7 +793,7 @@ class ViewerCanvas(
         self._clear_labels()
         if self._label_mode == "off" or not len(self._coords):
             return
-        vis_idx = [i for i in range(len(self._symbols)) if i not in self._hidden]
+        vis_idx = [i for i in range(len(self._symbols)) if i not in self.display_hidden()]
         if not vis_idx:
             self.canvas.update()
             return
@@ -825,16 +920,16 @@ class ViewerCanvas(
         if self.gimbal_active():
             self._update_gimbal()
         picks = self.measure_picks if self.measure_mode else self._selected
-        sel = [i for i in picks if 0 <= i < len(self._symbols) and i not in self._hidden]
+        sel = [i for i in picks if 0 <= i < len(self._symbols) and i not in self.display_hidden()]
         group_dock = getattr(self, "_group_dock", None)
         if group_dock is not None:
             groups = group_dock.widget().highlighted_indices()
-            highlighted = sorted(groups - self._hidden - set(sel))
+            highlighted = sorted(groups - self.display_hidden() - set(sel))
             if highlighted:
                 self._marks.append(self._draw_atom_halo(highlighted, GROUP_HALO_COLOR, GROUP_HALO_CORE, 1.62))
         frozen = sorted(
             i for i in frozen_atom_indices(self.struct.atom_groups, len(self._symbols))
-            if i not in self._hidden
+            if i not in self.display_hidden()
         )
         if frozen:
             cage = self._draw_frozen_cage(frozen)
@@ -1002,7 +1097,7 @@ class ViewerCanvas(
             dtype=self.np.float64,
         )
         raw_basis = transform.map(b4)
-        hidden_sig = frozenset(self._hidden) if self._hidden else frozenset()
+        hidden_sig = frozenset(self.display_hidden())
         topo_ver = getattr(self, "_topo_version", 0)
         cache_key = (topo_ver, n, id(ref_mesh), hidden_sig, raw_basis.tobytes())
         if getattr(self, "_proj_cache_key", None) == cache_key:
@@ -1126,8 +1221,8 @@ class ViewerCanvas(
                 if 0 <= i < len(d):
                     mask[i] = False
             d[mask] = self.np.inf
-        elif self._hidden:
-            d[[i for i in self._hidden if i < len(d)]] = self.np.inf
+        elif self.display_hidden():
+            d[[i for i in self.display_hidden() if i < len(d)]] = self.np.inf
 
         direct = self.np.flatnonzero(d <= radii_px)
         if len(direct):
@@ -1160,7 +1255,7 @@ class ViewerCanvas(
     def _pivot(self):
         if not len(self._coords):
             return None
-        vis = [i for i in range(len(self._coords)) if i not in self._hidden]
+        vis = [i for i in range(len(self._coords)) if i not in self.display_hidden()]
         arr = self._coords[vis] if vis else self._coords
         return arr.mean(axis=0)
 
@@ -1516,7 +1611,7 @@ class ViewerCanvas(
                 self._draw_selection()
                 self._describe_selection()
             return
-        mol = [i for i in self.struct.connected_atoms([hit]) if i not in self._hidden]
+        mol = [i for i in self.struct.connected_atoms([hit]) if i not in self.display_hidden()]
         if not mol:
             return
         if ctrl:
@@ -3041,7 +3136,9 @@ class ViewerCanvas(
         from .geometry import update_bonds_in_place
         atoms = self._mesh_atom_cache
         bonds = self._mesh_bond_cache
-        if (not atoms or self._hidden or self._mesh_open_bonds is not None
+        if (not atoms or self.display_hidden() or (self._display_plan is not None and
+                (self.display_state.data["property"] or self.display_state.data["metal"]))
+                or self._mesh_open_bonds is not None
                 or old.shape != self._coords.shape or self._mesh_atoms is None
                 or getattr(self._mesh_atoms,"_data_changed",True)):
             return False
@@ -3067,7 +3164,7 @@ class ViewerCanvas(
                 v,norm=bonds["base_face_verts"],bonds["base_normals"]
                 update_bonds_in_place(self._coords,self._symbols,bonds["bonds"],bonds["orders"],
                      bonds["slices"],active,v,norm,radial=bonds["radial"],radius=bonds["radius"],
-                     atom_scale=bonds["atom_scale"])
+                     atom_scale=bonds["atom_scale"],plan=self._display_plan)
                 spans=_coalesce_spans([bonds["slices"][k] for k in active])
                 _upload_vb_spans(self._mesh_bonds._vertices,v,spans)
                 _upload_normal_spans(self._mesh_bonds.shading_filter,norm,spans)
@@ -3209,19 +3306,26 @@ class ViewerCanvas(
             else:
                 default_name = f"structure{default_ext}"
             path, selected_filter = QtW.QFileDialog.getSaveFileName(
-                self.canvas.native, tr("保存分子结构"), default_name, filters)
+                self.canvas.native, tr("保存分子结构"), default_name, filters,
+                options=QtW.QFileDialog.DontConfirmOverwrite)
             if not path:
                 return None
             out = Path(path)
-            if not out.suffix:
-                out = out.with_suffix(".inp" if ".inp" in (selected_filter or "") else ".xyz")
+            if out.suffix.lower() not in (".inp", ".xyz"):
+                out = Path(str(out) + (".inp" if ".inp" in (selected_filter or "") else ".xyz"))
         else:
             out = self._saved_path
 
         self._live_end()
+        from display.save_guard import confirm
+        approved = confirm(self.canvas.native, out, run=False, direct=not need_dialog)
+        if approved is None:
+            return None
+        out = approved.path
         try:
             save_structure(self.struct, out, self.source, getattr(self, "_parse_data", None),
-                           getattr(self, "_source_frame", None))
+                           getattr(self, "_source_frame", None), approval=approved)
+            approved.written()
         except OSError as exc:
             self._status(tr("保存失败：{error}", error=str(exc)))
             return None
@@ -3464,7 +3568,7 @@ class ViewerCanvas(
         self._rebuild()
         self._status(tr("已恢复显示 {n} 个原子").format(n=len(targets)))
 
-    def _build_context_menu(self, blank: bool | None = None, *, hidden_hit: int | None = None):
+    def _build_context_menu(self, blank: bool | None = None, *, hidden_hit: int | None = None, pos=None):
         """上下文右键菜单：只放「当前对象」可执行的操作。
 
         - 选中原子：围绕所选原子的编辑、测量、冻结与选择操作；
@@ -3647,10 +3751,12 @@ class ViewerCanvas(
             menu.addSeparator()
             self._populate_label_submenu(menu)
             menu.addAction(tr("重置视角") + "\tR", self._fit_camera)
-            if self.appearance_requested is not None:
+            if not getattr(self,"display_requested",None) and self.appearance_requested is not None:
                 menu.addAction(tr("显示设置…"), self.appearance_requested)
             if getattr(self, "export_requested", None) is not None:
                 menu.addAction(tr("导出图像…"), self.export_requested)
+        if getattr(self,"display_requested",None):
+            self.display_requested(menu,pos)
         if self.job_submit_requested is not None:
             menu.addSeparator()
             menu.addAction(tr("生成输入文件 / 作业提交…"), self.job_submit_requested)
@@ -3659,9 +3765,14 @@ class ViewerCanvas(
     def _context_menu(self, pos, blank: bool | None = None):
         _, QtC, _ = _qt()
         hidden_hit = self._pick(pos, only_hidden=True) if self._hidden else None
-        menu = self._build_context_menu(blank=blank, hidden_hit=hidden_hit)
+        menu = self._build_context_menu(blank=blank, hidden_hit=hidden_hit,pos=pos)
         gpos = self.canvas.native.mapToGlobal(QtC.QPoint(int(pos[0]), int(pos[1])))
-        menu.exec_(gpos)
+        try:
+            menu.exec(gpos)
+        finally:
+            from shiboken6 import isValid
+            if isValid(menu):
+                menu.deleteLater()
 
     @staticmethod
     def _cjk_font_face():

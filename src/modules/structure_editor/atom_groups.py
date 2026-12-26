@@ -866,11 +866,10 @@ class AtomGroupPanel(QWidget):
         vc._rebuild()
 
     def export_groups(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, tr("导出原子群"), "", tr("原子群 (*.json)"))
+        from display.save_guard import pick_output
+        path, guard = pick_output(self, tr("导出原子群"), "", tr("原子群 (*.json)"))
         if path:
             dest = Path(path)
-            if not dest.suffix:
-                dest = dest.with_suffix(".json")
             data = {
                 "symbols": list(self.editor._symbols),
                 "groups": {
@@ -878,7 +877,7 @@ class AtomGroupPanel(QWidget):
                     for name, g in self.groups.items()
                 },
             }
-            result = export_json(dest, data)
+            result = export_json(dest, data, target=guard)
             self.details.setText(result.message)
 
     def import_groups(self) -> None:

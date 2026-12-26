@@ -649,12 +649,13 @@ class ThermoDialog(QDialog):
         if not rows:
             return
         name = ("热力学汇总", "模式贡献", "温度扫描")[self.tabs.currentIndex()]
-        path, _ = QFileDialog.getSaveFileName(
+        from display.save_guard import pick_output
+        path, guard = pick_output(
             self, tr("导出表格"), f"{name}.csv", tr("CSV 表格 (*.csv);;制表符分隔文本 (*.txt)"))
         if not path:
             return
         fmt = file_output.normalize_format("", path)
-        result = file_output.export_table(path, headers, rows, fmt=fmt, overwrite=True)
+        result = file_output.export_table(path, headers, rows, fmt=fmt, overwrite=True, target=guard)
         if not result.ok:
             from PySide6.QtWidgets import QMessageBox
             from core.i18n import tr as translate

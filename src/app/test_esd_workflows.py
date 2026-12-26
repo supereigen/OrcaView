@@ -140,6 +140,47 @@ class SpectraTests(unittest.TestCase):
                 self.assertTrue(category(key, spec))
                 self.assertIsNotNone(_reduce(_series(spec, 1.0)))
 
+    def test_nmr_preview_channel_reuse_and_recorded_lines(self):
+        from app.main import MainWindow
+        w = self.view(MainWindow())
+        path = self.base / "one.out"
+        path.write_text("""Program Version 6.1.1 ORCA
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+C 0.00 0.00 0.00
+H 1.10 0.00 0.00
+
+CHEMICAL SHIELDING SUMMARY (ppm)
+ 0 C 55.0 0.0
+ 1 H 23.0 2.0
+Maximum memory used
+ORCA TERMINATED NORMALLY
+""")
+        w.open_file(str(path))
+        self.wait_until(lambda: "nmr" in getattr(w, "_spectrum_pages", {}))
+        page = w._spectrum_pages["nmr"]
+        w._v2_priority_panel.tabs.setCurrentWidget(page)
+        page.pick.setCurrentIndex(page.pick.findData("NMR · C"))
+        self.wait_until(lambda: page.plot.series and page.plot.series[1] == 240.)
+        QTest.mouseDClick(page.plot, Qt.LeftButton)
+        win = w._live_spectrum_window()
+        self.assertEqual(win.current_spec_name(), "NMR · C")
+        win.fwhm.setValue(3.5)
+        self.assertEqual(page.specs["NMR · C"]["options"]["width_hz"], 3.5)
+        page.button.click()
+        self.assertIs(w._live_spectrum_window(), win)
+        win.plot.select_peak(0, emit=True)
+        self.assertEqual(w.canvas.selected, [0])
+        peaks = self.base/"lines.out"
+        peaks.write_text("NMR Spectrum simulated based on computed shieldings and coupling constants\n"
+                         "NMR Peaks for atom type 1, ref value 31.8 ppm :\n"
+                         "Atom shift[ppm] rel.intensity\n  1 3.21 1.0\n  1 3.23 1.0\n")
+        w.open_file(str(peaks))
+        self.wait_until(lambda: any(isinstance(c, SpectrumWindow) and c is not win and c.isVisible()
+                                    for c in w._child_windows))
+        self.assertEqual(len(w._docs), 1)
+        self.assertIn(peaks.name, w.lbl_status.text())
+
     def test_missing_file_manual_link_and_direct_open(self):
         from app.main import MainWindow
 

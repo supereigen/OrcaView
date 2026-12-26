@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QPushButton, QSlider, QVBoxLayout, QWidget,
@@ -51,6 +51,12 @@ SURFACE_STYLES = {
     "raw": (tr("原色", _lang="zh_CN"), 100, False),
     "wireframe": (tr("线框", _lang="zh_CN"), 78, True),
 }
+
+ESP_ONLY_STYLES = {
+    "esp_clear_rim": (tr("清透轮廓", _lang="zh_CN"), 26, True),
+    "esp_deep_glass": (tr("深色玻璃", _lang="zh_CN"), 70, True),
+}
+SURFACE_STYLES.update(ESP_ONLY_STYLES)
 
 ESP_COLORMAP_OPTIONS = tuple((key, label) for key, (label, _) in ESP_COLORMAPS.items())
 
@@ -122,6 +128,7 @@ class SurfaceControlWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.cfg = SurfaceConfig()
+        self._shared_style = (esp.STYLE, round(100 * esp.OPACITY), True, {})
         self._syncing = True
         self.setMinimumWidth(314)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -236,7 +243,8 @@ class SurfaceControlWidget(QWidget):
         self.combo_style = QComboBox(self)
         self.combo_style.setFixedHeight(28)
         for skey, (slbl, *_) in SURFACE_STYLES.items():
-            self.combo_style.addItem(tr(slbl), skey)
+            if skey not in ESP_ONLY_STYLES:
+                self.combo_style.addItem(tr(slbl), skey)
         self.combo_style.setCurrentIndex(max(0, self.combo_style.findData(self.cfg.style)))
         self.combo_style.currentIndexChanged.connect(self._style_changed)
         style_row.addWidget(self.combo_style, 1)
@@ -474,6 +482,9 @@ class SurfaceControlWidget(QWidget):
             if iq >= 0:
                 self.combo_q.setCurrentIndex(iq)
             self._seg_q.set_current(quality, emit=False)
+            if style in ESP_ONLY_STYLES and kind != "esp":
+                style, default_opacity, show_atoms, _ = self._shared_style
+                opacity = default_opacity / 100
             if style not in SURFACE_STYLES:
                 style = "esp_glass" if opacity < .99 else "scientific"
             ist = self.combo_style.findData(style)
@@ -545,6 +556,26 @@ class SurfaceControlWidget(QWidget):
                              host.y(), target, host.height())
         self.fields.advanced.setIcon(draw_line_icon("chevron_right" if on else "chevron_left", 12, T.TEXT_2))
 
+    def _offer_esp_styles(self, enabled: bool) -> None:
+        box = self.combo_style
+        if (box.findData("esp_clear_rim") >= 0) == enabled:
+            return
+        restore = not enabled and box.currentData() in ESP_ONLY_STYLES and not self._syncing
+        with QSignalBlocker(box):
+            for key, (label, *_) in ESP_ONLY_STYLES.items():
+                if enabled:
+                    box.addItem(tr(label), key)
+                else:
+                    box.removeItem(box.findData(key))
+            if restore:
+                style, percent, atoms, light = self._shared_style
+                box.setCurrentIndex(box.findData(style))
+                with QSignalBlocker(self.slider_op), QSignalBlocker(self.chk_atoms):
+                    self.slider_op.setValue(percent)
+                    self.chk_atoms.setChecked(atoms)
+                self.lighting.load(style, light)
+                self.lighting.changed.emit(light)
+
     def _style_changed(self, *_):
         if self._syncing:
             return
@@ -553,6 +584,9 @@ class SurfaceControlWidget(QWidget):
             return
         self._syncing = True
         try:
+            if style in ESP_ONLY_STYLES and self.lighting.style not in ESP_ONLY_STYLES:
+                self._shared_style = (self.lighting.style, self.slider_op.value(),
+                                      self.chk_atoms.isChecked(), self.lighting._values())
             _, opacity, atoms = SURFACE_STYLES[style]
             self.lighting.load(style)
             self.slider_op.setValue(opacity)
@@ -593,6 +627,7 @@ class SurfaceControlWidget(QWidget):
 
     def _on_combo_kind(self, _idx: int) -> None:
         kind = str(self.combo_kind.currentData() or "none")
+        self._offer_esp_styles(kind == "esp")
         self._sync_cards(kind)
         if not self._syncing:
             if kind=="esp" and self.slider_op.value()==100:

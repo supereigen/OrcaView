@@ -9,7 +9,8 @@
 """
 from __future__ import annotations
 
-import re
+from .targets import plan, execute
+from core.file_guard import path_key
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -20,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from shiboken6 import isValid
-from core.cancellation import CancellationToken, cancellation_scope, checkpoint
+from core.cancellation import CancellationToken, cancellation_scope
 from core.i18n import tr
 from core import ui_tokens as T
 from core.tasks import run_in_background
@@ -62,88 +63,57 @@ def batch_summarize_outputs(paths: list[str | Path]) -> tuple[list[dict], list[d
     return rows, res["composite_pairs"]
 
 
-def batch_extract_xyz(paths: list[str | Path], output_dir: str | Path) -> list[file_output.OutputResult]:
-    """批量从多份 .out / .log 提取最终优化几何并经 file_output 写出 .xyz。"""
-    out_dir = Path(output_dir)
-    results: list[file_output.OutputResult] = []
-    for raw_p in paths:
-        checkpoint()
-        p = Path(raw_p)
-        try:
-            doc = parsing.parse_file(p, write_json=False, summary_only=True)
-            geom = doc.get("geometry") or []
-            if not geom:
-                continue
-            syms = [a["symbol"] for a in geom]
-            coords = [[a["x"], a["y"], a["z"]] for a in geom]
-            e = doc.get("final_energy")
-            cmt = f"{p.name} | E = {e:.8f} Eh" if e is not None else p.name
-            results.append(file_output.export_xyz(
-                out_dir / f"{p.stem}.xyz", syms, coords, comment=cmt, overwrite=True,
-            ))
-        except Exception:  # noqa: BLE001
-            continue
-    return results
+def _coordinates(path):
+    doc = parsing.parse_file(path, write_json=False, summary_only=True)
+    if not doc.get("geometry"):
+        raise ValueError(tr("未找到可用的分子坐标。"))
+    return doc["geometry"], doc.get("final_energy")
 
 
-def batch_xyz_to_inp(xyz_paths: list[str | Path], output_dir: str | Path, *,
-                     route: str = "B3LYP def2-SVP Opt Freq",
-                     charge: int = 0, multiplicity: int = 1,
-                     nprocs: int = 4, maxcore_mb: int = 1500) -> list[file_output.OutputResult]:
-    """批量将多份 .xyz 结构文件按统一模板生成 ORCA .inp（全量走 file_output）。"""
-    out_dir = Path(output_dir)
-    results: list[file_output.OutputResult] = []
+def batch_extract_xyz(paths, output_dir, *, items=None):
+    def build(source):
+        geom, energy = _coordinates(source)
+        syms = [a["symbol"] for a in geom]
+        coords = [[a["x"], a["y"], a["z"]] for a in geom]
+        comment = f"{source.name} | E = {energy:.8f} Eh" if energy is not None else source.name
+        return file_output.export_xyz, (syms, coords), {"comment": comment}
+
+    return execute(items if items is not None else plan(paths, output_dir, ".xyz"), build)
+
+
+def batch_xyz_to_inp(xyz_paths, output_dir, *, route="B3LYP def2-SVP Opt Freq",
+                     charge=0, multiplicity=1, nprocs=4, maxcore_mb=1500, items=None):
     clean_route = route.strip().lstrip("!").strip() or "B3LYP def2-SVP Opt"
-    for raw_p in xyz_paths:
-        checkpoint()
-        p = Path(raw_p)
-        try:
-            doc = parsing.parse_file(p, write_json=False, summary_only=True)
-            geom = doc.get("geometry") or []
-            if not geom:
-                continue
-            lines = [
-                f"! {clean_route}",
-                f"%pal nprocs {max(1, int(nprocs))} end",
-                f"%maxcore {max(128, int(maxcore_mb))}",
-                f"* xyz {int(charge)} {int(multiplicity)}",
-            ]
-            for a in geom:
-                lines.append(f"  {a['symbol']:<2s}  {a['x']:14.8f}  {a['y']:14.8f}  {a['z']:14.8f}")
-            lines.append("*\n")
-            results.append(file_output.export_inp(
-                out_dir / f"{p.stem}.inp", "\n".join(lines), overwrite=True,
-            ))
-        except Exception:  # noqa: BLE001
-            continue
-    return results
+
+    def build(source):
+        geom, _ = _coordinates(source)
+        lines = [
+            f"! {clean_route}",
+            f"%pal nprocs {max(1, int(nprocs))} end",
+            f"%maxcore {max(128, int(maxcore_mb))}",
+            f"* xyz {int(charge)} {int(multiplicity)}",
+        ]
+        for a in geom:
+            lines.append(f"  {a['symbol']:<2s}  {a['x']:14.8f}  {a['y']:14.8f}  {a['z']:14.8f}")
+        lines.append("*\n")
+        return file_output.export_inp, ("\n".join(lines),), {}
+
+    return execute(items if items is not None else plan(xyz_paths, output_dir, ".inp"), build)
 
 
-def batch_rewrite_inputs(paths: list[str | Path], *, nprocs: int | None = None,
-                         maxcore_mb: int | None = None,
-                         replace_from: str = "", replace_to: str = "",
-                         output_dir: str | Path | None = None) -> list[file_output.OutputResult]:
-    """批量改写多份 `.inp` 文件（核数/内存/关键词替换），全量经 file_output 写出。"""
-    results: list[file_output.OutputResult] = []
-    for raw_p in paths:
-        checkpoint()
-        p = Path(raw_p)
-        text = p.read_text(encoding="utf-8", errors="replace")
+def batch_rewrite_inputs(paths, *, nprocs=None, maxcore_mb=None, replace_from="", replace_to="",
+                         output_dir=None, items=None):
+    from core.orca_scheduler import apply_resource_override
+    from core.textio import read_text
+
+    def build(source):
+        text = read_text(source)[0]
         if replace_from:
             text = text.replace(replace_from, replace_to)
-        if nprocs is not None and nprocs > 0:
-            if re.search(r"(?is)%pal[\s\S]*?end", text):
-                text = re.sub(r"(?is)%pal[\s\S]*?end", f"%pal nprocs {int(nprocs)} end", text, count=1)
-            else:
-                text = f"%pal nprocs {int(nprocs)} end\n" + text
-        if maxcore_mb is not None and maxcore_mb > 0:
-            if re.search(r"(?im)^\s*%maxcore\s+\d+", text):
-                text = re.sub(r"(?im)^\s*%maxcore\s+\d+", f"%maxcore {int(maxcore_mb)}", text, count=1)
-            else:
-                text = f"%maxcore {int(maxcore_mb)}\n" + text
-        dest = (Path(output_dir) / p.name) if output_dir else p
-        results.append(file_output.export_inp(dest, text, overwrite=True))
-    return results
+        text = apply_resource_override(text, nprocs, maxcore_mb)
+        return file_output.export_inp, (text,), {}
+
+    return execute(items if items is not None else plan(paths, output_dir, ".inp"), build)
 
 
 class BatchProcessorDialog(QDialog):
@@ -307,12 +277,38 @@ class BatchProcessorDialog(QDialog):
         run_in_background(run, on_done=ready)
 
     def _write_files(self, fn, *args, **kwargs):
-        def report(results):
-            count = sum(1 for item in results if item.ok)
-            QMessageBox.information(self, tr("批处理完成"), tr(
-                "已写出 {ok} 个文件，共选择 {total} 个。", ok=count, total=len(args[0])))
+        folder = args[1] if len(args) > 1 else kwargs["output_dir"]
+        suffix = ".xyz" if fn == batch_extract_xyz else ".inp"
+        items = plan(args[0], folder, suffix, parent=self)
+        if any(it.destination.stem != it.source.stem for it in items):
+            prompt = QMessageBox(self)
+            prompt.setWindowTitle(tr("批处理"))
+            prompt.setText(tr("部分文件重名或正被使用。如何处理？"))
+            prompt.setDetailedText("\n".join(f"{it.source} → {it.destination}" for it in items))
+            auto = prompt.addButton(tr("自动编号"), QMessageBox.AcceptRole)
+            skip = prompt.addButton(tr("跳过重名"), QMessageBox.ActionRole)
+            ask = prompt.addButton(tr("逐项确认"), QMessageBox.ActionRole)
+            prompt.addButton(tr("取消"), QMessageBox.RejectRole)
+            prompt.setDefaultButton(auto)
+            prompt.exec()
+            button = prompt.clickedButton()
+            if button not in (auto, skip, ask):
+                return
+            if button != auto:
+                items = plan(args[0], folder, suffix, parent=self,
+                             mode="skip" if button == skip else "confirm")
 
-        self._submit(lambda: fn(*args, **kwargs), report)
+        def report(results):
+            count = len({path_key(item.path) for item in results if item.ok})
+            box = QMessageBox(self)
+            box.setWindowTitle(tr("批处理完成"))
+            box.setText(tr("已写出 {ok} 个文件，共选择 {total} 个。", ok=count, total=len(args[0])))
+            box.setDetailedText("\n".join(
+                f"{item.source} → {result.path}" + ("" if result.ok else f"\n  {result.message}")
+                for item, result in zip(items, results)))
+            box.exec()
+
+        self._submit(lambda: fn(*args, **kwargs, items=items), report)
 
     def _pick_outputs(self):
         paths, _ = QFileDialog.getOpenFileNames(
@@ -373,7 +369,8 @@ class BatchProcessorDialog(QDialog):
     def _export_summary(self):
         if not self._rows:
             return
-        path, _ = QFileDialog.getSaveFileName(
+        from display.save_guard import pick_output
+        path, guard = pick_output(
             self, tr("导出批量汇总"), "batch_summary.csv", "CSV (*.csv);;TXT (*.txt)")
         if not path:
             return
@@ -381,7 +378,7 @@ class BatchProcessorDialog(QDialog):
         headers = ["File", "Task", "Energy(Eh)", "Terminated", "N_Imag", "Gibbs(Eh)", "Memory(MB)"]
         data = [[r["file"], r["task"], r["energy_eh"], r["terminated"], r["n_imag"],
                  r["gibbs_eh"], r["memory_mb"]] for r in self._rows]
-        res = file_output.export_table(path, headers, data, fmt=fmt, overwrite=True)
+        res = file_output.export_table(path, headers, data, fmt=fmt, overwrite=True, target=guard)
         if res.ok:
             QMessageBox.information(self, tr("导出完成"), tr("已导出 {path}", path=res.path))
 

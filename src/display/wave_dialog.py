@@ -237,9 +237,11 @@ class WaveDialog(QDialog):
         self.done(2)
 
     def _export(self):
-        path, _ = QFileDialog.getSaveFileName(self, tr("保存转换结果"), "orbitals.molden.input")
+        from display.save_guard import pick_output
+        path, guard = pick_output(self, tr("保存转换结果"), "orbitals.molden.input",
+                                  suffixes=(".molden.input", ".molden", ".emolden"))
         if path:
-            self.req = wave.Request(self.failure.path, existing=True, save=path, open_result=False)
+            self.req = wave.Request(self.failure.path, existing=True, save=path, open_result=False, save_target=guard)
             self.done(4)
 
     def _cancel_job(self):
@@ -286,10 +288,14 @@ class WaveDialog(QDialog):
                     return
             req.confirmed = True
         if self.save.isChecked() or not req.open_result:
-            target, _ = QFileDialog.getSaveFileName(self, tr("另存文件"), Path(source).stem + wave.FORMATS[fmt])
+            from display.save_guard import pick_output
+            suffixes = (".molden.input", ".molden", ".emolden") if fmt == "molden" else (wave.FORMATS[fmt],)
+            target, guard = pick_output(self, tr("另存文件"), Path(source).stem + wave.FORMATS[fmt],
+                                        suffixes=suffixes)
             if not target:
                 return
             req.save = target
+            req.save_target = guard
         if self.remember.isChecked() and not existing:
             records = wave.tools()
             current = self.profiles.currentData()

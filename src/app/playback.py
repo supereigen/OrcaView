@@ -36,10 +36,17 @@ class PlaybackMixin:
             self._stop_vibration()
         idx = max(0, min(len(self._frames) - 1, int(idx)))
         if idx != self._frame_idx:
+            dialog=getattr(self,"_appearance_dlg",None)
+            if getattr(dialog,"session",None) is not None:
+                dialog.close()
+            previous=self._frame_idx
             self._frame_idx = idx
             frame = self._frames[idx]
             symbols = [a["symbol"] for a in frame["atoms"]]
             coords = np.array([[a["x"], a["y"], a["z"]] for a in frame["atoms"]])
+            if getattr(self.canvas,"display_state",None) is not None or getattr(self.canvas,"_display_tracking",False):
+                from .style_tracking import prepare_frame
+                self.canvas._display_remapped=prepare_frame(self,previous,idx,coords)
             self._sync_frame_orbitals(symbols, coords)
             self.canvas.set_trajectory_frame(symbols, coords, self._quality, refit=not playback)
             if getattr(self, "_overview_widget", None) is not None or "overview" in self._structure_panels:

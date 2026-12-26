@@ -11,7 +11,7 @@
 **Explore your ORCA calculations in 3D**<br>
 <sub>Visualize results, edit molecules, and monitor jobs for ORCA 2.0–7.0.</sub>
 
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
 &nbsp;
 <a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-linux64-setup.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/Download-Linux-334155?style=for-the-badge&logo=linux&logoColor=white"></a>
 &nbsp;
@@ -56,7 +56,7 @@
 </table>
 
 > [!NOTE]
-> **[OrcaView v1.1.5](https://github.com/supereigen/OrcaView/releases/tag/v1.1.5)** is the latest release for Windows, Linux, and Android. Report bugs or suggest features in [GitHub Issues](https://github.com/supereigen/OrcaView/issues).
+> **[OrcaView v1.1.6](https://github.com/supereigen/OrcaView/releases/tag/v1.1.6)** is the latest Windows release. Linux and Android remain at v1.1.5. Report bugs or suggest features in [GitHub Issues](https://github.com/supereigen/OrcaView/issues).
 
 ## Features
 
@@ -120,10 +120,10 @@
 
 | Platform | Package | Size | Installation |
 | :-- | :-- | --: | :-- |
-| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-win64-setup.exe) | 54.3 MiB | **Recommended.** Run the installer for guided setup. |
-| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-win64-portable.zip) | 50.0 MiB | Extract the entire archive and run `ORCA-View.exe`. |
+| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-win64-setup.exe) | 55.1 MiB | **Recommended.** Run the installer for guided setup. |
+| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-win64-portable.zip) | 50.4 MiB | Extract the entire archive and run `ORCA-View.exe`. |
 | Linux | [`linux64-setup.tar.gz`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-linux64-setup.tar.gz) | 69.5 MiB | x86-64, with native libraries for force fields, isosurfaces, and ray tracing. |
-| Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-android.apk) | 11.4 MiB | Android 8.0 or later. View and edit structures offline, or monitor cluster jobs over SSH. |
+| Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.5/ORCA-View-v1.1.5-android.apk) | 11.3 MiB | Android 8.0 or later. View and edit structures offline, or monitor cluster jobs over SSH. |
 
 **Linux installation**
 
@@ -132,7 +132,7 @@ tar -xzf ORCA-View-v1.1.5-linux64-setup.tar.gz
 cd ORCA-View-v1.1.5-linux64-setup && ./setup.sh
 ```
 
-> **Windows v1.1.5 · Linux v1.1.5 · Android v1.1.5** · [All releases](https://github.com/supereigen/OrcaView/releases)
+> **Windows v1.1.6 · Linux v1.1.5 · Android v1.1.5** · [All releases](https://github.com/supereigen/OrcaView/releases)
 
 <details>
 <summary>System requirements</summary>

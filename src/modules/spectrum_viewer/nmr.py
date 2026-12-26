@@ -6,7 +6,8 @@ from collections import defaultdict
 import math
 
 from core.i18n import tr
-from core.nmr_reference import nucleus, reference, value
+from core.nmr_reference import nucleus, reference, value, display, normalize
+from . import nmr_lines, nmr_spin
 
 
 def _axes(entry):
@@ -32,8 +33,15 @@ def retranslate_axes(spec):
         spec["xlabel"] = "F2  " + _axis_label(b, s2)
         spec["ylabel"] = "F1  " + _axis_label(a, s1)
     else:
-        spec["xlabel"] = _axis_label(spec["nucleus"], spec["coordinate"])
+        spec["xlabel"] = _axis_label(display(spec["nucleus"]), spec["coordinate"])
         spec["ylabel"] = tr("相对强度 (a.u.)")
+
+
+def set_lines(spec, lines):
+    spec["lines"] = tuple(lines)
+    spec["peaks"] = [(line.ppm, line.area) for line in lines]
+    spec["ids"] = [line.atoms[0] if len(line.atoms) == 1 else line.atoms for line in lines]
+    spec["fwhm"] = nmr_lines.effective(nmr_lines.widths(spec["nucleus"], spec["options"]))
 
 
 def nmr_specs(data, custom=None):
@@ -50,23 +58,31 @@ def nmr_specs(data, custom=None):
         if not math.isfinite(x):
             continue
         indices[idx] = x, nu, symbol
-        by_nucleus[nu].append((x, idx, symbol, reference(row, refs)))
+        by_nucleus[nu].append((x, idx, symbol, reference(row, refs), float(row["isotropic"])))
     result = {}
-    for nu in sorted(by_nucleus, key=lambda key: (key not in ("H", "1H"), key)):
+    system = nmr_spin.spin_system(data, indices) if indices else None
+    imported = {normalize(k): v for k, v in (data.get("nmr_transitions") or {}).items()}
+    for nu in sorted(set(by_nucleus) | set(imported), key=lambda key: (key != "H", key)):
         rows = by_nucleus[nu]
         key = "NMR" if not result else f"NMR · {nu}"
-        result[key] = dict(
-            nucleus=nu,
-            peaks=[(r[0], 1.0) for r in rows],
-            ids=[r[1] for r in rows],
-            id_kind="atom",
-            unit="ppm",
-            invert_x=True,
-            fwhm=0.25,
-            reference=rows[0][3],
-            coordinate=rows[0][2],
-            nmr=True,
+        source = imported.get(nu)
+        custom_frequency = (data.get("nmr_observation_mhz") or {}).get(nu)
+        options = nmr_lines.settings_for(nu, nominal=data.get("nmr_field") or 400., actual=custom_frequency)
+        if source:
+            lines = tuple(nmr_spin.Line(x, area, (atom,), "recorded") for atom, x, area in source["rows"])
+            options["mode"] = "recorded"
+        else:
+            lines = tuple(nmr_spin.Line(x, 1., (atom,)) for x, atom, *_ in rows)
+        spec = result[key] = dict(
+            nucleus=nu, atom_rows=tuple(rows), system=system, options=options,
+            id_kind="atom", unit="ppm", invert_x=True, nmr=True,
+            reference=source["reference"] if source else rows[0][3],
+            coordinate="δ" if source else rows[0][2],
+            coalescence=data.get("nmr_coalescence"), recorded=bool(source),
+            approximate=bool(not source and nu not in refs and rows[0][3] is not None),
+            coupling_source=(data.get("nmr_status") or {}).get("paired_file"),
         )
+        set_lines(spec, lines)
     maps = defaultdict(list)
     for entry in data.get("nmr_2d") or []:
         if not isinstance(entry, dict):

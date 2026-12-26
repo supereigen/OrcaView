@@ -12,7 +12,7 @@ from functools import lru_cache
 
 from vendor.orcaview.molecule import icosphere
 
-from .model import color as _cpk_color, covalent_radius as _covalent_radius
+from .model import covalent_radius as _covalent_radius
 
 # 网格质量档位：{名字: (球细分, 圆柱径向段数)}
 # 面数/原子 = 20*4^subdiv；113 原子在 ultra 档 ≈ 58 万面，现代 GPU 依旧流畅
@@ -78,14 +78,16 @@ def build_atom_mesh(symbols: list[str], coords: np.ndarray,
                     scale: float = 1.25,
                     color_overrides: dict[str, tuple[float, float, float]] | None = None,
                     scheme: str = "bright",
-                    mono: tuple[int, int, int] | None = None) -> dict:
+                    mono: tuple[int, int, int] | None = None, radii=None, atom_colors=None) -> dict:
     """所有原子拼成一整张球网格（一次 draw call），默认匹配主查看器「陶瓷球棍」比例。"""
     tpl_v, tpl_f = icosphere(subdiv)
     n_at = len(symbols)
     nv_tpl = len(tpl_v)
 
     coords = np.asarray(coords, dtype=np.float64)
-    radii = np.array([atom_radius(s) * float(scale) for s in symbols])[:, None]
+    if radii is None:
+        radii = [atom_radius(s)*float(scale) for s in symbols]
+    radii = np.asarray(radii,dtype=float)[:,None]
     verts = (tpl_v[None, :, :] * radii[:, None, :] + coords[:, None, :])
     verts = verts.reshape(n_at * nv_tpl, 3)
 
@@ -98,6 +100,8 @@ def build_atom_mesh(symbols: list[str], coords: np.ndarray,
     )
     a = np.asarray(alpha, dtype=np.float64) if alpha is not None else np.ones(n_at)
     rgba = np.concatenate([cols, a[:, None]], axis=1)
+    if atom_colors is not None:
+        rgba[:,:3]=atom_colors[:,:3]
     colors = np.repeat(rgba, nv_tpl, axis=0)
     return {"vertices": verts, "faces": faces, "colors": colors}
 
@@ -209,18 +213,18 @@ def _layout(order):
     halves = ((0.,.5,0),(.5,1.,1))
     def rods(*offsets):
         return [(o,a,b,c) for o in offsets for a,b,c in halves]
-    def dashes(o, mixed):
-        return [(o,i*.25+.04,i*.25+.19,2 if mixed else i//2) for i in range(4)]
+    def dashes(o):
+        return [(o,i*.25+.04,i*.25+.19,i//2) for i in range(4)]
     if 0.<order<.85:
-        return dashes(0.,False)
+        return dashes(0.)
     if 1.35<=order<1.8:
-        return rods(-.5)+dashes(.5,True)
+        return rods(-.5)+dashes(.5)
     if 2.25<=order<2.75:
-        return rods(-.92,0.)+dashes(.92,True)
+        return rods(-.92,0.)+dashes(.92)
     return rods(-1.,0.,1.) if order>=2.75 else rods(-.5,.5) if order>=1.8 else rods(0.)
 
 
-def _cylinders(coords,symbols,bonds,orders,radial,radius,atom_scale):
+def _cylinders(coords,symbols,bonds,orders,radial,radius,atom_scale,plan=None):
     v,faces=cylinder_template(radial)
     ends=np.asarray(bonds,dtype=np.intp)
     layouts=[_layout(1.5 if abs(o-15.)<.1 else o) for o in orders]
@@ -238,15 +242,18 @@ def _cylinders(coords,symbols,bonds,orders,radial,radius,atom_scale):
         return u/np.maximum(1.e-12,np.linalg.norm(u,axis=1))[:,None]
     u=frame(w)
     u[~good]=(1.,0.,0.)
-    radii=np.array([atom_radius(s)*atom_scale*.42 for s in symbols])
-    trim=np.minimum(radii[ends],.28*lengths[:,None])
-    aa=a+w*trim[:,0:1]
-    bb=b-w*trim[:,1:2]
-    aa[~good]=bb[~good]=a[~good]
-    base=aa[parent]+u[parent]*(2.4*radius*offset[:,None])
-    span=(bb-aa)[parent]
-    p=base+span*start[:,None]
-    q=base+span*end[:,None]
+    from vendor.orcaview.style_layers import through_midpoint
+    radii=np.array([atom_radius(s)*atom_scale for s in symbols])
+    sizes=radius
+    if plan is not None:
+        radii=plan.radii
+        sizes=plan.widths[parent,None]
+    trim=np.minimum(radii[ends]*.42/np.maximum(lengths[:,None],1.e-6),.28)
+    shift=u[parent]*(2.4*sizes*offset[:,None])
+    def point(t):
+        return through_midpoint(a[parent],b[parent],t[:,None],trim[parent,:1],trim[parent,1:2])+shift
+    p=point(start)
+    q=point(end)
     axis=q-p
     length=np.linalg.norm(axis,axis=1)
     zero=length<1.e-6
@@ -254,7 +261,7 @@ def _cylinders(coords,symbols,bonds,orders,radial,radius,atom_scale):
     w=axis/np.where(zero,1.,length)[:,None]
     u=frame(w)
     normals=v[None,:,0:1]*u[:,None,:]+v[None,:,1:2]*np.cross(w,u)[:,None,:]
-    pts=p[:,None,:]+radius*normals+axis[:,None,:]*v[None,:,2:3]
+    pts=p[:,None,:]+(sizes if plan is None else sizes[:,None,:])*normals+axis[:,None,:]*v[None,:,2:3]
     pts[zero]=p[zero,None,:]
     normals[zero]=(0.,0.,1.)
     fv=pts[:,faces.ravel()].reshape(-1,3).astype("f4")
@@ -271,7 +278,7 @@ def build_bond_mesh(coords: np.ndarray, symbols: list[str],
                     atom_scale: float = 1.25,
                     color_overrides: dict[str, tuple[float, float, float]] | None = None,
                     scheme: str = "bright",
-                    mono: tuple[int, int, int] | None = None) -> dict:
+                    mono: tuple[int, int, int] | None = None, plan=None) -> dict:
     """多键级化学键网格（单键/双键两棍/三键三棍/芳香键实+虚），附精确解析柱面法线与每键面片切片索引。"""
     empty = {
         "vertices": np.zeros((0, 3)),
@@ -285,7 +292,6 @@ def build_bond_mesh(coords: np.ndarray, symbols: list[str],
         return empty
     tpl_v, tpl_f = cylinder_template(radial)
     nv = len(tpl_v)
-    nf3 = len(tpl_f) * 3
 
     coords = np.asarray(coords, dtype=np.float64)
     orders: list[float] = []
@@ -297,12 +303,13 @@ def build_bond_mesh(coords: np.ndarray, symbols: list[str],
             orders.append(1.5 if abs(o - 15.0) < 0.1 else o)
 
     verts,face_verts,normals,bond_slices,pairs,slot = _cylinders(
-        coords,symbols,bonds,orders,radial,radius,atom_scale)
+        coords,symbols,bonds,orders,radial,radius,atom_scale,plan)
     n_cyl=len(pairs)
-    if bond_color is None:
+    if plan is not None:
+        colors=np.repeat(plan.sticks(pairs,slot==1),nv,axis=0)
+    elif bond_color is None:
         palette=np.array([display_color(s,color_overrides=color_overrides,scheme=scheme,mono=mono) for s in symbols])
         c=palette[np.where(slot==0,pairs[:,0],pairs[:,1])]
-        c[slot==2]=palette[pairs[slot==2]].mean(axis=1)
         colors=np.repeat(c,nv,axis=0)
     else:
         colors=np.tile(bond_color,(n_cyl*nv,1))
@@ -314,6 +321,7 @@ def build_bond_mesh(coords: np.ndarray, symbols: list[str],
         "normals": normals,
         "face_verts": face_verts,
         "bond_slices": bond_slices,
+        "color_ids": (pairs,slot==1),
     }
 
 
@@ -323,13 +331,16 @@ def update_bonds_in_place(
     bond_slices: list[tuple[int, int]],
     affected_bond_indices: list[int],
     face_verts_out: np.ndarray, normals_out: np.ndarray,
-    *, radial: int, radius: float, atom_scale: float,
+    *, radial: int, radius: float, atom_scale: float, plan=None,
 ) -> None:
     """原地只重算受拖动影响的若干条化学键的柱面顶点与法线（60 FPS 零样式突变核心路径）。"""
     if not affected_bond_indices:
         return
+    if plan is not None:
+        from dataclasses import replace
+        plan=replace(plan,widths=plan.widths[list(affected_bond_indices)])
     _,fv,fn,spans,_,_=_cylinders(coords,symbols,[bonds[k] for k in affected_bond_indices],
-        [bond_orders[k] for k in affected_bond_indices],radial,radius,atom_scale)
+        [bond_orders[k] for k in affected_bond_indices],radial,radius,atom_scale,plan)
     for k,(lo,hi) in zip(affected_bond_indices,spans):
         start,end=bond_slices[k]
         face_verts_out[start:end]=fv[lo:hi]

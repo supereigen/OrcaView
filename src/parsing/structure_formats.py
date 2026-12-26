@@ -350,6 +350,17 @@ def _parse_xyz_tinker_or_cc(text: str) -> dict:
         if i + 1 + n_atoms > n_lines:
             break
         comment = lines[i + 1].strip()
+        atom_id=None
+        props=re.search(r"(?i)\bProperties=([^\s]+)",comment)
+        if props:
+            fields=props[1].split(":")
+            column=0
+            for j in range(0,len(fields)-2,3):
+                if fields[j].lower() in ("id","atom_id","identifier") and fields[j+2]=="1":
+                    atom_id=column
+                if not fields[j+2].isdigit():
+                    break
+                column+=int(fields[j+2])
         atoms = []
         ok = True
         for row_str in lines[i + 2:i + 2 + n_atoms]:
@@ -367,6 +378,8 @@ def _parse_xyz_tinker_or_cc(text: str) -> dict:
                 ok = False
                 break
             atoms.append({"symbol": sym, "x": x, "y": y, "z": z})
+            if atom_id is not None and atom_id<len(parts):
+                atoms[-1]["atom_id"]=parts[atom_id]
         if not ok or len(atoms) != n_atoms:
             break
         frames.append(_to_frame(atoms, comment))
@@ -386,7 +399,17 @@ def _parse_xyz_tinker_or_cc(text: str) -> dict:
         if atoms:
             frames.append(_to_frame(atoms, ""))
 
-    return {"frames": frames, "bonds": bonds, "format": fmt, "title": "", "cell": None, "complete":complete}
+    cell=periodic=None
+    if frames:
+        comment=frames[-1].get("comment","")
+        match=re.search(r'(?i)\bLattice="([^"]+)"',comment)
+        if match and len(match[1].split())==9:
+            cell={"vectors":np.asarray(list(map(_fnum,match[1].split()))).reshape(3,3).tolist()}
+            flags=re.search(r'(?i)\bpbc="([tf01 ]+)"',comment)
+            if flags and len(flags[1].split())==3:
+                periodic=[v.lower() in ("t","1") for v in flags[1].split()]
+    return {"frames": frames, "bonds": bonds, "format": fmt, "title": "", "cell": cell,
+            "periodic":periodic,"complete":complete}
 
 
 # ---------------------------------------------------------------- MOL (V2000 / V3000) & SDF
@@ -623,6 +646,7 @@ def _parse_pdb(text: str) -> dict:
     bond_seen: set[tuple[int, int]] = set()
     in_model = False
     model_comment = ""
+    pdb_cell=None
 
     def _flush_model():
         nonlocal cur_atoms, cur_id_map, model_comment
@@ -634,6 +658,13 @@ def _parse_pdb(text: str) -> dict:
 
     for raw in text.splitlines():
         rec = raw[:6].strip().upper()
+        if rec == "CRYST1":
+            try:
+                a,b,c,alpha,beta,gamma=map(float,raw[6:54].split())
+                if min(a,b,c)>0 and max(a,b,c)>1.001:
+                    pdb_cell={"vectors":_cell_matrix(a,b,c,alpha,beta,gamma).tolist()}
+            except (ValueError, ArithmeticError):
+                pass
         if rec == "MODEL":
             _flush_model()
             in_model = True
@@ -673,7 +704,10 @@ def _parse_pdb(text: str) -> dict:
                 raise ValueError(tr("无法识别 PDB 原子「{name}」。",name=raw[12:16].strip()))
             if sym:
                 cur_id_map[serial] = len(cur_atoms)
-                cur_atoms.append({"symbol": sym, "x": x, "y": y, "z": z})
+                cur_atoms.append(dict(symbol=sym, x=x,y=y,z=z, serial=serial,name=raw[12:16].strip(),
+                    model=model_comment, alt=raw[16:17].strip(),residue_name=raw[17:20].strip(),
+                    chain=raw[21:22].strip(),residue=raw[22:26].strip(),insertion=raw[26:27].strip(),
+                    atom_id=f"{serial}:{raw[12:27].strip()}"))
         elif rec == "CONECT" and (not frames or in_model is False):
             toks = [raw[i:i + 5].strip() for i in range(6, min(len(raw), 31), 5)]
             nums = [int(t) for t in toks if t.isdigit()]
@@ -692,7 +726,7 @@ def _parse_pdb(text: str) -> dict:
         "bonds": first_bonds or None,
         "format": "pdb",
         "title": "",
-        "cell": None,
+        "cell": pdb_cell,
     }
 
 
@@ -781,6 +815,15 @@ def _parse_cif(text: str) -> dict:
                             return tags.index(c)
                     return -1
 
+                columns={
+                    name:_col(tuple("_atom_site."+field for field in fields))
+                    for name,fields in {"chain":("auth_asym_id","label_asym_id"),
+                        "residue":("auth_seq_id","label_seq_id"),"model":("pdbx_pdb_model_num",),
+                        "insertion":("pdbx_pdb_ins_code",),"residue_name":("auth_comp_id","label_comp_id"),
+                        "alt":("label_alt_id",),"atom_id":("id",),"name":("auth_atom_id","label_atom_id")}.items()
+                }
+                def records(row):
+                    return {name:row[k] for name,k in columns.items() if k>=0 and row[k] not in (".","?")}
                 i_sym = _col(("_atom_site_type_symbol", "_atom_site.type_symbol", "_atom_site_label", "_atom_site.label_atom_id"))
                 i_lbl = _col(("_atom_site_label", "_atom_site.label_atom_id"))
                 i_cx = _col(("_atom_site_cartn_x", "_atom_site.cartn_x"))
@@ -801,7 +844,7 @@ def _parse_cif(text: str) -> dict:
                             z = _fnum(row[i_cz].split("(")[0])
                         except ValueError:
                             continue
-                        atom_atoms.append({"symbol": sym, "x": x, "y": y, "z": z})
+                        atom_atoms.append({"symbol": sym, "x": x, "y": y, "z": z, **records(row)})
                 elif i_fx >= 0 and i_fy >= 0 and i_fz >= 0 and (i_sym >= 0 or i_lbl >= 0):
                     for row in rows:
                         sym = _norm_el(row[i_sym] if i_sym >= 0 else "") or _norm_el(row[i_lbl] if i_lbl >= 0 else "")
@@ -813,7 +856,7 @@ def _parse_cif(text: str) -> dict:
                             fz = _fnum(row[i_fz].split("(")[0])
                         except ValueError:
                             continue
-                        fract_raw.append((sym, fx, fy, fz))
+                        fract_raw.append((sym, fx, fy, fz,records(row)))
             continue
 
         if low.startswith("_") and i + 1 < n_tok and not tokens[i + 1].startswith("_"):
@@ -848,15 +891,18 @@ def _parse_cif(text: str) -> dict:
         beta = cell_info.get("beta", 90.0)
         gamma = cell_info.get("gamma", 90.0)
         mat = _cell_matrix(a, b, c, alpha, beta, gamma)
-        for sym, fx, fy, fz in fract_raw:
+        for sym, fx, fy, fz, attributes in fract_raw:
             xyz = np.array([fx, fy, fz], dtype=np.float64) @ mat
-            atom_atoms.append({"symbol": sym, "x": float(xyz[0]), "y": float(xyz[1]), "z": float(xyz[2])})
+            atom_atoms.append({"symbol": sym, "x": float(xyz[0]), "y": float(xyz[1]), "z": float(xyz[2]),**attributes})
 
+    if all(k in cell_info for k in ("a","b","c","alpha","beta","gamma")):
+        cell_info["vectors"]=_cell_matrix(**cell_info).tolist()
     frames = [_to_frame(atom_atoms, title)] if atom_atoms else []
     return {
         "frames": frames,
         "bonds": None,
         "format": "cif",
+        "periodic": (True,True,True) if fract_raw else None,
         "title": title,
         "cell": cell_info if len(cell_info) >= 3 else None,
     }
@@ -978,139 +1024,8 @@ def _parse_cdxml_3d(text: str) -> dict:
 # ---------------------------------------------------------------- Gaussian (.gjf / .com) & GAMESS ($DATA)
 
 def _parse_gjf(text: str) -> dict:
-    lines = text.splitlines()
-    n = len(lines)
-    idx = 0
-    # Skip Link0 (%...) and Route (#...)
-    seen_route = False
-    route=""
-    while idx < n:
-        s = lines[idx].strip()
-        if s.startswith("#"):
-            seen_route = True
-            beginning=idx
-            idx += 1
-            while idx < n and lines[idx].strip():
-                idx += 1
-            route=" ".join(lines[beginning:idx])
-            break
-        idx += 1
-    if not seen_route:
-        idx = 0
-    # Skip blank lines -> title -> blank lines -> charge mult
-    while idx < n and not lines[idx].strip():
-        idx += 1
-    title = lines[idx].strip() if idx < n else ""
-    while idx < n and lines[idx].strip():
-        idx += 1
-    while idx < n and not lines[idx].strip():
-        idx += 1
-    from core.orca_coordinates import BOHR
-
-    units = re.search(r"(?i)\bunits\s*(?:=\s*)?\(?\s*(bohrs?|au|a\.u\.|angstroms?)", route)
-    factor = BOHR if units and units[1].lower().startswith(("bohr", "au", "a.")) else 1.0
-    if idx >= n or not (state := re.match(r"^\s*([+-]?\d+)[,\s]+(\d+)\b", lines[idx])):
-        raise ValueError(tr("请检查电荷与自旋多重度。"))
-    charge, mult = int(state[1]), int(state[2])
-    if mult < 1:
-        raise ValueError(tr("请检查电荷与自旋多重度。"))
-    idx += 1
-
-    geom_lines: list[str] = []
-    while idx < n and lines[idx].strip():
-        geom_lines.append(lines[idx].strip())
-        idx += 1
-    while idx < n and not lines[idx].strip():
-        idx += 1
-    # Check Gaussian Z-matrix Variables block
-    vars_map: dict[str, float] = {}
-    v_idx = idx
-    if v_idx < n and "=" in lines[v_idx]:
-        while v_idx < n and lines[v_idx].strip():
-            s = lines[v_idx].strip()
-            if "=" in s:
-                k, v = s.split("=", 1)
-                try:
-                    vars_map[k.strip()] = _fnum(v.split()[0])
-                except ValueError:
-                    pass
-            elif len(s.split()) >= 2:
-                sp = s.split()
-                try:
-                    vars_map[sp[0]] = _fnum(sp[1])
-                except ValueError:
-                    pass
-            v_idx += 1
-
-    def _zval(tok: str) -> float:
-        return vars_map[tok] if tok in vars_map else _fnum(tok)
-
-    def _gjf_sym(tok: str) -> str | None:
-        head = tok.split("-", 1)[0].split("(", 1)[0].strip()
-        if head.isdigit():
-            return _el_from_z(int(head))
-        return _norm_el(head)
-
-    atoms: list[dict] = []
-    coords: list[np.ndarray] = []
-    cartesian=bool(geom_lines and len(geom_lines[0].replace(","," ").split())>=4)
-    for raw in geom_lines:
-        parts = raw.replace(",", " ").split()
-        if not parts:
-            continue
-        sym = _gjf_sym(parts[0])
-        if not sym:
-            continue
-        # 笛卡尔坐标：Sym x y z 或 Sym 0 x y z（PDB/freeze 标记列）
-        if cartesian and not (len(parts)>=4 and all(_FLOAT_RE.match(parts[k]) for k in (1,2,3))):
-            raise ValueError(tr("无效的原子或坐标「{token}」。",token=raw[:90]))
-        if cartesian:
-            if len(parts) >= 5 and _FLOAT_RE.match(parts[4]) and parts[1] in ("0", "-1", "1"):
-                x, y, z = _fnum(parts[2]), _fnum(parts[3]), _fnum(parts[4])
-            else:
-                x, y, z = _fnum(parts[1]), _fnum(parts[2]), _fnum(parts[3])
-            p = np.array([x, y, z], dtype=np.float64)
-            coords.append(p)
-            atoms.append({"symbol": sym, "x": float(p[0]), "y": float(p[1]), "z": float(p[2])})
-            continue
-        # Z-矩阵回退
-        try:
-            if len(parts) == 1:
-                p = np.zeros(3, dtype=np.float64)
-            elif len(parts) >= 3 and parts[1].isdigit() and len(parts) < 5:
-                p = _place_zmat_atom(coords, int(parts[1]) - 1, _zval(parts[2]))
-            elif len(parts) >= 5 and len(parts) < 7:
-                p = _place_zmat_atom(coords, int(parts[1]) - 1, _zval(parts[2]), int(parts[3]) - 1, _zval(parts[4]))
-            elif len(parts) >= 7:
-                p = _place_zmat_atom(
-                    coords,
-                    int(parts[1]) - 1, _zval(parts[2]),
-                    int(parts[3]) - 1, _zval(parts[4]),
-                    int(parts[5]) - 1, _zval(parts[6]),
-                )
-            else:
-                continue
-        except (ValueError, IndexError):
-            continue
-        coords.append(p)
-        atoms.append({"symbol": sym, "x": float(p[0]), "y": float(p[1]), "z": float(p[2])})
-
-    if len(atoms) != len(geom_lines):
-        raise ValueError(tr("原子数不一致"))
-    if factor != 1.0:
-        for a in atoms:
-            for key in ("x", "y", "z"):
-                a[key] *= factor
-    frames = [dict(_to_frame(atoms, title), charge=charge, multiplicity=mult)] if atoms else []
-    return {
-        "frames": frames,
-        "bonds": None,
-        "format": "gjf",
-        "title": title,
-        "cell": None,
-        "charge": charge,
-        "multiplicity": mult,
-    }
+    from .gaussian_input import parse_input
+    return parse_input(text)
 
 
 def _parse_gamess_inp(text: str) -> dict:
@@ -1768,7 +1683,7 @@ def _parse_vasp(text: str) -> dict:
     a, b, c = (float(np.linalg.norm(lat[k])) for k in range(3))
     cell = {"a": a, "b": b, "c": c, "vectors": lat.tolist()}
     frames = [_to_frame(atoms, title)] if atoms else []
-    return {"frames": frames, "bonds": None, "format": "vasp", "title": title, "cell": cell}
+    return {"frames": frames, "bonds": None, "format": "vasp", "title": title, "cell": cell, "periodic": (True,True,True)}
 
 
 # ---------------------------------------------------------------- 统一调度入口

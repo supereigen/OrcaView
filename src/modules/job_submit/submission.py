@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
+from core.i18n import tr
 from .builder import build_geometry, build_multi_job_input, possible_spin, split_post_geometry_blocks
 from .data import method_is_composite
 from .memory import save_file_job_memory
@@ -43,6 +44,7 @@ class SubmissionMixin:
             geom = build_geometry(self._jobs[0], self.structure)
             if re.search(r"(?im)^\s*%compound\b", summary):
                 return "\n".join(geom) + "\n\n" + summary.rstrip() + "\n"
+            summary = _GEOM_PLACEHOLDER_RE.sub("", summary).rstrip()
             pre_s, post_s = split_post_geometry_blocks(summary)
             assembled = pre_s + "\n\n" + "\n".join(geom)
             if post_s:
@@ -53,41 +55,47 @@ class SubmissionMixin:
                 self._jobs, self.structure, compact=self.chk_compact.isChecked()
             )
         text = self.summary_edit.toPlainText()
-        replaced = False
-
-        def _repl(match: re.Match[str]) -> str:
-            nonlocal replaced
-            j_idx = int(match.group(1)) - 1
-            cfg = self._jobs[j_idx] if 0 <= j_idx < len(self._jobs) else self._jobs[0]
-            replaced = True
-            return "\n".join(build_geometry(cfg, self.structure))
-
-        expanded = _GEOM_PLACEHOLDER_RE.sub(_repl, text).rstrip("\n")
-        if not replaced and "* xyz" not in expanded.lower() and "* int" not in expanded.lower():
-            geom0 = "\n".join(build_geometry(self._jobs[0], self.structure))
-            pos = expanded.find("$new_job")
-            if pos >= 0:
-                expanded = expanded[:pos].rstrip("\n") + "\n\n" + geom0 + "\n\n" + expanded[pos:]
+        from .builder import _JOB_BOUNDARY
+        parts = _JOB_BOUNDARY.split(text)
+        # A later explicit step never supplies geometry to the first step.
+        for step, job in enumerate(self._jobs):
+            section = parts[2*step]
+            marker = _GEOM_PLACEHOLDER_RE.search(section)
+            if marker and int(marker.group(1)) != step+1:
+                raise ValueError(tr("请在原文中调整任务和继承的坐标。"))
+            if not marker and step > 0 and job.get("inherit_geometry"):
+                continue
+            if re.search(r"(?im)^[ \t]*(?:\*[ \t]*(?:xyzfile|xyz|int|gzmt)\b|%coords\b)", section):
+                continue
+            geometry = "\n".join(build_geometry(job, self.structure))
+            body, post = split_post_geometry_blocks(section)
+            if marker:
+                body = _GEOM_PLACEHOLDER_RE.sub(lambda _: geometry, body, count=1)
             else:
-                expanded = expanded + "\n\n" + geom0
-        return expanded + "\n"
+                body = body.rstrip() + "\n\n" + geometry
+            if post:
+                body = body.rstrip() + "\n\n" + post
+            parts[2*step] = body.rstrip() + "\n\n"
+        return "".join(parts).rstrip() + "\n"
 
     def _validate_all_jobs(self, *, check_basis=True) -> bool:
-        from core.i18n import tr
         from PySide6.QtWidgets import QMessageBox
 
+        if self.nmr_options.problem and self.task_combo.currentData() == "nmr":
+            self._tabs.set_current("task", emit=True)
+            self.nmr_options.pairs.setFocus()
+            return False
         if getattr(self, "_echo_conflict", False):
-            from PySide6.QtWidgets import QMessageBox
-            from core.i18n import tr
-
             QMessageBox.warning(
-                self, tr("请核对原文"), tr("无法无损同步。请手动编辑原文，或重新同步以按表单生成。")
+                self, tr("请核对原文"), tr("无法保留全部原文，请在预览中编辑此项。")
             )
             return False
         self._sync_active_job()
         version = self.current_orca_version()
         if self._summary_user_edited and getattr(self, "_preview_checked", False):
-            if not self._check_manual_text():
+            error = next((d for d in self.summary_edit.issues if not d.warning), None)
+            if error:
+                self.summary_edit.focus_issue(error)
                 return False
             # Only relax the version floor the user has explicitly imported.
             # Chemistry, required blocks and element coverage are still checked.
@@ -122,9 +130,6 @@ class SubmissionMixin:
         for idx, cfg in enumerate(self._jobs):
             error = summary_error(cfg, self.structure, idx, version)
             if error:
-                from PySide6.QtWidgets import QMessageBox
-                from core.i18n import tr
-
                 if idx != self._active_job_idx:
                     self._active_job_idx = idx
                     self._rebuild_job_selector()
@@ -137,9 +142,6 @@ class SubmissionMixin:
             from .basis_advice import input_issues
 
             if problem := input_issues(self._final_text(), version):
-                from PySide6.QtWidgets import QMessageBox
-                from core.i18n import tr
-
                 step, detail = problem
                 self._tabs.set_current("method", emit=True)
                 QMessageBox.warning(self, tr("第 {n} 步 · 方法与基组", n=step), detail)
@@ -150,9 +152,6 @@ class SubmissionMixin:
             from .keyword_parameters import inline_parameters
 
             if not inline_parameters(cfg.get("extra_keywords") or "")[2]:
-                from PySide6.QtWidgets import QMessageBox
-                from core.i18n import tr
-
                 self._tabs.set_current("resources", emit=True)
                 QMessageBox.warning(
                     self, tr("附加关键词"), tr("第 {n} 步的关键词参数无效，请检查各分量。", n=idx + 1)
@@ -181,9 +180,6 @@ class SubmissionMixin:
                 groups = effective(self.structure["symbols"], cfg.get("custom_basis"))
                 errors, _ = issues(basis, groups, version)
                 if errors:
-                    from PySide6.QtWidgets import QMessageBox
-                    from core.i18n import tr
-
                     if idx != self._active_job_idx:
                         self._active_job_idx = idx
                         self._rebuild_job_selector()

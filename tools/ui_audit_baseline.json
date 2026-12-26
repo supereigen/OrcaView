@@ -1,7 +1,7 @@
 {
  "app": {
   "hex_colors": 42,
-  "untranslated_cjk": 181
+  "untranslated_cjk": 173
  },
  "core": {
   "hex_colors": 1,
@@ -41,7 +41,7 @@
  },
  "modules/image_export": {
   "hex_colors": 0,
-  "untranslated_cjk": 14
+  "untranslated_cjk": 12
  },
  "modules/input_viewer": {
   "hex_colors": 0,
@@ -73,7 +73,7 @@
  },
  "modules/orbital_viewer": {
   "hex_colors": 63,
-  "untranslated_cjk": 46
+  "untranslated_cjk": 40
  },
  "modules/process_manager": {
   "hex_colors": 0,
@@ -89,7 +89,7 @@
  },
  "modules/structure_editor": {
   "hex_colors": 122,
-  "untranslated_cjk": 690
+  "untranslated_cjk": 688
  },
  "modules/structure_viewer": {
   "hex_colors": 16,

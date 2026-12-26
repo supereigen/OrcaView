@@ -135,6 +135,8 @@ class WorkspaceMixin:
             doc["holder"] = holder
             doc["canvas"] = canvas
             doc["colorbar"] = colorbar
+            from app.style_session import attach
+            attach(self,doc,canvas)
         # Spectral editors are constructed only for documents with spectra.
         bundle = doc.get("spectra_bundle")
         self._holder = doc["holder"]

@@ -78,6 +78,12 @@ class Atom:
     z: float
     center: object | None = None
 
+    def __post_init__(self):
+        # A deep-copied undo snapshot keeps this token. A newly constructed
+        # atom (including paste/merge) gets its own token. Never serialize it.
+        from core.display_style import key
+        self._display_uid = key()
+
     @property
     def position(self) -> tuple[float, float, float]:
         return (self.x, self.y, self.z)
@@ -700,6 +706,9 @@ class Structure:
     def set_element(self, index: int, symbol: str) -> None:
         """改元素（会改变后续键检测与配色）。"""
         self._check(index)
+        from core.display_style import key
+        if self.atoms[index].symbol != _norm_sym(symbol):
+            self.atoms[index]._display_uid = key()
         self.atoms[index].symbol = _norm_sym(symbol)
 
     def set_position(self, index: int, x: float, y: float, z: float) -> None:
