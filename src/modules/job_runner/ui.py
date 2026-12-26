@@ -21,7 +21,6 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut,
-    QSyntaxHighlighter, QTextCharFormat, QTextCursor,
 )
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
@@ -389,124 +388,7 @@ def _make_pill_switcher(
     return box, btns
 
 
-class _OrcaLogHighlighter(QSyntaxHighlighter):
-    """类 IDE 科研代码风格 ORCA 日志语法高亮（按可视块惰性着染，零卡顿）。
-
-    规则按优先级从低到高分层叠染：
-    数值/单位 → 属性键与表头 → 输入回显/块指令 → 算法与方法词 → 章节主标题 →
-    布尔收敛项 → 告警 → 收敛/正常结束里程碑 → 错误/虚频。
-    """
-
-    def __init__(self, document):
-        super().__init__(document)
-
-        def _fmt(
-            color: str,
-            *,
-            bold: bool = False,
-            italic: bool = False,
-            bg: str | None = None,
-        ) -> QTextCharFormat:
-            f = QTextCharFormat()
-            f.setForeground(QColor(color))
-            if bold:
-                f.setFontWeight(QFont.Weight.Bold)
-            if italic:
-                f.setFontItalic(True)
-            if bg:
-                f.setBackground(QColor(bg))
-            return f
-
-        self._rules: list[tuple[re.Pattern, QTextCharFormat]] = [
-            # 1. 浮点 / 科学计数法数值与常见物理单位（代码字面量青蓝）
-            (
-                re.compile(r"(?<![A-Za-z_])[-+]?\d+\.\d+(?:[eE][-+]?\d+)?(?![A-Za-z_])"),
-                _fmt(T.LOG_ENERGY),
-            ),
-            (
-                re.compile(
-                    r"\b\d+(?:\.\d+)?\s*(?:Eh|eV|kcal/mol|cm\*\*-1|nm|MB|GB|days?|hours?|minutes?|seconds?|sec|min|msec|%)\b"
-                ),
-                _fmt(T.LOG_VALUE),
-            ),
-            # 2. 收敛表字段 / 遥测属性键 / 模块计时条目
-            (
-                re.compile(
-                    r"\b(?:Energy change|RMS gradient|MAX gradient|RMS step|MAX step|"
-                    r"Current trust radius|New trust radius|Maximum memory used|"
-                    r"Expectation value of <S\*\*2>|Ideal value|Deviation|"
-                    r"Sum of individual times|SCF iterations|SCF Gradient evaluation|"
-                    r"Geometry relaxation|DFT grid generation|Startup calculation|"
-                    r"Number of atoms|Total Charge|Multiplicity)\b"
-                ),
-                _fmt(T.LOG_PROPERTY),
-            ),
-            # 3. 表格列名行（Iteration / Energy / Delta-E / Item / Tolerance）
-            (
-                re.compile(
-                    r"^\s*(?:Iteration\s+Energy|Item\s+value\s+Tolerance|Transition\s+Energy).*$"
-                ),
-                _fmt(T.TEXT_2, bold=True),
-            ),
-            # 4. 输入回显行号前缀与关键字 / %块指令
-            (re.compile(r"^\|\s*\d+>"), _fmt(T.TEXT_3)),
-            (re.compile(r"(?<=>\s)!\s*[^\r\n]+"), _fmt(T.ACCENT_HOVER, bold=True)),
-            (
-                re.compile(r"(?:%[a-zA-Z_][a-zA-Z0-9_]*|\*\s*(?:xyz|xyzfile|int|gzmt)\b|\bend\b)", re.I),
-                _fmt(T.LOG_SECTION, bold=True),
-            ),
-            # 5. 算法 / 理论方法标识词
-            (
-                re.compile(
-                    r"\b(?:D-I-I-S|S-O-S-C-F|T-R-A-H|K-D-I-I-S|DIIS|SOSCF|TRAH|"
-                    r"RIJCOSX|RI-JK|D3BJ|D4|CPCM|SMD|TD-DFT|LEANSCF|GRAD|PROP|STARTUP|GUESS)\b|"
-                    r"Turning on [A-Za-z0-9\-]+"
-                ),
-                _fmt(T.LOG_METHOD, bold=True),
-            ),
-            # 6. 分隔线与注释（弱化视觉噪音）
-            (re.compile(r"^\s*[\*\-=\.]{8,}.*$"), _fmt(T.TEXT_3)),
-            (re.compile(r"#[^\r\n]*$"), _fmt(T.TEXT_MUTED, italic=True)),
-            # 7. 主要章节与优化步标题
-            (
-                re.compile(
-                    r"GEOMETRY OPTIMIZATION CYCLE\s+\d+|FINAL SINGLE POINT ENERGY|"
-                    r"Geometry convergence|VIBRATIONAL FREQUENCIES|ABSORPTION SPECTRUM[^\r\n]*|"
-                    r"CARTESIAN COORDINATES[^\r\n]*|Timings for individual modules:|"
-                    r"TOTAL RUN TIME:|Program Version\s+[\d\.]+|STATE\s+\d+:",
-                    re.I,
-                ),
-                _fmt(T.ACCENT_PRESSED, bold=True),
-            ),
-            # 8. 布尔收敛状态（YES 统一翠绿，NO 统一正红）
-            (re.compile(r"\bYES\b"), _fmt(T.SUCCESS_HOVER, bold=True)),
-            (re.compile(r"\bNO\b"), _fmt(T.DANGER_TEXT, bold=True)),
-            # 9. 告警行
-            (re.compile(r"(?:WARNING|Warning:)[^\r\n]*"), _fmt(T.WARNING_TEXT, bold=True, bg=T.WARNING_SOFT)),
-            # 10. 收敛与正常结束里程碑
-            (
-                re.compile(
-                    r"HURRAY|THE OPTIMIZATION HAS CONVERGED|OPTIMIZATION HAS CONVERGED|"
-                    r"SCF CONVERGED AFTER\s+\d+\s+CYCLES|ORCA TERMINATED NORMALLY",
-                    re.I,
-                ),
-                _fmt(T.SUCCESS_HOVER, bold=True, bg=T.SUCCESS_SOFT),
-            ),
-            # 11. 错误 / 异常终止 / 虚频
-            (
-                re.compile(
-                    r"FATAL ERROR[^\r\n]*|error termination[^\r\n]*|SCF NOT CONVERGED|"
-                    r"ABORTING[^\r\n]*|did not converge|\*\*\*imaginary mode\*\*\*",
-                    re.I,
-                ),
-                _fmt(T.DANGER_TEXT, bold=True, bg=T.DANGER_SOFT),
-            ),
-        ]
-
-    def highlightBlock(self, text: str) -> None:
-        for pat, style in self._rules:
-            for m in pat.finditer(text):
-                self.setFormat(m.start(), m.end() - m.start(), style)
+from .log_format import OrcaLogHighlighter as _OrcaLogHighlighter
 
 
 class _PlotCard(QFrame):
@@ -677,10 +559,6 @@ class _PlotCard(QFrame):
 
 
 
-from modules.job_runner.log_view import (
-    _ALERT_LOG_RE,
-    _KEY_LOG_RE,
-)
 from modules.job_runner.result_sync import ResultSyncMixin
 from modules.job_runner.log_view import LogViewMixin
 
@@ -782,7 +660,7 @@ class JobRunnerWindow(
         self._log_rendered_mode = ""
         self._log_rendered_query = ""
         self._log_appended_chars = 0
-        self._footer_raw_text = tr("左键平移 · 滚轮缩放 · 右键框选放大 · 双击复位")
+        self._footer_raw_text = tr("左键平移 · 滚轮缩放 · 右拖框选 · 图外右击或双击复位")
 
         self._title_suffix = f"SSH · {remote.name}" if remote else p.name
         self.setWindowTitle(tr("ORCA 作业监控") + " — " + self._title_suffix)
@@ -1291,6 +1169,11 @@ class JobRunnerWindow(
             )
         )
 
+    def set_name_in_tabs(self,present):
+        self._lbl_job_name.setVisible(not present)
+        self._header_key=None
+        self._relayout_header()
+
     def _relayout_header(self) -> None:
         """三级顶栏自适应排版：1) 宽裕单行 → 2) 紧凑压缩单行 → 3) 状态与步骤胶囊折入文件名下方双行并加高顶栏。"""
         if not hasattr(self, "_hdr_frame"):
@@ -1332,7 +1215,7 @@ class JobRunnerWindow(
             )
 
         fm_name = self._lbl_job_name.fontMetrics()
-        full_name_w = int(fm_name.horizontalAdvance(self._full_job_name)) + 4
+        full_name_w = 0 if self._lbl_job_name.isHidden() else int(fm_name.horizontalAdvance(self._full_job_name)) + 4
         dot_w = self._status_dot.width()
         pill_w = int(self._lbl_status_pill.sizeHint().width())
         chip_vis = self._selected_opt_step is not None
@@ -1956,11 +1839,7 @@ class JobRunnerWindow(
         )
         bar.addWidget(flt_sw)
 
-        self._log_search = QLineEdit(head)
-        self._log_search.setObjectName("jmSearch")
-        self._log_search.setPlaceholderText(tr("检索 ORCA 输出内容…"))
-        self._log_search.textChanged.connect(lambda _t: self._refresh_log(force=True))
-        bar.addWidget(self._log_search, 1)
+        self._search_controls(head,bar)
 
         self._chk_autoscroll = QCheckBox(tr("自动滚动"), head)
         self._chk_autoscroll.setObjectName("jmCheck")
@@ -1971,7 +1850,8 @@ class JobRunnerWindow(
         btn_copy = QPushButton(tr("复制"), head)
         btn_copy.setObjectName("jmGhostBtn")
         btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(self._log_view.toPlainText()))
+        btn_copy.setToolTip(tr("复制选区，未选择时复制当前显示"))
+        btn_copy.clicked.connect(self._copy_log)
         bar.addWidget(btn_copy)
 
         btn_bot = QPushButton(tr("末尾"), head)
@@ -1993,6 +1873,9 @@ class JobRunnerWindow(
         self._log_view.setFont(_ui_font(8.6, mono=True))
         self._log_view.document().setMaximumBlockCount(4000)
         self._log_highlighter = _OrcaLogHighlighter(self._log_view.document())
+        self._log_view.verticalScrollBar().valueChanged.connect(self._log_scrolled)
+        self._chk_autoscroll.clicked.connect(lambda checked: self._scroll_log_bottom() if checked else None)
+        self._mark_match()
         v.addWidget(self._log_view, 1)
         return card
 
@@ -2226,7 +2109,7 @@ class JobRunnerWindow(
             return tr("实时日志")
         if self._active_tab == "freq" and not (self._last_snap or {}).get("freq", {}).get("iterations"):
             return tr("运行状态以输出文件为准")
-        gesture = tr("左键平移 · 滚轮缩放 · 右键框选放大 · 双击复位")
+        gesture = tr("左键平移 · 滚轮缩放 · 右拖框选 · 图外右击或双击复位")
         if self._active_tab == "opt":
             return tr("单击选步 · ←/→ 切步") + " · " + gesture
         if self._active_tab in ("irc", "scan", "neb"):
@@ -2367,14 +2250,8 @@ class JobRunnerWindow(
 
     def _set_log_mode(self, mode: str) -> None:
         self._log_mode = mode
+        self._log_debounce.stop()
         self._refresh_log(force=True)
-
-    def _scroll_log_bottom(self) -> None:
-        c = self._log_view.textCursor()
-        c.movePosition(QTextCursor.MoveOperation.End)
-        self._log_view.setTextCursor(c)
-        self._log_view.ensureCursorVisible()
-
 
     def _read_inp_route(self):
         if not os.path.isfile(self.inp_path):
@@ -2415,7 +2292,10 @@ class JobRunnerWindow(
 
     def _sync_buttons(self) -> None:
         running = self._is_running()
-        can_start = self.is_inp and (not running) and os.path.isfile(self.inp_path)
+        has_input=not self.remote and not self._scheduled and os.path.isfile(self.inp_path)
+        linked=not self.is_inp and self.output_path.lower().endswith(".out") and bool(getattr(self,"_request_launch",None))
+        can_start=has_input and (self.is_inp or linked) and not running
+        repeat=can_start and (self._ever_launched_local or os.path.isfile(self.output_path))
         mode = "running" if running else "idle"
         btn = self.btn_run_toggle
         if self._run_toggle_mode != mode:
@@ -2429,11 +2309,14 @@ class JobRunnerWindow(
             btn.setIcon(make_nav_icon("stop", COL_ROSE, 11))
             btn.setIconSize(QSize(11, 11))
         else:
-            btn.setText(tr("启动"))
+            btn.setText(tr("重新计算") if repeat else tr("启动"))
             btn.setEnabled(can_start)
             btn.setIcon(make_nav_icon("play", T.TEXT if can_start else T.TEXT_MUTED, 12))
             btn.setIconSize(QSize(12, 12))
-        btn.setToolTip(tr("点击启动按钮开始 ORCA 计算，或停止运行中的作业"))
+        btn.setVisible(bool(self.remote or running or can_start))
+        btn.setToolTip(tr("停止") if running else tr("备份后重跑") if repeat else tr("启动计算"))
+        if not self.remote and not self._scheduled:
+            self._lbl_status_pill.setToolTip("" if has_input else tr("未找到同名 INP 文件，仅查看输出。"))
 
         if self.remote:
             btn.setText(tr("继续监控") if self._remote_paused else tr("暂停监控"))
@@ -2790,6 +2673,13 @@ class JobRunnerWindow(
             run_in_background(read, on_done=ready)
 
     def _render_snapshot(self, new_data, snap):
+        clock=getattr(self,"_launch_clock",None)
+        if clock and self._monitor.offset>0:
+            import logging
+            start,phases=clock
+            phases["first_read"]=round((time.perf_counter()-start)*1000,2)
+            logging.getLogger(__name__).info("first output observed ms %.2f",phases["first_read"])
+            self._launch_clock=None
         if self._last_snap and any(self._last_snap.get(k)!=snap.get(k) for k in ("job","file_revision","start_line")):
             self._user_picked_tab = False
             self._auto_opened_out = self._2mkl_started = False

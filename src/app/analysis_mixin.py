@@ -284,6 +284,31 @@ class AnalysisMixin:
         if win is not None and isValid(win):
             win.close()
 
+    def _position_ir_window(self, window):
+        """Align the spectrum frame to the inside of the viewport, leaving the mode table usable."""
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QGuiApplication
+        from shiboken6 import isValid
+        if not isValid(self) or not isValid(window) or self._live_spectrum_window() is not window:
+            return
+        dock=getattr(self,"_v2_priority_dock",None)
+        bounds=self.frameGeometry()
+        edge=self.mapToGlobal(QPoint(self.width(),0)).x()
+        if dock is not None and isValid(dock) and dock.isVisible() and not dock.isFloating():
+            edge=dock.mapToGlobal(QPoint(0,0)).x()
+        point=QPoint(edge-1,bounds.center().y())
+        screen=QGuiApplication.screenAt(point) or self.screen()
+        avail=screen.availableGeometry()
+        right=max(avail.left(),min(avail.right()+1,edge))
+        extra=window.frameGeometry().size()-window.size()
+        width=min(window.width(),max(window.minimumWidth(),right-max(bounds.left(),avail.left())-extra.width()))
+        height=min(window.height(),min(bounds.height(),avail.height())-extra.height())
+        window.resize(width,max(320,height))
+        rect=window.frameGeometry()
+        left=max(avail.left(),right-rect.width())
+        top=max(avail.top(),min(bounds.center().y()-rect.height()//2,avail.bottom()-rect.height()+1))
+        window.move(left,top)
+
     def _open_spectrum(self, start: str | None = None, *, exact=False) -> None:
         from modules.spectrum_viewer import build_specs, open_window
         panel = getattr(self, "nmr_panel", None)
@@ -298,7 +323,10 @@ class AnalysisMixin:
                 from PySide6.QtCore import Qt
                 idx = win.combo.findData(start, role=Qt.UserRole+1)
                 if idx >= 0:
+                    switch_to_ir=start=="IR" and win.current_spec_name()!="IR"
                     win.combo.setCurrentIndex(idx)
+                    if switch_to_ir:
+                        self._position_ir_window(win)
                 self._sync_spectrum_to_mode()
             win.raise_()
             win.activateWindow()
@@ -314,6 +342,10 @@ class AnalysisMixin:
                     specs[key] = dict(spec)
         self._spectrum_source = self._meta
         self._spectrum_win = win = open_window(specs, parent=self, start=start)
+        if win.current_spec_name()=="IR":
+            from PySide6.QtCore import QTimer
+            self._position_ir_window(win)
+            QTimer.singleShot(0,win,lambda:self._position_ir_window(win))
         win.allow_nmr_partner = bool(self._meta.get("geometry") and self._meta.get("nmr"))
         win.nmrPartnerRequested.connect(lambda: self._choose_nmr_partner(win))
         def synced(name, updated, data=self._meta):

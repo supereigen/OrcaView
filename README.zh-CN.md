@@ -11,7 +11,7 @@
 **所算即所见**<br>
 <sub>面向 ORCA 2.0–7.0 的结果可视化、分子编辑与作业监控</sub>
 
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.7/ORCA-View-v1.1.7-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
 &nbsp;
 <a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-linux64-setup.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Linux-334155?style=for-the-badge&logo=linux&logoColor=white"></a>
 &nbsp;
@@ -56,7 +56,7 @@
 </table>
 
 > [!NOTE]
-> **[OrcaView v1.1.6](https://github.com/supereigen/OrcaView/releases/tag/v1.1.6)** 是最新的正式版（Windows、Linux 与 Android 全平台同步）。欢迎在 [Issues](https://github.com/supereigen/OrcaView/issues) 反馈问题或建议。
+> **[OrcaView v1.1.7](https://github.com/supereigen/OrcaView/releases/tag/v1.1.7)** 是最新的 Windows 正式版。Linux 和 Android 仍为 v1.1.6。欢迎在 [Issues](https://github.com/supereigen/OrcaView/issues) 反馈问题或建议。
 
 ## 功能
 
@@ -120,10 +120,10 @@
 
 | 平台 | 安装包 | 大小 | 安装方式 |
 | :-- | :-- | :-: | :-- |
-| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-win64-setup.exe) | 55.1 MiB | 安装向导，**推荐** |
-| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-win64-portable.zip) | 50.4 MiB | 免安装，解压即用 |
+| Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.7/ORCA-View-v1.1.7-win64-setup.exe) | 55.2 MiB | 安装向导，**推荐** |
+| Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.7/ORCA-View-v1.1.7-win64-portable.zip) | 50.4 MiB | 免安装，解压即用 |
 | Linux | [`linux64-setup.tar.gz`](https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-linux64-setup.tar.gz) | 69.9 MiB | x86_64，含三套原生加速库 |
-| Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-android.apk) | 11.4 MiB | Android 8.0+，离线查看、编辑与超算 SSH 监控（不含本地计算） |
+| Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-android.apk) | 11.3 MiB | Android 8.0+，离线查看、编辑与超算 SSH 监控（不含本地计算） |
 
 ```bash
 # Linux
@@ -131,7 +131,7 @@ tar -xzf ORCA-View-v1.1.6-linux64-setup.tar.gz
 cd ORCA-View-v1.1.6-linux64-setup && ./setup.sh
 ```
 
-> **Windows v1.1.6 · Linux v1.1.6 · Android v1.1.6**　其他版本见 [Releases](https://github.com/supereigen/OrcaView/releases)。
+> **Windows v1.1.7 · Linux v1.1.6 · Android v1.1.6**　其他版本见 [Releases](https://github.com/supereigen/OrcaView/releases)。
 
 <details>
 <summary>系统要求</summary>

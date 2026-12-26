@@ -58,10 +58,34 @@ class NmrSpectraTests(unittest.TestCase):
 
         self.addCleanup(i18n.set_language, i18n.get_language(), persist=False)
         i18n.set_language("en_US", persist=False)
+        self.assertEqual(a.table.horizontalHeaderItem(2).text(), "Shielding σ\nppm")
+        self.assertEqual(a.table.horizontalHeaderItem(3).text(), "Shift δ\nppm")
         self.assertNotRegex(win.plot.xlabel, r"[\u4e00-\u9fff]")
         for spec in win.specs.values():
             self.assertNotRegex(spec["xlabel"], r"[\u4e00-\u9fff]")
             self.assertNotRegex(spec["ylabel"], r"[\u4e00-\u9fff]")
+        app.processEvents()
+
+    def test_toggle_keeps_provenance_and_explicit_zero(self):
+        from core.nmr_reference import reference
+        app = QApplication.instance() or QApplication([])
+        data = dict(nmr=[dict(index=13,element="C",isotropic=43.908), dict(index=1,element="Xe",isotropic=7.)])
+        for file_value,custom,delta in ((None,None,"138.592"),(187.,None,"143.092"),(None,190.,"146.092"),(None,0.,"-43.908")):
+            panel=NmrPanel(dict(data,nmr_references={} if file_value is None else {"13C":file_value}))
+            self.addCleanup(panel.close)
+            panel.combo.setCurrentIndex(panel.combo.findData("C"))
+            if custom is not None:
+                panel.spin.setValue(custom)
+            for _ in range(2):
+                panel.use_ref.setChecked(False)
+                self.assertEqual(panel.table.item(0,3).text(),"—")
+                panel.combo.setCurrentIndex(panel.combo.findData("Xe"))
+                panel.use_ref.setChecked(True)
+                self.assertIsNone(reference(data["nmr"][1], panel.refs))
+                panel.combo.setCurrentIndex(panel.combo.findData("C"))
+                panel.use_ref.setChecked(True)
+                self.assertEqual(panel.table.item(0,3).text(),delta)
+                self.assertEqual("C" in panel.refs,custom is not None or file_value is not None)
         app.processEvents()
 
     def test_horizontal_f2_vertical_f1_and_signed_j_export(self):
@@ -114,18 +138,28 @@ class NmrInteractionTests(unittest.TestCase):
         self.assertAlmostEqual(p._px_to_x(hit.x()), 5.963)
         old = p._xmin
         end = (hit + QPointF(38,0)).toPoint()
-        QTest.mousePress(p, Qt.LeftButton, pos=hit.toPoint())
+        QTest.mousePress(p, Qt.MiddleButton, pos=hit.toPoint())
         QTest.mouseMove(p, end)
-        QTest.mouseRelease(p, Qt.LeftButton, pos=end)
+        QTest.mouseRelease(p, Qt.MiddleButton, pos=end)
         self.assertGreater(p._xmin, old)
         self.assertFalse(selected)
         old_width = p._xmax-p._xmin
         start = p._pr().center().toPoint()
-        QTest.mousePress(p, Qt.RightButton, pos=start)
+        QTest.mousePress(p, Qt.LeftButton, pos=start)
         QTest.mouseMove(p, end)
-        QTest.mouseRelease(p, Qt.RightButton, pos=(hit+QPointF(105,62)).toPoint())
+        QTest.mouseRelease(p, Qt.LeftButton, pos=(hit+QPointF(105,62)).toPoint())
         self.assertLess(p._xmax-p._xmin, old_width)
         self.assertFalse(selected)
+        from PySide6.QtWidgets import QMenu
+        QTest.mouseClick(p, Qt.RightButton, pos=start)
+        menu = p.findChild(QMenu, "plotMenu")
+        self.assertIsNotNone(menu)
+        menu.actions()[0].trigger()
+        menu.close()
+        self.assertEqual((p._xmin, p._xmax), (0., 11.))
+        p._nmr_wheel(hit, .7)
+        QTest.mouseClick(p, Qt.RightButton, pos=QPointF(2, 2).toPoint())
+        self.assertEqual((p._xmin, p._xmax), (0., 11.))
         QTest.mouseDClick(p, Qt.LeftButton, pos=start)
         self.app.processEvents()
         self.assertFalse(p._popout_windows)
@@ -135,7 +169,9 @@ class NmrInteractionTests(unittest.TestCase):
         self.assertAlmostEqual(p._xmax-p._xmin, 14.3)
         for _ in range(100):
             p._nmr_wheel(hit, .65)
-        self.assertAlmostEqual(p._xmax-p._xmin, .0125)
+        self.assertLess(p._xmax-p._xmin,1.e-10)
+        self.assertGreater(p._xmax,p._xmin)
+        self.assertFalse(p.grab().isNull())
         before = (p._xmin, p._xmax, p._ymin, p._ymax)
         p.set_range(1.,1.,0.,1.)
         p.set_range(float("nan"),1.,0.,1.)

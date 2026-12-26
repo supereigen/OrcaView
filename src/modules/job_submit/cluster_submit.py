@@ -154,6 +154,9 @@ class TargetMixin:
                 error = tr("SSH 未配置完整。") + str(exc)
         elif not warn:
             from shiboken6 import isValid
+            from core.orca_scheduler import discovery_key
+            def probe():
+                return discovery_key(),find_orca_exe()
             serial=self._probe_serial=getattr(self,"_probe_serial",0)+1
             self.target_note.setStyleSheet(f"color:{T.TEXT_2};")
             self.target_note.setText(tr("正在检查本机 ORCA…"))
@@ -161,15 +164,30 @@ class TargetMixin:
             def ready(result,err):
                 if not isValid(self) or serial!=self._probe_serial or self.uses_ssh:
                     return
+                self._local_config, result=result if result and not err else (None,None)
                 self._local_program=result or ""
                 self.target_note.setStyleSheet(f"color:{T.DANGER};")
                 self.target_note.setText("" if result else tr("未找到本机 ORCA，请在计算设置中指定程序位置。"))
                 self.target_note.setVisible(not result)
-            run_in_background(find_orca_exe,on_done=ready)
+            run_in_background(probe,on_done=ready)
             return False
-        elif not (self._launch_progress.run(find_orca_exe) if getattr(self,"_launch_progress",None)
-                  else find_orca_exe()):
-            error = tr("未找到本机 ORCA，请在计算设置中指定程序位置。")
+        else:
+            progress=getattr(self,"_launch_progress",None)
+            if progress:
+                from core.orca_scheduler import discovery_key
+                cached=getattr(self,"_local_program","")
+                config=getattr(self,"_local_config",None)
+                def locate():
+                    key=discovery_key()
+                    if key==config and cached and Path(cached).is_file():
+                        return key,cached
+                    return key,find_orca_exe()
+                progress.program=progress.run(locate,phase="locate")
+                program=progress.program[1]
+            else:
+                program=find_orca_exe()
+            if not program:
+                error=tr("未找到本机 ORCA，请在计算设置中指定程序位置。")
         detail = f"{cluster.kind} · {cluster.profile.host} · {cluster.workdir}" if self.uses_ssh else ""
         self.target_note.setStyleSheet(f"color: {T.DANGER if error else T.TEXT_2};")
         self.target_note.setText(error or detail)

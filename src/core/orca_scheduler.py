@@ -121,6 +121,13 @@ def apply_resource_override(inp_text: str, nprocs: int, maxcore_mb: int) -> str:
                    else part for i, part in enumerate(parts))
 
 
+def discovery_key():
+    """All user-controlled discovery inputs, used only within one submission."""
+    return tuple(settings.get(k,"") for k in ("orca_dir","orca_exe","orca_path","orca_version")) + tuple(
+        os.environ.get(k,"") for k in ("ORCA_PATH","ORCA_DIR","ORCA_HOME","PATH")
+    )
+
+
 def find_orca_exe() -> str | None:
     from core import orca_discovery
 

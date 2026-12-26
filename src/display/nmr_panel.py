@@ -57,6 +57,9 @@ class NmrPanel(QWidget):
         super().__init__()
         self.data = data
         self.refs = {normalize(k): v for k,v in (data.get("nmr_references") or {}).items()}
+        self._file_refs = {k:v for k,v in self.refs.items() if v is not None}
+        self._custom_refs = {}
+        self._pending_ref = None
         self.rows = data.get("nmr") or []
         self.pairs = data.get("nmr_2d") or []
         self.types = {nucleus(row): row for row in self.rows}
@@ -88,7 +91,8 @@ class NmrPanel(QWidget):
         self.use_ref = QCheckBox("σ ref")
         self.use_ref.setToolTip(tr("内置参考屏蔽为近似值。取消勾选时显示屏蔽 σ。"))
         self.spin = QDoubleSpinBox()
-        self.spin.setRange(-100000.0, 100000.0)
+        self.spin.setRange(-100000.001, 100000.0)
+        self.spin.setSpecialValueText("—")
         self.spin.setDecimals(3)
         self.spin.setSingleStep(0.5)
         self.spin.setButtonSymbols(QDoubleSpinBox.NoButtons)
@@ -114,6 +118,9 @@ class NmrPanel(QWidget):
         box.addWidget(self.note)
         self.pages = QStackedWidget()
         self.table = _table(4)
+        self.table.setStyleSheet(
+            "QTableView::item {padding:4px 2px;} QHeaderView::section {padding:4px 3px;}"
+        )
         self.j_table = _table(3)
         self.pages.addWidget(self.table)
         self.pages.addWidget(self.j_table)
@@ -132,7 +139,7 @@ class NmrPanel(QWidget):
         )
         self.mode.currentIndexChanged.connect(self.refresh)
         self.combo.currentIndexChanged.connect(self._switch)
-        self.use_ref.toggled.connect(self._change_reference)
+        self.use_ref.toggled.connect(self._toggle_reference)
         self.spin.valueChanged.connect(self._change_reference)
         self.chk.toggled.connect(lambda *_: self.labelsChanged.emit())
         self.table.cellClicked.connect(
@@ -144,31 +151,88 @@ class NmrPanel(QWidget):
         self.on_language_changed()
 
     def on_language_changed(self):
-        self.table.setHorizontalHeaderLabels([tr("原子"), tr("核种"), "σ / ppm", "δ / ppm"])
+        self._headers()
         self.j_table.setHorizontalHeaderLabels([tr("核 A"), tr("核 B"), "J / Hz"])
         self.j_table.invalidate()
         self.refresh()
 
+    def _headers(self):
+        from core.i18n import get_language
+        from PySide6.QtGui import QFont, QFontMetrics
+
+        labels = ["Atom" if get_language() == "en_US" else tr("原子"), tr("核种"),
+                  tr("屏蔽 σ / ppm"), tr("位移 δ / ppm")]
+        header = self.table.horizontalHeader()
+        # Use the actual header style. The viewport width may still belong to
+        # the previous layout when a previously hidden dock receives a resize.
+        font = header.font()
+        font.setPointSizeF(T.FONT_CAPTION)
+        font.setWeight(QFont.DemiBold)
+        fm = QFontMetrics(font)
+        header.setMinimumSectionSize(48)
+        header.setResizeContentsPrecision(32)
+        for col in (0, 1):
+            header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        header.setFixedHeight(2 * fm.lineSpacing() + 16)
+        headings = [s.replace(" / ", "\n") for s in labels]
+        self.table.setHorizontalHeaderLabels(headings)
+        for i, text in enumerate(labels):
+            self.table.horizontalHeaderItem(i).setToolTip(text)
+
+    def _source(self,key):
+        if reference(self.types[key],self.refs) is None:
+            return tr("仅屏蔽")
+        if key in self._custom_refs:
+            return tr("自定义参考")
+        return tr("文件参考") if key in self._file_refs else tr("内置近似参考")
+
     def _switch(self, *_):
-        key = self.combo.currentData()
-        ref = reference(self.types[key], self.refs) if key in self.types else None
+        key=self.combo.currentData()
+        current=key in self.types
+        if key!=self._pending_ref:
+            self._pending_ref=None
+        ref=reference(self.types[key],self.refs) if current else None
+        editing=current and self._pending_ref==key
         with QSignalBlocker(self.use_ref), QSignalBlocker(self.spin):
-            self.use_ref.setEnabled(key in self.types)
-            self.use_ref.setChecked(ref is not None)
-            self.spin.setSuffix(" ppm" if ref is not None else "")
-            self.spin.setValue(ref or 0.0)
-            self.spin.setEnabled(ref is not None)
-            if ref is None:
-                self.spin.clear()
+            self.use_ref.setEnabled(current)
+            self.use_ref.setChecked(ref is not None or editing)
+            self.spin.setEnabled(ref is not None or editing)
+            self.spin.setValue(self.spin.minimum() if ref is None else float(ref))
         self.refresh()
         if self.chk.isChecked():
             self.labelsChanged.emit()
 
-    def _change_reference(self, *_):
-        key = self.combo.currentData()
+    def _toggle_reference(self,enabled):
+        key=self.combo.currentData()
         if key not in self.types:
             return
-        self.refs[key] = float(self.spin.value()) if self.use_ref.isChecked() else None
+        self._pending_ref=None
+        if not enabled:
+            self.refs[key]=None
+        elif key in self._custom_refs:
+            self.refs[key]=self._custom_refs[key]
+        elif key in self._file_refs:
+            self.refs[key]=self._file_refs[key]
+        else:
+            # Absence of an override preserves the approximate preset provenance.
+            self.refs.pop(key,None)
+            if reference(self.types[key],self.refs) is None:
+                self._pending_ref=key
+        self._switch()
+        if self._pending_ref:
+            self.spin.setFocus()
+            self.spin.selectAll()
+        self.referenceEdited.emit()
+
+    def _change_reference(self, number):
+        key=self.combo.currentData()
+        if key not in self.types or not self.use_ref.isChecked():
+            return
+        if number==self.spin.minimum():
+            self._switch()
+            return
+        self._pending_ref=None
+        self.refs[key]=self._custom_refs[key]=float(number)
         self._switch()
         self.referenceEdited.emit()
 
@@ -230,14 +294,19 @@ class NmrPanel(QWidget):
         note = tr("已读取 1 个核。") if len(rows) == 1 else tr("已读取 {n} 个核。", n=len(rows))
         if status.get("partial_shield"):
             note += tr(" 屏蔽表不完整。")
-        if key == "ALL":
-            note += tr(" 选择核素可调整参考屏蔽。")
+        if key=="ALL":
+            sources = {}
+            for k in sorted(self.types):
+                sources.setdefault(self._source(k), []).append(display(k))
+            note += "  " + " · ".join(f"{', '.join(keys)} {source}" for source, keys in sources.items())
+        elif self._pending_ref==key:
+            note+="  "+tr("请输入参考屏蔽值，当前仍显示 σ。")
         elif not self.use_ref.isChecked():
-            note += tr(" 未设参考值，显示屏蔽 σ。")
+            note+=tr(" 未设参考值，显示屏蔽 σ。")
         else:
-            note += tr(" 自定义参考值。") if key in self.refs else tr(" 使用近似参考值。")
-            note += "  δ\u00a0=\u00a0σref\u00a0−\u00a0σ"
+            note+="  "+self._source(key)+"  δ = σref − σ"
         self.note.setText(note)
+        self.use_ref.setToolTip(tr("取消勾选只暂停换算，保留该核种的参考值。"))
         bounds = {}
         for r in rows:
             k = nucleus(r)
@@ -258,6 +327,11 @@ class NmrPanel(QWidget):
                 [str(r["index"] + 1), display(k), fmt(r["isotropic"]), fmt(x) if symbol == "δ" else "—"]
             )
             cells[0].setData(Qt.UserRole, r["index"])
+            if str(self.data.get("program", "ORCA")).upper().startswith("ORCA"):
+                cells[0].setToolTip(tr("原子序号 {n}，对应 ORCA 输出编号 {idx}",
+                                        n=r["index"]+1,idx=r["index"]))
+            cells[1].setToolTip(tr("核种")+" · "+display(k))
+            cells[3].setToolTip(self._source(k) + (f" · σref = {reference(r,self.refs):g} ppm" if symbol=="δ" else ""))
             if symbol == "δ" and (paint := shift_colors(x, *bounds[k], enabled=colors)):
                 cells[3].setBackground(QColor(*paint[0]))
                 cells[3].setForeground(QColor(*paint[1]))

@@ -7,7 +7,7 @@ import re
 from core.i18n import tr
 from .builder import build_geometry, build_multi_job_input, possible_spin, split_post_geometry_blocks
 from .data import method_is_composite
-from .memory import save_file_job_memory
+from .memory import save_job_memories
 from .templates import render_raw_template, strip_geometry_from_inp
 from modules.job_submit.form_rules import _GEOM_PLACEHOLDER_RE
 
@@ -223,13 +223,15 @@ class SubmissionMixin:
                 targets.append(p)
         store = self._memory_store_path
 
+        identity=(tuple(targets),state)
+        if getattr(self,"_persisted_memory",None)==identity:
+            return state
         def persist():
-            for p in dict.fromkeys(targets):
-                save_file_job_memory(p, state, store_path=store)
-
-        progress = getattr(self, "_launch_progress", None)
+            save_job_memories(targets,state,store_path=store)
+        progress=getattr(self,"_launch_progress",None)
         if progress:
-            progress.run(persist)
+            progress.run(persist,phase="settings",cancellable=False)
         else:
             persist()
+        self._persisted_memory=identity
         return state

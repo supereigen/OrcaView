@@ -64,9 +64,40 @@ class MonitoringMixin:
             on_select_step=self._select_step_from_job_monitor,
         )
 
-    def _register_monitor(self, win, *, activate=True):
+    def _register_monitor(self, win, *, activate=True, destination=None):
         self._track_child_window(win, delete_on_close=False)
-        return self._monitors().add(win, activate=activate)
+        return self._monitors().add(win, activate=activate, destination=destination)
+
+    def _handoff_submitted(self,dlg):
+        """Ask for activation once, after the input wizard has released modality."""
+        from PySide6.QtWidgets import QApplication
+        from PySide6.QtCore import QTimer,Qt
+        from shiboken6 import isValid
+
+        pending=getattr(dlg,"_pending_monitor",None)
+        if not pending:
+            return
+        dlg._pending_monitor=None
+        uid,owner,epoch,started,times,foreground=pending
+        hub=self._monitor_hub
+        def reveal():
+            if (not isValid(self) or self._monitor_hub is not hub or hub._closed or
+                hub.interactions!=epoch or uid not in hub.items or not isValid(owner) or
+                hub.items[uid].home is not owner or owner._retiring or
+                QApplication.activeModalWidget() is not None):
+                return
+            active=QApplication.activeWindow()
+            if active and active is not self and active is not owner and active is not dlg:
+                return
+            if not foreground or QApplication.applicationState()!=Qt.ApplicationActive:
+                QApplication.alert(self)
+                return
+            hub.activate(uid)
+            import logging,time
+            times["interactive"]=round((time.perf_counter()-started)*1000,2)
+            logging.getLogger(__name__).info("monitor interaction ms %.2f",times["interactive"])
+        QTimer.singleShot(0,self,reveal)
+
 
     def _monitor_dialog_parent(self):
         host = getattr(self._monitor_hub, "_destination", None)
@@ -349,50 +380,97 @@ class MonitoringMixin:
             ):
                 self.lbl_status.setText(tr("已取消提交计算：未指定 ORCA 安装目录"))
                 return
-        win = self._create_monitor(path, scheduled=scheduled)
-        win._request_launch = self._choose_local_action
+        process=None
+        deferred=False
+        if require_start and progress:
+            from core.job_files import reserve
+            from modules.job_runner import runner
 
-        def handle_wave():
-            from app.wave_tasks import start
-
-            if win.wave_result:
-                request, result = win.wave_result
-                if result.ok:
-                    self.open_file(result.path)
+            def launch():
+                progress.check()
+                with reserve(path,overwrite):
+                    progress.mark("archive_ready")
+                    progress.check()
+                    return runner.launch(path,ticket=progress)
+            process=progress.run(launch,phase="reserve_and_launch")
+            progress.started=True
+            deferred=getattr(progress,"defer_monitor",False)
+        win=None
+        try:
+            if process is not None:
+                progress.stage(87,tr("正在打开计算监控…"))
+            if running and not scheduled and not path.lower().endswith(".inp"):
+                path=str(Path(path).with_suffix(".inp"))
+            win=self._create_monitor(path,scheduled=scheduled)
+            win._request_launch=self._choose_local_action
+            def handle_wave():
+                from app.wave_tasks import start
+                if win.wave_result:
+                    request,result=win.wave_result
+                    if result.ok:
+                        self.open_file(result.path)
+                    else:
+                        start(self,request,error=result)
+            win.wave_button.clicked.connect(handle_wave)
+            if running:
+                win._proc,win._started_at=running
+                win._ever_launched_local=True
+            elif require_start:
+                if process is not None:
+                    win._launch_clock=(progress.start,progress.times)
+                    win.start_orca(raise_error=True,process=process)
                 else:
-                    start(self, request, error=result)
-
-        win.wave_button.clicked.connect(handle_wave)
-        if running:
-            win._proc, win._started_at = running
-            win._ever_launched_local = True
-        elif require_start:
-            try:
-                from core.job_files import reserve
-
-                if progress:
-                    from modules.job_runner import runner
-
-                    def launch():
-                        with reserve(path, overwrite):
-                            return runner.launch(path)
-
-                    proc = progress.run(launch)
-                    win.start_orca(raise_error=True, process=proc)
-                    progress.stage(87, tr("正在打开计算监控…"))
-                else:
-                    with reserve(path, overwrite):
+                    from core.job_files import reserve
+                    with reserve(path,overwrite):
                         win.start_orca(raise_error=True)
                         if win._proc is None:
                             raise OSError(tr("同名任务正在排队或运行，请等待结束或另存文件。"))
-            except (OSError, ValueError):
-                win.close()
-                win.deleteLater()
+            win._sync_buttons()
+            destination=getattr(existing,"home",None)
+            entry=self._register_monitor(win,activate=activate and not deferred,destination=destination)
+            if existing:
+                hub.close_task(existing.uid)
+            if deferred:
+                from PySide6.QtWidgets import QApplication
+                from PySide6.QtCore import Qt
+                hub._refresh_names()
+                progress.dialog._pending_monitor=(entry.uid,entry.home,hub.interactions,
+                    progress.start,progress.times,QApplication.applicationState()==Qt.ApplicationActive)
+            if progress:
+                progress.mark("registered")
+        except Exception:
+            import logging
+            import time
+            from PySide6.QtWidgets import QMessageBox
+            from shiboken6 import isValid
+
+            if process is not None:
+                # A failed view must never make the live task look safe to resubmit.
+                hub.remember_launch(output, process, time.monotonic())
+                progress.dialog._monitor_failed = True
+                progress.dialog._pending_monitor = None
+                logging.getLogger(__name__).exception("ORCA started, monitor unavailable")
+            if win is not None and isValid(win):
+                try:
+                    win.close()
+                    if isValid(win):
+                        win.deleteLater()
+                except RuntimeError:
+                    logging.getLogger(__name__).exception("Could not release monitor")
+            if process is None:
                 raise
-        if existing:
-            hub.close_task(existing.uid)
-        self._register_monitor(win, activate=activate)
-        self._announce_monitor(os.path.basename(path))
+            if existing and existing.uid in hub.items:
+                # An old page still points at the archived output. Reopen via running_launch.
+                hub.close_task(existing.uid)
+            progress.pause()
+            msg=tr("计算已启动，监控窗口打开失败。请通过计算监控打开对应的 OUT 文件。")
+            self.lbl_status.setText(msg)
+            QMessageBox.warning(progress.dialog,tr("计算监控"),msg)
+            return None
+        if require_start:
+            self.lbl_status.setText(tr("计算已启动 · {name}",name=os.path.basename(path)))
+        else:
+            self._announce_monitor(os.path.basename(path))
         return win
 
     def _run_generated_job(self, path, *, overwrite=None, progress=None):

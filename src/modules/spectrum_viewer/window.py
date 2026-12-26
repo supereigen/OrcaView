@@ -16,7 +16,7 @@ import re
 
 import numpy as np
 
-from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal, QSignalBlocker
 from PySide6.QtGui import (QColor, QFontMetrics, QPainter, QPainterPath,
                            QPen)
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog,
@@ -33,7 +33,7 @@ from .nmr_controls import NmrControls
 from . import nmr_lines
 from .optical_controls import LineControls
 from . import peak_labels, optical, sampled
-from modules.spectrum_viewer import ALL_SPECTRUM_TYPES, SPEC_HINTS
+from modules.spectrum_viewer import ALL_SPECTRUM_TYPES
 from modules.spectrum_viewer.plot import autoscale, broaden, to_transmittance
 
 TXT = T.TEXT
@@ -50,11 +50,29 @@ def _nice_step(span: float, target: int = 5) -> float:
     if span <= 0:
         return 1.0
     raw = span / max(1, target)
+    if raw<1.e-300:
+        return span
     mag = 10.0 ** math.floor(math.log10(raw))
     for m in (1, 2, 2.5, 5, 10):
         if raw <= m * mag:
             return m * mag
     return 10 * mag
+
+
+def _ticks(lo,hi,step):
+    """Bound the tick count even where repeated float additions would stop advancing."""
+    if not math.isfinite(step) or step<=0 or hi<=lo:
+        return
+    step=max(step,math.ulp(lo),math.ulp(hi))
+    start=math.ceil(lo/step)
+    prev=None
+    for offset in range(1002):
+        value=(start+offset)*step
+        if value>math.nextafter(hi,math.inf):
+            break
+        if value!=prev:
+            yield value
+        prev=value
 
 
 class SpectrumPlot(NmrPlot, QWidget):
@@ -389,6 +407,7 @@ class SpectrumPlot(NmrPlot, QWidget):
 
     def _push_view(self):
         self._views.append((self._xmin, self._xmax, self._ymin, self._ymax))
+        del self._views[:-100]
 
     def zoom_out(self):
         if self._views:
@@ -521,8 +540,7 @@ class SpectrumPlot(NmrPlot, QWidget):
 
         # y 轴网格与刻度
         ystep = self._step_for(self._ymax - self._ymin, self.tick_count_y, self.tick_interval_y)
-        y = math.ceil(self._ymin / ystep) * ystep
-        while y <= self._ymax + 1e-9:
+        for y in _ticks(self._ymin,self._ymax,ystep):
             py = self._y_to_px(y)
             if r.top() - 1 <= py <= r.bottom() + 1:
                 if self.show_grid_y:
@@ -548,17 +566,19 @@ class SpectrumPlot(NmrPlot, QWidget):
                             p.drawLine(QPointF(r.left() - mlen, mpy), QPointF(r.left(), mpy))
                         if self.tick_direction in ("in", "both"):
                             p.drawLine(QPointF(r.left(), mpy), QPointF(r.left() + mlen, mpy))
-            y += ystep
 
         xstep = self._step_for(self._xmax - self._xmin, self.tick_count_x, self.tick_interval_x)
         xfmt = self.x_label_fmt
         if self._nmr and xfmt == "%.4g":
-            precision = max(0, min(9, math.ceil(-math.log10(xstep))))
-            if round(xstep, precision) != xstep and precision < 9:
+            precision = max(0, min(16, math.ceil(-math.log10(xstep))))
+            if round(xstep, precision) != xstep and precision < 16:
                 precision += 1
             xfmt = f"%.{precision}f"
-        x = math.ceil(self._xmin / xstep) * xstep
-        while x <= self._xmax + 1e-9:
+            max_chars = max(len(xfmt%self._xmin), len(xfmt%self._xmax))
+            step_min=(self._xmax-self._xmin)*max(60,9*max_chars)/max(1,r.width())
+            if xstep<step_min:
+                xstep=_nice_step(self._xmax-self._xmin,max(1,int(r.width()/(9*max_chars))))
+        for x in _ticks(self._xmin,self._xmax,xstep):
             px = self._x_to_px(x)
             if r.left() - 1 <= px <= r.right() + 1:
                 if self.show_grid_x:
@@ -570,7 +590,8 @@ class SpectrumPlot(NmrPlot, QWidget):
                 if self.tick_direction in ("in", "both"):
                     p.drawLine(QPointF(px, r.bottom() - self.tick_length), QPointF(px, r.bottom()))
                 p.setPen(QColor(DIM))
-                p.drawText(QRectF(px - 30, r.bottom() + 6, 60, 16),
+                lw=max(60.,p.fontMetrics().horizontalAdvance(self._fmt_val(x,xfmt))+5.)
+                p.drawText(QRectF(min(max(px-lw*.5,0.),self.width()-lw), r.bottom() + 6, lw, 16),
                            Qt.AlignHCenter | Qt.AlignTop, self._fmt_val(x, xfmt))
             if self.show_minor_ticks:
                 mx = x + 0.5 * xstep
@@ -583,7 +604,6 @@ class SpectrumPlot(NmrPlot, QWidget):
                             p.drawLine(QPointF(mpx, r.bottom()), QPointF(mpx, r.bottom() + mlen))
                         if self.tick_direction in ("in", "both"):
                             p.drawLine(QPointF(mpx, r.bottom() - mlen), QPointF(mpx, r.bottom()))
-            x += xstep
 
         # 轴框 + 裁剪绘图区域
         p.setPen(QPen(QColor(BORDER_STRONG), self.axis_width))
@@ -838,7 +858,8 @@ class SpectrumPlot(NmrPlot, QWidget):
             self._drag = "pan"
             self._press = pos
         elif e.button() == Qt.RightButton:
-            self.zoom_out()
+            from display.plot_menu import reset_at
+            reset_at(self,pos,self._pr(),self._reset_axes,self.zoom_out if self._views else None)
 
     def mouseMoveEvent(self, e):
         if self._nmr and self._press is not None:
@@ -1083,20 +1104,22 @@ class NMR2DPlot(QWidget):
                     else:
                         self._ymin,self._ymax=min(1.,lo_y),max(11.,hi_y)
 
+        self._default_extent=(self._xmin,self._xmax,self._ymin,self._ymax)
+
     def _pr(self) -> QRectF:
         return QRectF(68, 22, max(60.0, self.width() - 94), max(60.0, self.height() - 68))
 
     def _x_to_px(self, x: float) -> float:
         r = self._pr()
         if self.invert_axes:
-            return r.right() - (x - self._xmin) / max(1e-9, self._xmax - self._xmin) * r.width()
-        return r.left() + (x - self._xmin) / max(1e-9, self._xmax - self._xmin) * r.width()
+            return r.right() - (x - self._xmin) / (self._xmax - self._xmin) * r.width()
+        return r.left() + (x - self._xmin) / (self._xmax - self._xmin) * r.width()
 
     def _y_to_px(self, y: float) -> float:
         r = self._pr()
         if self.invert_axes:
-            return r.bottom() - (y - self._ymin) / max(1e-9, self._ymax - self._ymin) * r.height()
-        return r.top() + (y - self._ymin) / max(1e-9, self._ymax - self._ymin) * r.height()
+            return r.bottom() - (y - self._ymin) / (self._ymax - self._ymin) * r.height()
+        return r.top() + (y - self._ymin) / (self._ymax - self._ymin) * r.height()
 
     def _px_to_x(self, px: float) -> float:
         r = self._pr()
@@ -1119,26 +1142,22 @@ class NMR2DPlot(QWidget):
 
         # 网格与刻度
         xs = _nice_step(self._xmax - self._xmin, 6)
-        x = math.ceil(self._xmin / xs) * xs
-        while x <= self._xmax + 1e-9:
+        for x in _ticks(self._xmin,self._xmax,xs):
             px = self._x_to_px(x)
             if r.left() <= px <= r.right():
                 p.setPen(QPen(QColor(GRID), 1))
                 p.drawLine(QPointF(px, r.top()), QPointF(px, r.bottom()))
                 p.setPen(QColor(DIM))
                 p.drawText(QRectF(px - 26, r.bottom() + 4, 52, 16), Qt.AlignHCenter | Qt.AlignTop, f"{x:.1f}")
-            x += xs
 
         ys = _nice_step(self._ymax - self._ymin, 6)
-        y = math.ceil(self._ymin / ys) * ys
-        while y <= self._ymax + 1e-9:
+        for y in _ticks(self._ymin,self._ymax,ys):
             py = self._y_to_px(y)
             if r.top() <= py <= r.bottom():
                 p.setPen(QPen(QColor(GRID), 1))
                 p.drawLine(QPointF(r.left(), py), QPointF(r.right(), py))
                 p.setPen(QColor(DIM))
                 p.drawText(QRectF(0, py - 8, r.left() - 8, 16), Qt.AlignRight | Qt.AlignVCenter, f"{y:.1f}")
-            y += ys
 
         p.setPen(QPen(QColor(BORDER_STRONG), 1.2))
         p.drawRect(r)
@@ -1191,14 +1210,43 @@ class NMR2DPlot(QWidget):
         self.render_to_painter(p, QRectF(self.rect()))
         p.end()
 
+    def _reset_axes(self):
+        self._press=self._rect=self._hover=None
+        self._views.clear()
+        self._reset_view()
+        self.update()
+
+    def _previous(self):
+        if self._views:
+            self._xmin,self._xmax,self._ymin,self._ymax=self._views.pop()
+            self.update()
+
+    def mouseDoubleClickEvent(self,e):
+        if e.button()==Qt.LeftButton:
+            self._reset_axes()
+
+    def wheelEvent(self,e):
+        if not self._pr().contains(e.position()) or not e.angleDelta().y():
+            e.ignore()
+            return
+        factor=.85 if e.angleDelta().y()>0 else 1/.85
+        if not hasattr(self,"_default_extent"):
+            return
+        for attr,anchor,bounds in (("x",self._px_to_x(e.position().x()),self._default_extent[:2]),
+                                   ("y",self._px_to_y(e.position().y()),self._default_extent[2:])):
+            lo,hi=getattr(self,"_"+attr+"min"),getattr(self,"_"+attr+"max")
+            a,b=nmr_lines.clamp(anchor+(lo-anchor)*factor,anchor+(hi-anchor)*factor,nmr_lines.bounds(bounds,[],0))
+            if b-a>=math.ulp(anchor)*4:
+                setattr(self,"_"+attr+"min",a)
+                setattr(self,"_"+attr+"max",b)
+        self.update()
+        e.accept()
+
     def mousePressEvent(self, e):
         if e.button() == Qt.RightButton:
-            if self._views:
-                self._xmin, self._xmax, self._ymin, self._ymax = self._views.pop()
-            else:
-                self._reset_view()
-            self.update()
-        elif e.button() == Qt.LeftButton:
+            from display.plot_menu import reset_at
+            reset_at(self,e.position(),self._pr(),self._reset_axes,self._previous if self._views else None)
+        elif e.button()==Qt.LeftButton and self._pr().contains(e.position()):
             self._press = e.position()
 
     def mouseMoveEvent(self, e):
@@ -1219,13 +1267,16 @@ class NMR2DPlot(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, e):
-        if self._rect is not None:
-            self._rect = self._rect.intersected(self._pr())
-        if e.button() == Qt.LeftButton and self._rect is not None and self._rect.width() > 8 and self._rect.height() > 8 and min(self._xmax-self._xmin,self._ymax-self._ymin)>1.e-6:
+        if self._press is not None:
+            self._rect=QRectF(self._press,e.position()).normalized().intersected(self._pr())
+        if e.button() == Qt.LeftButton and self._rect is not None and self._rect.width() > 8 and self._rect.height() > 8 :
             self._views.append((self._xmin, self._xmax, self._ymin, self._ymax))
             x1, x2 = sorted((self._px_to_x(self._rect.left()), self._px_to_x(self._rect.right())))
             y1, y2 = sorted((self._px_to_y(self._rect.bottom()), self._px_to_y(self._rect.top())))
-            self._xmin, self._xmax, self._ymin, self._ymax = x1, x2, y1, y2
+            if x2>x1 and y2>y1:
+                self._xmin, self._xmax, self._ymin, self._ymax = x1, x2, y1, y2
+            else:
+                self._views.pop()
         self._press = None
         self._rect = None
         self.update()
@@ -1289,7 +1340,7 @@ class SpectrumWindow(NmrControls, sampled.SampleControls, LineControls, QMainWin
         self.combo = QComboBox()
         self.combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.combo.setMinimumWidth(128)
-        # 全部谱种按固定顺序列出：有数据的可选，未计算的置灰并在悬停提示中给出所需关键词
+        # A missing item is actionable only on an explicit user activation.
         model = self.combo.model()
         for name in ALL_SPECTRUM_TYPES:
             available = name in self.specs
@@ -1300,8 +1351,7 @@ class SpectrumWindow(NmrControls, sampled.SampleControls, LineControls, QMainWin
             self.combo.setItemData(row, available, Qt.UserRole + 2)
             if not available:
                 item = model.item(row)
-                item.setFlags(item.flags() & ~Qt.ItemIsEnabled & ~Qt.ItemIsSelectable)
-                item.setToolTip(tr(SPEC_HINTS.get(name, "当前文件未包含该光谱数据")))
+                item.setToolTip(tr("本次计算无相关数据"))
                 self.combo.setItemData(row, QColor(FAINT), Qt.ForegroundRole)
             else:
                 count = len(self.specs[name].get("peaks") or [])
@@ -1314,27 +1364,8 @@ class SpectrumWindow(NmrControls, sampled.SampleControls, LineControls, QMainWin
         self.combo.currentIndexChanged.connect(self._on_switch)
         bar.addWidget(self.combo)
 
-        _spec_preset_ids = {
-            "UV-Vis（SOC）": "uvvis_soc",
-            "2D NMR": "nmr2d",
-            "吸收（ESD）": "esd_abs",
-            "荧光": "fluorescence",
-            "磷光": "phosphorescence",
-        }
-        uncomputed_specs = [nm for nm in ALL_SPECTRUM_TYPES if nm not in self.specs]
-        self.btn_calc_spec = QPushButton(tr("生成输入"))
-        self.btn_calc_spec.setToolTip(tr("为尚未计算的光谱生成输入文件"))
-        self._calc_spec_menu = QMenu(self)
-        self._calc_spec_actions: list[tuple[object, str]] = []
-        for nm in uncomputed_specs:
-            pid = _spec_preset_ids.get(nm, nm.lower().replace("-", ""))
-            act = self._calc_spec_menu.addAction(
-                tr(nm), lambda _c=False, sp=pid: self.calcInputRequested.emit(f"spec:{sp}")
-            )
-            self._calc_spec_actions.append((act, nm))
-        self.btn_calc_spec.setMenu(self._calc_spec_menu)
-        self.btn_calc_spec.setVisible(bool(uncomputed_specs))
-        bar.addWidget(self.btn_calc_spec)
+        self.allow_calc_input=True
+        self.combo.activated.connect(self._offer_missing)
 
         bar.addStretch(1)
         controls = QHBoxLayout()
@@ -1425,7 +1456,7 @@ class SpectrumWindow(NmrControls, sampled.SampleControls, LineControls, QMainWin
         extra_width.addWidget(self.nmr_gauss)
         controls.insertLayout(controls.count()-1, extra_width)
         self._profile_fields += ((self.nmr_gauss_label, self.nmr_gauss),)
-        self._hint = hint = QLabel(tr("单击谱线选中（←/→ 切换）· 左键拖框放大 · 右键缩小 · 中键拖动平移 · 滚轮缩放 · 双击弹出大图"))
+        self._hint = hint = QLabel(tr("单击选峰 · 左拖框选 · 中键平移 · 滚轮缩放 · 图外右击复位 · 双击放大图"))
         hint.setStyleSheet(f"color:{FAINT}; font-size:10px;")
         hint.setWordWrap(True)
         hint_row = QHBoxLayout()
@@ -1505,14 +1536,10 @@ class SpectrumWindow(NmrControls, sampled.SampleControls, LineControls, QMainWin
                 count = len(self.specs[name].get("peaks") or [])
                 tip = tr("{name}：{count} 条谱线", name=label, count=count)
             elif available is False:
-                tip = tr(SPEC_HINTS.get(name, "当前文件未包含该光谱数据"))
+                tip = tr("本次计算无相关数据")
             else:
                 tip = label
             self.combo.setItemData(row, tip, Qt.ToolTipRole)
-        if hasattr(self, "btn_calc_spec"):
-            self.btn_calc_spec.setText(tr("生成输入"))
-            for act, nm in getattr(self, "_calc_spec_actions", ()):
-                act.setText(tr(nm))
         self._fit_controls()
         # A language switch must not discard a zoomed region of the plot.
         limits = self.plot._xmin,self.plot._xmax,self.plot._ymin,self.plot._ymax
@@ -1943,10 +1970,46 @@ class SpectrumWindow(NmrControls, sampled.SampleControls, LineControls, QMainWin
         from .nmr import nmr_specs
         self._change_nmr(None, replace=nmr_specs(data, references))
 
+    def _restore_available(self):
+        if hasattr(self, "_available_row") and self.combo.currentData(Qt.UserRole + 1) not in self.specs:
+            with QSignalBlocker(self.combo):
+                self.combo.setCurrentIndex(self._available_row)
+
+    def _offer_missing(self, idx):
+        from PySide6.QtWidgets import QMessageBox
+        name=self.combo.itemData(idx, Qt.UserRole+1)
+        if not name or name in self.specs:
+            return
+        self._restore_available()
+        _spec_preset_ids = {
+            "UV-Vis（SOC）": "uvvis_soc",
+            "2D NMR": "nmr2d",
+            "吸收（ESD）": "esd_abs",
+            "荧光": "fluorescence",
+            "磷光": "phosphorescence",
+        }
+        tip=QMessageBox(self)
+        tip.setWindowTitle(tr("光谱图"))
+        tip.setIcon(QMessageBox.Information)
+        tip.setText(tr("本次计算没有 {name} 数据。",name=self._label(name)))
+        create=tip.addButton(tr("生成输入"),QMessageBox.ActionRole) if self.allow_calc_input else None
+        close=tip.addButton(tr("关闭"),QMessageBox.RejectRole)
+        tip.setDefaultButton(close)
+        tip.exec()
+        if create is not None and tip.clickedButton() is create:
+            pid=_spec_preset_ids.get(name,name.lower().replace("-",""))
+            self.calcInputRequested.emit("spec:"+pid)
+        tip.deleteLater()
+
     def _on_switch(self, idx: int):
         name = self.combo.itemData(idx, Qt.UserRole + 1) or self.combo.itemText(idx)
         if name not in self.specs:
+            # Qt reads the index again for activated() after currentIndexChanged().
+            # An immediate rollback here would lose the spectrum the user chose.
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0, self, self._restore_available)
             return
+        self._available_row=idx
         spec = self.specs[name]
         same_spec = getattr(self.plot, "_source_spec", None) is spec
         if not same_spec:
@@ -1963,7 +2026,7 @@ class SpectrumWindow(NmrControls, sampled.SampleControls, LineControls, QMainWin
         use_raw = spec.get("sampled") or spec.get("fluorescence")
         self.btn_data.setMenu(self._sample_menu if use_raw else
                               self._data_menu if is_ir else self._optical_menu if uv else None)
-        self._hint.setText(tr("单击谱线选中（←/→ 切换）· 左键拖框放大 · 右键缩小 · 中键拖动平移 · 滚轮缩放 · 双击弹出大图"))
+        self._hint.setText(tr("单击选峰 · 左拖框选 · 中键平移 · 滚轮缩放 · 图外右击复位 · 双击放大图"))
         self.nmr_strip.hide()
         self.plot.setMinimumHeight(220 if spec.get("nucleus") else 300)
         self.plot_2d.setMinimumHeight(220 if spec.get("nucleus") else 340)
@@ -1991,7 +2054,6 @@ class SpectrumWindow(NmrControls, sampled.SampleControls, LineControls, QMainWin
         y_mode = self.ir_mode.currentData() if is_ir else "absorbance"
         self.plot._shift_nm = self._line_state.get(name, {}).get("shift", 0.) if spec.get("fluorescence") else 0.
         if getattr(self, "_style_dialog", None) is not None:
-            from PySide6.QtCore import QSignalBlocker
             with QSignalBlocker(self._stokes):
                 self._stokes.setValue(self.plot.stokes_shift_nm)
         width = self.width_axis.currentText() if uv else ""
@@ -2062,7 +2124,7 @@ class SpectrumWindow(NmrControls, sampled.SampleControls, LineControls, QMainWin
         if total <= 0:
             return
         desired = getattr(self.peak_list, "preferred_width", 314)
-        limit = 0.48 if self.peak_list.ir else 0.43
+        limit = 0.405 if self.peak_list.ir else 0.43
         target = self._manual_peak_width.get(self.peak_list.ir, min(desired, int(total * limit)))
         target = min(target, total)
         if self.split.sizes()[1] != target:

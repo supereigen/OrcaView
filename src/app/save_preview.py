@@ -256,7 +256,7 @@ def choose(parent, default_path, original, *, native=None):
             dialog.deleteLater()
 
 
-def bind_target(window, doc, target, *, generated=False, snapshot=None):
+def bind_target(window, doc, target, *, generated=False, snapshot=None, written_stamp=None):
     """Record a successful write without rebinding an OUT or a remote source."""
     from core import sniff
     from app.window_constants import APP_NAME
@@ -274,7 +274,7 @@ def bind_target(window, doc, target, *, generated=False, snapshot=None):
         window.lbl_status.setText(tr("另一个标签页正在编辑此文件。"))
         return
     doc["saved_path"] = str(path)
-    doc["_saved_stamp"] = _stamp(path)
+    doc["_saved_stamp"] = written_stamp if written_stamp is not None else _stamp(path)
     doc["_bound_target"] = True
     doc["_save_geometry"] = snapshot if path.suffix.lower() == ".inp" else None
     owner = window._doc_by_path(None) is doc

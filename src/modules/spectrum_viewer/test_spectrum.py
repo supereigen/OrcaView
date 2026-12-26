@@ -90,7 +90,8 @@ class SpectrumWindowTests(unittest.TestCase):
             for i in range(win.combo.count()):
                 name = win.combo.itemData(i, Qt.UserRole + 1)
                 enabled = bool(model.item(i).flags() & Qt.ItemIsEnabled)
-                self.assertEqual(enabled, name == "IR", name)
+                self.assertTrue(enabled, name)
+                self.assertEqual(win.combo.itemData(i, Qt.UserRole + 2),name=="IR")
             self.assertEqual(win.current_spec_name(), "IR")
 
             events = []

@@ -85,7 +85,7 @@
  },
  "modules/spectrum_viewer": {
   "hex_colors": 10,
-  "untranslated_cjk": 6
+  "untranslated_cjk": 5
  },
  "modules/structure_editor": {
   "hex_colors": 122,

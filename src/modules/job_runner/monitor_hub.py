@@ -53,6 +53,7 @@ class MonitorHub(QObject):
         self.order = []
         self.windows = []
         self.last = None
+        self.interactions = 0
         self.moving = 0
         self._seq = 0
         self._closed = False
@@ -119,8 +120,12 @@ class MonitorHub(QObject):
         finally:
             self._destination = None
 
-    def add(self, page, *, activate=True):
-        win = self._destination if self._destination in self.windows else self.main
+    def remember_launch(self,output,process,started):
+        self._launches[local_key(output)]=(process,started)
+
+    def add(self, page, *, activate=True, destination=None):
+        target=destination if destination in self.windows else self._destination
+        win=target if target in self.windows else self.main
         if not win:
             win = self._new_window()
         if win.pair:
@@ -221,6 +226,8 @@ class MonitorHub(QObject):
         if uid not in self.items or self.moving or self._closed:
             return
         old = self.last
+        if uid!=old:
+            self.interactions+=1
         self.last = uid
         entry = self.items[uid]
         if entry.unread:

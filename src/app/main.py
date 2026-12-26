@@ -1898,8 +1898,10 @@ class MainWindow(
                 else str(source.with_name(f"{source.stem}_job.inp"))
             )
         def launch_input(path, *, overwrite=None):
-            return self._run_generated_job(path, overwrite=overwrite,
-                                           progress=getattr(dlg, "_launch_progress", None))
+            progress=getattr(dlg,"_launch_progress",None)
+            if progress:
+                progress.defer_monitor=True
+            return self._run_generated_job(path,overwrite=overwrite,progress=progress)
         dlg = build_dialog(
             self, structure,
             run_requested=launch_input,
@@ -1921,7 +1923,7 @@ class MainWindow(
                         baseline = (tuple((el,*map(float,coord)) for el,coord in
                                           zip(self.canvas.symbols,self.canvas.coords)),
                                     self._meta.get("charge"),self._meta.get("multiplicity"))
-                bind_target(self,doc,path,generated=True,snapshot=baseline)
+                bind_target(self,doc,path,generated=True,snapshot=baseline,written_stamp=getattr(dlg,"_written_stamp",None))
         if hasattr(dlg,"inputSaved"):
             dlg.inputSaved.connect(input_saved)
         if preset_calc and hasattr(dlg, "apply_calc_preset"):
@@ -1936,8 +1938,13 @@ class MainWindow(
                 doc.pop("job_submit_state", None)
             elif code == QDialog.DialogCode.Accepted or getattr(dlg, "_user_modified_any", False):
                 doc["job_submit_state"] = dlg.export_memory_state()
-        if code == QDialog.DialogCode.Accepted and hasattr(dlg, "saved_path"):
-            self.lbl_status.setText(tr("已生成输入文件：{p}").format(p=dlg.saved_path))
+        if code==QDialog.DialogCode.Accepted and hasattr(dlg,"saved_path"):
+            if getattr(dlg,"_run_started",False):
+                if not getattr(dlg,"_monitor_failed",False):
+                    self.lbl_status.setText(tr("计算已启动 · {name}",name=os.path.basename(dlg.saved_path)))
+                    self._handoff_submitted(dlg)
+            else:
+                self.lbl_status.setText(tr("已生成输入文件：{p}").format(p=dlg.saved_path))
 
     def _pick_atoms_from_viewport(
         self,

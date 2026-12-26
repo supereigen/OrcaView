@@ -126,7 +126,7 @@ class LineTests(unittest.TestCase):
             self.assertAlmostEqual(top - low, 1.3 * high, places=10)
             self.assertAlmostEqual(low, -0.15 * high, places=10)
             left, right = lines.clamp(2.0, 2.00000001, bounds)
-            self.assertAlmostEqual(right - left, 0.0125)
+            self.assertAlmostEqual(right - left, 1.e-8,places=13)
             self.assertEqual(lines.clamp(8.0, 3.0, bounds), (3.0, 8.0))
         b = lines.bounds((0.0, 240.0), [(285.0, 1.0)], 0.02)
         self.assertGreater(b[1], 285.0)

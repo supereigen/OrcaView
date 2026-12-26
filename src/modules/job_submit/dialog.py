@@ -3733,11 +3733,16 @@ class JobSubmitDialog(
             return
         self._close_finalized = True
         self._scheduler.remove_listener(self._refresh_parallel_queue_table)
+        if accepted and getattr(self, "_run_started", False):
+            # The successful save already persisted the source and target together.
+            return
         if not self._memory_cleared_by_reset and (accepted or self._user_modified_any):
             extra = [self.saved_path] if hasattr(self, "saved_path") else []
             self._persist_job_memory(extra_paths=extra)
 
     def done(self, result: int) -> None:
+        if getattr(getattr(self,"_launch_progress",None),"waiting",False):
+            return
         self._finalize_dialog_close(accepted=(result == int(QDialog.DialogCode.Accepted)))
         super().done(result)
 
@@ -3751,14 +3756,24 @@ class JobSubmitDialog(
     def _on_generate(self, *, run: bool = False) -> None:
         if getattr(self, "_generating", False):
             return
+        from concurrent.futures import CancelledError
         self._generating = True
         self._launch_progress = None
+        self._run_started=False
+        self._monitor_failed=False
+        self._pending_monitor=None
+        self._written_stamp=None
         try:
             if run and not self.uses_ssh:
                 from .launch_progress import LaunchProgress
 
                 self._launch_progress = LaunchProgress(self)
             self._save_and_submit(run=run)
+        except CancelledError:
+            if self._launch_progress:
+                self._launch_progress.pause()
+            self.target_note.setText(tr("输入已保存，已取消启动。") if self._written_stamp else tr("已取消启动。"))
+            self.target_note.show()
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, tr("无法启动计算") if run else tr("写入失败"), str(exc))
         finally:
@@ -3773,20 +3788,22 @@ class JobSubmitDialog(
             return
         if progress:
             progress.stage(18,tr("正在检查计算设置…"))
-        if not self._validate_all_jobs(check_basis=run):
-            return
-        text = self._final_text()
-        if run:
-            from .builder import validate_centers
-
-            validate_centers(text)
+        from contextlib import nullcontext
+        with progress.measure("validation") if progress else nullcontext():
+            if not self._validate_all_jobs(check_basis=run):
+                return
+            text = self._final_text()
+            if run:
+                from .builder import validate_centers
+                validate_centers(text)
         if progress:
             progress.pause()
         suggested = self._suggested_input()
-        path, _ = QFileDialog.getSaveFileName(
-            self, tr("保存 ORCA 输入"), suggested, tr("ORCA 输入 (*.inp);;所有文件 (*)"),
-            options=QFileDialog.DontConfirmOverwrite
-        )
+        with progress.measure("user_path") if progress else nullcontext():
+            path, _ = QFileDialog.getSaveFileName(
+                self, tr("保存 ORCA 输入"), suggested, tr("ORCA 输入 (*.inp);;所有文件 (*)"),
+                options=QFileDialog.DontConfirmOverwrite
+            )
         if not path:
             return
         if not path.lower().endswith(".inp"):
@@ -3804,7 +3821,7 @@ class JobSubmitDialog(
             if kind(text):
                 if progress:
                     progress.stage(24, tr("正在核对 Hessian…"))
-                    progress.run(lambda: prepare(text, target))
+                    progress.run(lambda: prepare(text, target),phase="hessian")
                     progress.pause()
                 else:
                     prepare(text, target)
@@ -3812,7 +3829,12 @@ class JobSubmitDialog(
 
         if progress:
             progress.stage(28, tr("正在保存输入文件…"))
-            res = progress.run(lambda: file_output.export_inp(target, text, overwrite=True, target=approved.target))
+            def write_input():
+                result=file_output.export_inp(target,text,overwrite=True,target=approved.target)
+                if result.ok:
+                    approved.written(text)
+                return result
+            res=progress.run(write_input,phase="write",cancellable=False)
         else:
             res = file_output.export_inp(target, text, overwrite=True, target=approved.target)
         if not res.ok:
@@ -3821,11 +3843,13 @@ class JobSubmitDialog(
         if progress:
             progress.stage(46,tr("正在准备计算…"))
         try:
-            approved.written(text)
+            if not progress:
+                approved.written(text)
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, tr("已写入，文件已变化"), str(exc))
             return
         self.saved_path = path
+        self._written_stamp=approved.input_stamp
         self._input_written(path)
         self._memory_cleared_by_reset = False
         self._persist_job_memory(extra_paths=[path])
@@ -3837,6 +3861,7 @@ class JobSubmitDialog(
                 progress.stage(58,tr("正在启动 ORCA…"))
             try:
                 self._run_requested(path, overwrite=approved)
+                self._run_started=True
             except (OSError, ValueError) as exc:
                 if progress:
                     progress.pause()

@@ -161,7 +161,7 @@ class RuntimeTests(unittest.TestCase):
         samples = []
         started = []
 
-        def simulate(p):
+        def simulate(p, **opts):
             started.append(threading.get_ident())
             time.sleep(0.56)
             return SimpleNamespace(pid=12345678, poll=lambda: 0)
@@ -194,6 +194,60 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(dialog._launch_progress)
         self.assertEqual(len(window._monitor_hub.items), 1)
         self.assertTrue(dialog.result())
+
+    def test_cancellation_before_spawn_restores_all_output_files(self):
+        from concurrent.futures import CancelledError
+        from core.job_files import reserve, snapshot
+        from modules.job_submit.launch_progress import LaunchProgress
+        from PySide6.QtWidgets import QDialog
+
+        path = self.root / "cancel.inp"
+        path.write_text("! HF")
+        outputs = [path.with_suffix(ext) for ext in (".out", ".gbw")]
+        for old in outputs:
+            old.write_text(old.name)
+        dlg = QDialog()
+        self.addCleanup(dlg.close)
+        progress = LaunchProgress(dlg)
+        self.addCleanup(progress.dispose)
+        with patch.object(runner, "orca_exe", return_value="orca"), patch(
+            "subprocess.Popen"
+        ) as spawn, self.assertRaises(CancelledError), reserve(path, snapshot(path)):
+            progress.cancel()
+            runner.launch(path, ticket=progress)
+        spawn.assert_not_called()
+        for old in outputs:
+            self.assertEqual(old.read_text(), old.name)
+
+    def test_monitor_construction_failure_keeps_launched_process(self):
+        from app.main import MainWindow
+        from modules.job_submit.launch_progress import LaunchProgress
+        from PySide6.QtWidgets import QDialog
+
+        window = MainWindow()
+        self.addCleanup(window.close)
+        path = self.root / "live.inp"
+        path.write_text("! HF")
+        dlg = QDialog()
+        self.addCleanup(dlg.close)
+        progress = LaunchProgress(dlg)
+        self.addCleanup(progress.dispose)
+        proc = Mock(pid=12345)
+        proc.poll.return_value = None
+        with (
+            patch.object(runner, "launch", return_value=proc) as launch,
+            patch.object(window, "_create_monitor", side_effect=RuntimeError("page")),
+            patch.object(QMessageBox, "warning") as warn,
+            self.assertLogs("app.monitoring", "ERROR")
+        ):
+            self.assertIsNone(window._run_generated_job(path, progress=progress))
+            warn.assert_called_once()
+            self.assertTrue(dlg._monitor_failed)
+            self.assertIs(window._monitor_hub.running_launch(path.with_suffix(".out"))[0], proc)
+            with self.assertRaises(FileExistsError):
+                window._run_generated_job(path, progress=progress)
+            launch.assert_called_once()
+        proc.poll.return_value = 0
 
     def test_save_cancel_and_failed_launch_leave_form_usable(self):
         path = self.root / "simulated.inp"

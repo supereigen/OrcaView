@@ -213,6 +213,12 @@ class MonitorWindow(QMainWindow):
         bar.setSpacing(5)
         self.tabs = TaskBar(strip)
         bar.addWidget(self.tabs, 0, Qt.AlignBottom)
+        self._single_add=tool(strip,"plus",tr("新增监控"))
+        self._single_tasks=tool(strip,"list",tr("管理监控任务"))
+        self._single_add.clicked.connect(self._add)
+        self._single_tasks.clicked.connect(self._single_options)
+        self._single_add.hide()
+        self._single_tasks.hide()
         self.plus = tool(strip, "plus", tr("新增监控"))
         self.plus.clicked.connect(self._add)
         bar.addWidget(self.plus)
@@ -312,6 +318,7 @@ class MonitorWindow(QMainWindow):
             self.hub.close_task(self.current)
 
     def retranslate(self):
+        self._tab_visibility()
         self.plus.setToolTip(tr("新增监控 (Ctrl+O)，也可拖入 .out 或 .log 文件"))
         self.plus.setAccessibleName(self.plus.toolTip())
         self.note_text.setText(tr("并排宽度不足，可横向滚动或将第二个任务移到独立窗口。"))
@@ -339,12 +346,56 @@ class MonitorWindow(QMainWindow):
         self._title()
 
     def _title(self):
-        active = self.hub.items.get(self.current)
-        label = tr("计算监控")
-        if active:
-            label += " — " + active.caption
-        if self.windowTitle() != label:
+        # Only the active sheet (single) or the task tabs (multiple) name the file.
+        label=tr("计算监控")
+        if self.windowTitle()!=label:
             self.setWindowTitle(label)
+
+    def _single_options(self):
+        if self.tabs.count()!=1:
+            return
+        menu=QMenu(self)
+        btn=self._single_tasks
+        if len(self.hub.items)>1:
+            menu.addAction(tr("全部任务"),lambda:self._choices(btn))
+            menu.addAction(tr("并排查看"),lambda:self._choices(btn,self.current))
+            uid = self.current
+            target = next((w for w in self.hub.windows if w is not self and w.tabs.count()), None)
+            if target is not None:
+                def join():
+                    if target in self.hub.windows and self.current == uid and uid in self.hub.items:
+                        self.hub.move(uid, target, 0)
+                menu.addAction(tr("合并到另一个监控窗口"), join)
+            menu.addSeparator()
+        menu.addAction(tr("收起到左侧"),self.stow)
+        menu.addAction(tr("关闭此监控，计算继续"),self._close_active)
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(btn.mapToGlobal(btn.rect().bottomLeft()))
+
+    def _detach_tools(self):
+        for btn in (self._single_add,self._single_tasks):
+            if btn.parentWidget() is not self.strip:
+                btn.hide()
+                btn.setParent(self.strip)
+
+    def _tab_visibility(self):
+        multiple=self.tabs.count()>1
+        self.tabs.setVisible(multiple)
+        self.strip.setVisible(multiple)
+        if multiple:
+            self._detach_tools()
+        for uid in self.tabs.ids():
+            entry=self.hub.items.get(uid)
+            if entry:
+                page=entry.session
+                if not multiple:
+                    for btn,label in ((self._single_add,tr("新增监控")),(self._single_tasks,tr("管理监控任务"))):
+                        btn.setToolTip(label)
+                        btn.setAccessibleName(label)
+                        if btn.parentWidget() is not page._hdr_right_wrap:
+                            page._hdr_right_layout.addWidget(btn)
+                        btn.show()
+                page.set_name_in_tabs(multiple)
 
     def tab_changed(self, entry):
         index = self.tabs.index(entry.uid)
@@ -378,6 +429,7 @@ class MonitorWindow(QMainWindow):
             if select or self.tabs.count() == 1:
                 self.tabs.setCurrentIndex(index)
         self.primary.stack.addWidget(page)
+        self._tab_visibility()
         self.tab_changed(entry)
         if select or self.tabs.count() == 1:
             self._selected(index)
@@ -385,6 +437,7 @@ class MonitorWindow(QMainWindow):
             self._sync_presented()
 
     def take(self, entry):
+        self._detach_tools()
         uid = entry.uid
         if self.pair and uid in self.pair:
             self.exit_compare(moving=uid)
@@ -395,6 +448,7 @@ class MonitorWindow(QMainWindow):
         with QSignalBlocker(self.tabs):
             self.tabs.removeTab(queued)
         self.primary.stack.removeWidget(page)
+        self._tab_visibility()
         if self.tabs.count():
             self._selected(self.tabs.currentIndex())
         else:
@@ -468,6 +522,7 @@ class MonitorWindow(QMainWindow):
             self.hub.viewed(uid)
 
     def stow(self):
+        self.hub.interactions+=1
         focused = self.isActiveWindow() or self.isMinimized()
         self.hide()
         if self.isMinimized():
@@ -533,8 +588,10 @@ class MonitorWindow(QMainWindow):
             if host is self or not host.isVisible() or host.isMinimized():
                 continue
             strip = host.strip
+            if not strip.isVisible() and host.current in self.hub.items:
+                strip = self.hub.items[host.current].session._hdr_frame
             if strip.rect().adjusted(0, -5, 0, 5).contains(strip.mapFromGlobal(point)):
-                index = host.tabs.tabAt(host.tabs.mapFromGlobal(point))
+                index = host.tabs.tabAt(host.tabs.mapFromGlobal(point)) if host.tabs.isVisible() else 0
                 self.hub.move(uid, host, index)
                 return
         if not self.frameGeometry().contains(point):

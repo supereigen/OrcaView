@@ -190,6 +190,35 @@ class SpectrumInteractionTests(unittest.TestCase):
         self.click_header(3)
         self.assertEqual(table.item(3,3).text(),"?")
 
+    def test_only_user_activation_of_an_absent_spectrum_offers_input(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        window, combo = self.win, self.win.combo
+        selected = []
+        window.calcInputRequested.connect(selected.append)
+        original = combo.currentIndex()
+        missing = combo.findData("UV-Vis", Qt.UserRole + 1)
+        self.assertGreaterEqual(missing, 0)
+        with patch.object(QMessageBox, "exec", return_value=0) as prompt:
+            combo.setCurrentIndex(missing)
+            self.app.processEvents()
+            self.assertEqual(combo.currentIndex(), original)
+            combo.activated.emit(original)
+            prompt.assert_not_called()
+            combo.showPopup()
+            self.app.processEvents()
+            view = combo.view()
+            index = combo.model().index(missing, 0)
+            view.scrollTo(index)
+            with patch.object(QMessageBox, "clickedButton", lambda dlg: next(
+                b for b in dlg.buttons() if dlg.buttonRole(b) == QMessageBox.ActionRole
+            )):
+                QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(index).center())
+            self.app.processEvents()
+            prompt.assert_called_once()
+        self.assertEqual(selected, ["spec:uvvis"])
+        self.assertEqual(combo.currentIndex(), original)
+
     def test_labels_threshold_popup_and_peak_export(self):
         w, p = self.win, self.plot
         p.grab()
@@ -209,7 +238,7 @@ class SpectrumInteractionTests(unittest.TestCase):
         self.assertEqual(self.table.item(0,3).text(),"?")
         self.assertEqual(p.selected,2)
         p.grab()
-        self.assertEqual(p._drawn_labels,[])
+        self.assertEqual({m.index for m in p._drawn_labels},{0,2})
         w.peak_list.threshold.setValue(75)
         w.peak_list.mark.click()
         p.grab()

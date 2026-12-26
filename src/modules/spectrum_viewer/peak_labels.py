@@ -21,14 +21,27 @@ class Mark:
     vertical: bool
 
 
+STRONG_FRACTION = 0.10
+
+
+def label_mask(peaks,assigned):
+    """Labels identify peaks. A position label never asserts a chemical assignment."""
+    threshold = max((v for _,v in peaks if np.isfinite(v)),default=0.) * STRONG_FRACTION
+    return tuple(v>0 and np.isfinite(v) and
+                 (v>=threshold or (i<len(assigned) and assigned[i]))
+                 for i,(_,v) in enumerate(peaks))
+
+
 def layout(plot, area, xs, ys, font, ref):
     """Keep labels on the outward side of the simulated absorption band.
 
     The label is the scaled harmonic wavenumber of the mode, not a new
     measurement at the maximum of a potentially unresolved envelope.
     """
-    if not len(xs) or not plot.assignment_mask:
+    if not len(xs) or plot.assignment_mask is None:
         return []
+    show=label_mask(plot.peaks,plot.assignment_mask)
+    strong=max((y for _,y in plot.peaks),default=0.)*STRONG_FRACTION
     down = plot.y_mode == "transmittance"
     sign = 1 if down else -1
     margin = 4
@@ -51,10 +64,10 @@ def layout(plot, area, xs, ys, font, ref):
         py = plot._y_to_px(plot._peak_display_y(intensity, ref))
         column = int(round(px-area.left()))
         extent[column] = max(extent[column], sign*py)
-        if i >= len(plot.assignment_mask) or not plot.assignment_mask[i]:
+        if not show[i]:
             continue
         py = sign * max(sign*py, sign * float(np.interp(x,xs,trace)))
-        if inner.contains(QPointF(px,py)):
+        if area.contains(QPointF(px,py)):
             candidates.append((i, px, py, intensity, f"{x:.1f}"))
     placed = []
     # Stronger peaks take priority. Zooming re-evaluates the layout and
@@ -69,13 +82,14 @@ def layout(plot, area, xs, ys, font, ref):
         spacing = max(font.height()*.6, min(font.height(), .4*plot.fwhm*area.width()/(plot._xmax-plot._xmin)))
     for item in candidates:
         x = item[1]
-        if bisect_left(anchors, x-spacing) != bisect_right(anchors, x+spacing):
+        gap=.01 if item[3]>=strong else spacing
+        if bisect_left(anchors, x-gap) != bisect_right(anchors, x+gap):
             continue
         insort(anchors, x)
         resolved.append(item)
 
     reserved = []
-    for i, x, y, _, text in resolved:
+    for i, x, y, intensity, text in resolved:
         h = font.height() + 2.
         w = font.horizontalAdvance(text) + 6.
         if len(placed) >= max(1, area.width() // h):
@@ -132,6 +146,34 @@ def layout(plot, area, xs, ys, font, ref):
                     break
             if choice and choice[0] <= 10.:
                 break
+        if not choice and intensity>=strong:
+            # Deep minima and strong doublets can leave no room beyond the tip.
+            # Put a leader to the side in a clear, in-bounds lane.
+            for side in (-1,1):
+                for distance in range(1,8):
+                    for vertical in (False,True):
+                        ww,hh=(h,w) if vertical else (w,h)
+                        left=x+side*(distance*h+ww*.5)-ww*.5
+                        if left<inner.left() or left+ww>inner.right():
+                            continue
+                        a=max(0,floor(left-area.left()-2))
+                        b=min(width,ceil(left+ww-area.left()+2))
+                        boundary=float(extent[a:b].max())+4.
+                        far=sign*(inner.bottom() if down else inner.top())
+                        if far-boundary<hh:
+                            continue
+                        edge=min(far-hh,max(boundary,sign*y-hh*.5))
+                        end=sign*edge
+                        rect=QRectF(left,end if down else end-hh,ww,hh)
+                        tip=QPointF(x,y)
+                        dest=QPointF(rect.left() if side>0 else rect.right(),rect.center().y())
+                        line=QRectF(tip,dest).normalized().adjusted(-1,-1,1,1)
+                        if any(label.intersects(rect.adjusted(-2,-2,2,2)) or label.intersects(line)
+                               or tail.intersects(rect) for label,tail in reserved):
+                            continue
+                        cost=abs(dest.x()-x)+abs(dest.y()-y)
+                        if not choice or cost<choice[0]:
+                            choice=cost,Mark(i,text,rect,tip,dest,vertical)
         if choice:
             mark = choice[1]
             placed.append(mark)

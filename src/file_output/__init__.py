@@ -369,8 +369,15 @@ def dispatch(req: OutputRequest) -> OutputResult:
         path.parent.mkdir(parents=True, exist_ok=True)
         dest = resolve_output_path(path, overwrite=req.overwrite, auto_increment=req.auto_increment)
         if req.target is not None:
-            req.target.verify(path)
             target = req.target
+            if req.kind=="inp" and target.check is not None:
+                # No destination bytes are touched while preparing the sibling.
+                # publish() performs the full revision and ownership check.
+                if path_key(path)!=target.key:
+                    from core.file_guard import changed
+                    raise changed(path)
+            else:
+                target.verify(path)
         elif req.overwrite:
             target = Target.capture(path)
         else:

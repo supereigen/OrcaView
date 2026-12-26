@@ -197,6 +197,8 @@ class LineControls:
         axis_width = axis.fontMetrics().horizontalAdvance(axis.text()) + 2
         for layout, left, right in self._wrapped_bars:
             minimum = left.sizeHint().width() + right.sizeHint().width() + 54
+            if left is line:
+                minimum=max(minimum,required+right.sizeHint().width()+60)
             if left is line and not axis.isHidden():
                 minimum -= max(0, axis.minimumWidth() - axis_width)
             staggered = (left is line and wrap_fields) or (

@@ -38,13 +38,6 @@ ALL_SPECTRUM_TYPES: tuple[str, ...] = (
     "XAS",
 )
 
-# 未计算谱种提示（不再输出命令行关键词教程，统一引导一键生成输入文件）
-SPEC_HINTS: dict[str, str] = {
-    name: "当前文件未计算此光谱，可点击右侧按钮一键生成对应输入文件"
-    for name in ALL_SPECTRUM_TYPES
-}
-
-
 def build_specs(data: dict, *, nmr_references=None) -> dict:
     """从中间 JSON 组装可绘制的谱集合。没有谱就返回空 dict。"""
     specs: dict[str, dict] = {}

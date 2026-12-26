@@ -73,6 +73,28 @@ class MonitorWindowTests(unittest.TestCase):
         w._monitor_hub.shutdown()
         self.assertFalse(shell.isVisible())
 
+    def test_one_job_shows_name_once_and_multi_job_uses_tabs(self):
+        w = self.window
+        first = w._show_job_monitor(self.p)
+        hub = w._monitor_hub
+        host = hub.main
+        self.wait_for(host.isVisible)
+        self.assertNotIn(self.p.name, host.windowTitle())
+        self.assertFalse(host.tabs.isVisible())
+        self.assertTrue(first._lbl_job_name.isVisible())
+        self.assertTrue(host._single_add.isVisible())
+        second = w._show_job_monitor(self.q)
+        self.assertTrue(host.tabs.isVisible())
+        self.assertTrue(first._lbl_job_name.isHidden())
+        self.assertTrue(second._lbl_job_name.isHidden())
+        self.assertFalse(host._single_add.isVisible())
+        self.assertIn(self.q.name, host.tabs.tabText(host.tabs.currentIndex()))
+        hub.close_task(first._monitor_id)
+        self.app.processEvents()
+        self.assertFalse(host.tabs.isVisible())
+        self.assertTrue(second._lbl_job_name.isVisible())
+        self.assertTrue(host._single_tasks.isVisible())
+
     def test_launch_restore_editor_and_quiet_completion(self):
         w = self.window
         with (
@@ -212,8 +234,18 @@ class MonitorWindowTests(unittest.TestCase):
         h.activate(1)
         self.assertIsNot(separate, shell)
         self.assertIs(separate.primary.stack.currentWidget(), first)
-        target = separate.tabs.mapFromGlobal(bar.mapToGlobal(bar.tabRect(0).center()))
-        drag(separate.tabs, 0, target)
+        # Both hosts now have one task each. Their tabs are intentionally hidden.
+        from core.i18n import tr
+        self.assertFalse(separate.tabs.isVisible())
+        self.assertFalse(bar.isVisible())
+        separate._single_tasks.click()
+        menu = self.app.activePopupWidget()
+        self.assertIsNotNone(menu)
+        merge = next(a for a in menu.actions() if a.text() == tr("合并到另一个监控窗口"))
+        menu.close()
+        merge.trigger()
+        self.app.processEvents()
+        self.assertTrue(bar.isVisible())
         self.assertEqual(len(h.windows), 1)
         self.assertEqual(shell.tabs.ids(), [1, 2])
         self.assertEqual(readers, (first._monitor, second._monitor))

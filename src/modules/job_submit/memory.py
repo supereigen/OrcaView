@@ -120,13 +120,19 @@ def save_file_job_memory(
     *,
     store_path: Path | None = None,
 ) -> None:
-    key = normalize_memory_key(file_path)
-    if not key or not isinstance(state, dict) or not state.get("jobs"):
+    save_job_memories([file_path],state,store_path=store_path)
+
+
+def save_job_memories(paths,state,*,store_path=None):
+    keys={normalize_memory_key(p) for p in paths if p}
+    keys.discard("")
+    if not keys or not isinstance(state,dict) or not state.get("jobs"):
         return
-    store = _read_store(store_path)
-    payload = copy.deepcopy(state)
-    payload["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    store[key] = payload
+    store=_read_store(store_path)
+    payload=copy.deepcopy(state)
+    payload["updated_at"]=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for key in keys:
+        store[key]=payload
     _write_store(store, store_path)
 
 

@@ -2448,6 +2448,7 @@ class OutMonitor:
         self._delta_chunks: list[str] = []
         self._delta_chars = 0
         self._was_reset_log = False
+        self.tail_partial = False
         self._inc = _IncrementalCoreParser()
         self._cached_snap: dict | None = None
         self._cache_key = None
@@ -2483,6 +2484,7 @@ class OutMonitor:
         self._delta_chunks.clear()
         self._delta_chars = 0
         self._was_reset_log = True
+        self.tail_partial = False
         self._inc.reset()
         self.revision += 1
         self._cache_key = self._detailed = None
@@ -2558,7 +2560,9 @@ class OutMonitor:
                         self._chunks.append(decoded)
                         self._retained += len(decoded)
                         if self.tail_limit and self._retained > self.tail_limit * 2:
-                            self._chunks = ["".join(self._chunks)[-self.tail_limit:]]
+                            retained="".join(self._chunks)
+                            self.tail_partial=retained[-self.tail_limit-1] not in "\r\n"
+                            self._chunks = [retained[-self.tail_limit:]]
                             self._retained = self.tail_limit
                             self._text = ""
                         self._delta_chunks.append(decoded)

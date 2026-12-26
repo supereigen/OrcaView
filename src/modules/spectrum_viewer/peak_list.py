@@ -56,7 +56,7 @@ class PeakList(QWidget):
         self.threshold_label.setToolTip(help_text)
         self.mark = QCheckBox(tr("标注峰位"))
         self.mark.setChecked(True)
-        self.mark.setToolTip(tr("标注已归属的校正波数。峰位过密时优先标注强峰，放大后可查看更多。"))
+        self.mark.setToolTip(tr("标注已归属峰和强度达到最强峰 10% 的峰。问号表示归属证据不足。"))
         row.addWidget(self.threshold_label)
         row.addWidget(self.threshold)
         row.addStretch(1)
@@ -145,7 +145,7 @@ class PeakList(QWidget):
         self.nmr = bool(spec.get("nucleus"))
         self.options.setVisible(self.ir)
         self.summary.setVisible(self.ir)
-        self.setMinimumWidth(max(300, self.options.sizeHint().width()+6) if self.ir else 214)
+        self.setMinimumWidth(max(268,self.options.minimumSizeHint().width()+4) if self.ir else 214)
         self._ids = list(spec.get("ids") or [])
         self.labels = labels
         self._rows = list(peaks)
@@ -173,17 +173,21 @@ class PeakList(QWidget):
                 font.setPixelSize(11)
                 font.setWeight(QFont.DemiBold)
                 metrics = QFontMetrics(font)
-                self.preferred_width = 14  # border and vertical scroll bar
-                for column, width in enumerate((59,78,84,128)):
-                    label_width = max(metrics.horizontalAdvance(part)
-                                      for part in headers[column].splitlines())
-                    width = max(width, label_width+34)
+                self._ir_headers = headers
+                self._full_widths = [
+                    max(width, max(metrics.horizontalAdvance(part)
+                                   for part in label.splitlines()) + 19)
+                    for label, width in zip(headers, (46, 65, 65, 102))
+                ]
+                self.preferred_width = sum(self._full_widths) + 16
+                for column in range(3):
                     hdr.setSectionResizeMode(column, QHeaderView.Interactive)
-                    self.table.setColumnWidth(column, width)
-                    self.preferred_width += width
+                    self.table.horizontalHeaderItem(column).setToolTip(headers[column].replace("\n", " / "))
+                hdr.setSectionResizeMode(3, QHeaderView.Stretch)
                 self.table.horizontalHeaderItem(3).setToolTip(
                     tr("按归属置信度排序。问号表示证据不足或低于当前阈值。"))
-                hdr.setStretchLastSection(True)
+                self._compact_headers = None
+                self._fit_ir_columns()
             else:
                 hdr.setSectionResizeMode(QHeaderView.ResizeToContents)
                 self.preferred_width = 314
@@ -192,6 +196,26 @@ class PeakList(QWidget):
                 hdr.setSortIndicator(section, direction)
                 self.table.setSortingEnabled(True)
         self._labels_changed()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_ir_columns()
+
+    def _fit_ir_columns(self):
+        if not self.ir or not hasattr(self, "_ir_headers"):
+            return
+        compact = self.width() < self.preferred_width
+        if compact == self._compact_headers:
+            return
+        self._compact_headers = compact
+        labels = self._ir_headers.copy()
+        widths = self._full_widths
+        if compact:
+            labels[1:3] = ["ν̃\ncm⁻¹", "IR\nkm/mol"]
+            widths = (widths[0], 65, 64)
+        self.table.setHorizontalHeaderLabels(labels)
+        for column in range(3):
+            self.table.setColumnWidth(column, widths[column])
 
     def _prepare_matches(self):
         self.matches = []

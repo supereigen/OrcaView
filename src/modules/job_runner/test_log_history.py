@@ -14,7 +14,7 @@ class LogTests(unittest.TestCase):
                 for newline in ("\n","\r\n"):
                     raw=(source.read_text(encoding="utf8").replace("\n",newline)*3).encode(enc)
                     path.write_bytes(raw)
-                    for mode,q,count in (("all","energy",78),("key","",42),("alert","",15)):
+                    for mode,q,count in (("all","energy",78),("key","",27),("alert","",9)):
                         result=scan_log(path,enc,len(raw),mode,q)
                         self.assertEqual(len(result.text().splitlines()),count)
                     raw=("中αβ\r\nA\r\n"*2+"Ener").encode(enc)
@@ -27,5 +27,5 @@ class LogTests(unittest.TestCase):
                     self.assertEqual(result.scanned,len(extra)+1)
                     path.write_bytes("new".encode(enc))
                     self.assertFalse(scan_log(path,enc,path.stat().st_size,"all","energy",result).text())
-            path.write_bytes(b"warning\n"*4050)
+            path.write_bytes(b"Warning: test\n"*4050)
             self.assertEqual(len(scan_log(path,"utf8",path.stat().st_size,"alert","").text().splitlines()),4000)

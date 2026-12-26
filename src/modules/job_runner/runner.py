@@ -67,9 +67,16 @@ def out_path_for(inp_path: str | Path) -> str:
     return str(Path(inp_path).with_suffix(".out"))
 
 
-def launch(inp_path: str | Path, orca_dir: str | None = None):
+def launch(inp_path: str | Path, orca_dir: str | None = None, *, ticket=None):
     """无黑框启动 ORCA（返回 Popen），将 stdout/stderr 重定向到同名 .out 文件。"""
-    exe = orca_exe(orca_dir)
+    exe = None
+    if ticket and ticket.program and orca_dir is None:
+        from core.orca_scheduler import discovery_key
+        config,resolved=ticket.program
+        if config==discovery_key() and resolved and os.path.isfile(resolved):
+            exe=resolved
+    if not exe:
+        exe=orca_exe(orca_dir)
     if not exe:
         raise FileNotFoundError(
             tr("未检测到 ORCA 可执行程序，请在设置中指定 ORCA 安装目录或配置环境变量 ORCA_PATH")
@@ -92,6 +99,9 @@ def launch(inp_path: str | Path, orca_dir: str | None = None):
         raise FileExistsError(tr("同名 .out 已存在。请监控该输出或另存为新的输入文件名。")) from exc
     try:
         with fout:
+            if ticket:
+                ticket.before_spawn()
+                ticket.mark("spawn_begin")
             proc = subprocess.Popen(
                 [exe, inp.name],
                 cwd=str(inp.parent),
@@ -99,13 +109,20 @@ def launch(inp_path: str | Path, orca_dir: str | None = None):
                 stderr=subprocess.STDOUT,
                 **kwargs,
             )
-    except OSError:
+    except Exception:
         out_file.unlink(missing_ok=True)
         raise
-    if os.name == "nt":
-        proc._orca_job_handle = _win32_create_and_assign_job(proc)  # type: ignore[attr-defined]
     from core.job_files import launched
-    launched(inp, proc)
+    launched(inp,proc)
+    if ticket:
+        ticket.started=True
+        ticket.mark("spawned")
+    if os.name=="nt":
+        try:
+            proc._orca_job_handle=_win32_create_and_assign_job(proc)
+        except (OSError,ValueError,RuntimeError):
+            # Job-object assignment is optional once Popen succeeded.
+            proc._orca_job_handle=None
     return proc
 
 

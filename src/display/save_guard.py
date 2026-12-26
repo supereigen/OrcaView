@@ -131,6 +131,12 @@ def confirm(
     """Resolve conflicts before writing. The immutable target travels to the worker."""
     current = current if current is not None else getattr(parent, "_source_doc", None)
     path = Path(path).absolute()
+    progress=getattr(parent,"_launch_progress",None) if run and save else None
+    def io(operation):
+        if progress:
+            progress.stage(21,tr("正在检查作业文件…"))
+            return progress.run(operation,phase="occupancy")
+        return operation()
     try:
         while path is not None:
             conflict = owner_of(path, current) if save else None
@@ -151,7 +157,7 @@ def confirm(
             else:
                 pick = monitor_of(path)
                 queued = list(job_files.reservations(path, skip=scheduled))
-                if not pick and not job_files.busy(path, skip=scheduled):
+                if not pick and not io(lambda:job_files.busy(path, skip=scheduled)):
                     break
                 if not pick and scheduled is None:
                     window = next(
@@ -213,12 +219,21 @@ def confirm(
             path = alternative(parent, path)
         if path is None:
             return None
-        approval = job_files.Approval(path, run)
-        if not _approve_results(parent, approval, save and not direct):
+        approval=io(lambda:job_files.Approval(path,run))
+        if progress and (approval or approval.target.stamp is not None):
+            progress.pause()
+            with progress.measure("user_confirm"):
+                if not _approve_results(parent,approval,save and not direct):
+                    return None
+        elif not _approve_results(parent, approval, save and not direct):
             return None
         if save and (owner_of(path, current) or monitor_of(path)):
             raise changed(path)
-        if scheduled is None:
+        if progress:
+            # The unique sibling is published only after Target.verify checks the
+            # confirmed input, the result manifest and live owners in the worker.
+            progress.check()
+        elif scheduled is None:
             approval.target.verify()
         else:
             approval.verify_input(path)

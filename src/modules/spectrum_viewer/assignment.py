@@ -30,7 +30,7 @@ _STRETCH = {
     "C–F": (900, 1490), "C–Cl": (480, 930), "C–Br": (420, 760),
     "P=O": (1020, 1430), "S=O": (890, 1500), "Si–O": (850, 1280),
     "O=C=O": (1150, 2600), "NO₂": (1150, 1830), "COO": (1180, 1800),
-    "S–S": (370, 620), "C–C": (1320, 1740),
+    "S–S": (370, 620), "C–C": (1320, 1740), "single_cc": (750, 1300),
 }
 _BEND = {
     "H–O–H": (1300, 1940), "H–N–H": (850, 1880), "H–C–H": (1050, 1690),
@@ -94,6 +94,8 @@ def _stretch_group(a, b, length, neighbors, symbols):
             return "C=C"
         if 1.37 < length <= 1.45 and len(neighbors[a]) == len(neighbors[b]) == 3:
             return "C–C"
+        if 1.45 < length <= 1.62 and max(len(neighbors[a]),len(neighbors[b])) <= 4:
+            return "single_cc"
     else:
         rule = {
             ("C","F"): ("C–F",1.20,1.53), ("C","Cl"): ("C–Cl",1.55,1.99),
@@ -130,7 +132,7 @@ def _topology(symbols, xyz):
                 paired[tuple(sorted((center,j)))] = group
     groups = []
     for a,b in bonds:
-        group = paired.get((a,b)) or _stretch_group(a,b,distances[a,b],neighbors,symbols)
+        group = paired.get(tuple(sorted((a,b)))) or _stretch_group(a,b,distances[a,b],neighbors,symbols)
         groups.append(group)
     # At a planar trigonal C bearing one H, the ordinary angle derivatives
     # vanish for an out-of-plane motion. Measure the displacement of H
@@ -140,7 +142,7 @@ def _topology(symbols, xyz):
         if symbols[c] != "C" or len(links) != 3:
             continue
         hydrogens = [a for a in links if symbols[a] == "H"]
-        heavy = [a for a in links if symbols[a] in ("C", "N")]
+        heavy = [a for a in links if symbols[a] in ("C", "N", "O")]
         if len(hydrogens) != 1 or len(heavy) != 2:
             continue
         h = hydrogens[0]
@@ -217,7 +219,8 @@ class _Projector:
         groups = defaultdict(list)
         for index, name in enumerate(names):
             if name:
-                groups[name].append(index)
+                # CO2 bending and stretching have the same fragment name but different windows.
+                groups[name,index>=self.n_bonds].append(index)
         self.group_keys = list(groups)
         self.group_ids = np.full(len(names), len(groups), dtype=int)
         for code, name in enumerate(self.group_keys):
@@ -253,10 +256,8 @@ class _Projector:
         parts = np.bincount(self.group_ids, weights=weight, minlength=len(self.group_keys)+1)
         idx = int(np.argmax(parts[:-1]))
         share = float(parts[idx])/total
-        if share < .45:
-            return None
         parts[idx] = 0.
-        group = self.group_keys[idx]
+        group,is_angle = self.group_keys[idx]
         rows = np.flatnonzero(self.group_ids == idx)
         # Redundant angles at a moving centre can account for a substantial
         # combined share even when one bond follows almost the entire mode.
@@ -265,10 +266,9 @@ class _Projector:
         primary = float(weight[rows].max())/motion_size
         competitor = float(np.max(weight[self.group_ids != idx], initial=0.))/motion_size
         isolated = primary >= .70 and primary-competitor >= .25
-        if not isolated and share - float(np.max(parts))/total < .10:
+        if not isolated and (share<.45 or share - float(np.max(parts))/total < .10):
             return None
         strong = rows[weight[rows] >= .10*float(weight[rows].max())]
-        is_angle = bool(strong[0] >= self.n_bonds)
         coords = [self.sites[j] for j in strong]
         sites = sorted({atom for site in coords for atom in site})
         prefix = "δ" if is_angle else "ν"
@@ -287,6 +287,8 @@ class _Projector:
         if group == "out_of_plane_ch":
             prefix = "γ"
         label = "C–H" if group in ("in_plane_ch","out_of_plane_ch") else group
+        if group=="single_cc":
+            label="C–C"
         atoms = tuple(self.symbols[i]+str(i+1) for i in sites)
         # Penalize weak projections and withhold ambiguous assignments.
         coverage = min(1., total / (.60*motion_size))

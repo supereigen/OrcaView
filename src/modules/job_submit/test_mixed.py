@@ -187,13 +187,20 @@ class WidgetTests(unittest.TestCase):
             p.write_text("previous")
             p.with_suffix(".out").write_text("old")
 
-            def answer(yes):
+            # Ownership probing now continues on a worker. Respond when Qt actually
+            # displays confirmation, not after an assumed number of milliseconds.
+            watcher=QTimer(d)
+            watcher.setInterval(12)
+            choice=False
+            def answer():
+                yes=choice
                 dialog = app.activeModalWidget()
                 if isinstance(dialog, QMessageBox):
                     for btn in dialog.buttons():
                         if dialog.buttonRole(btn) == (
                             QMessageBox.AcceptRole if yes else QMessageBox.RejectRole
                         ):
+                            watcher.stop()
                             btn.click()
                             return
 
@@ -201,11 +208,13 @@ class WidgetTests(unittest.TestCase):
                 patch.object(QFileDialog, "getSaveFileName", return_value=(str(p), "")),
                 patch.object(d, "_target_available", return_value=True),
             ):
-                QTimer.singleShot(30, lambda: answer(False))
+                watcher.timeout.connect(answer)
+                watcher.start()
                 d._on_generate(run=True)
                 callback.assert_not_called()
                 self.assertEqual(p.read_text(), "previous")
-                QTimer.singleShot(30, lambda: answer(True))
+                choice=True
+                watcher.start()
                 d._on_generate(run=True)
                 callback.assert_called_once()
                 self.assertTrue(callback.call_args.kwargs["overwrite"])

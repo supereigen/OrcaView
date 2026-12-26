@@ -1001,6 +1001,10 @@ class _CanvasChart(QWidget):
         ev.accept()
 
     def mousePressEvent(self, ev) -> None:
+        if ev.button()==Qt.RightButton and not self._plot_rect().contains(ev.position()):
+            self.reset_view()
+            ev.accept()
+            return
         if self._has_data() and self._plot_rect().contains(ev.position()):
             if ev.button() == Qt.MouseButton.RightButton:
                 self._box_start = self._box_end = ev.position()
@@ -1052,9 +1056,13 @@ class _CanvasChart(QWidget):
         if ev.button() == Qt.MouseButton.RightButton and self._box_start is not None:
             r = self._plot_rect()
             box = QRectF(self._box_start, ev.position()).normalized().intersected(r)
+            clicked=(ev.position()-self._box_start).manhattanLength()<5
             self._box_start = self._box_end = None
             self.unsetCursor()
-            if box.width() >= 5 and box.height() >= 5:
+            if clicked:
+                from display.plot_menu import reset_at
+                reset_at(self,ev.position(),r,self.reset_view)
+            elif box.width() >= 5 and box.height() >= 5:
                 x0, y0 = self._to_data(box.bottomLeft(), r)
                 x1, y1 = self._to_data(box.topRight(), r)
                 self._set_view(x0, x1, y0, y1)

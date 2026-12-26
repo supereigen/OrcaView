@@ -75,7 +75,7 @@ class DocumentTabsMixin:
             specs = build_specs(curve) if nmr else build_specs(dict(esd=dict(kind="", state="ready"), esd_curves=[curve]))
             win = open_window(specs, parent=self, start="NMR" if nmr else "ESD")
             win.setWindowTitle(Path(path).name)
-            win.btn_calc_spec.hide()
+            win.allow_calc_input = False
             self._track_child_window(win)
             self.lbl_status.setText(tr("已载入光谱 {file}", file=Path(path).name if nmr else curve["file"]))
 

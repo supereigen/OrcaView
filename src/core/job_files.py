@@ -133,7 +133,7 @@ def reserve(path, approval=None, *, job=None):
     moved = []
     if busy(path, skip=job):
         raise FileExistsError(tr("同名任务正在排队或运行，请等待结束或另存文件。"))
-    if isinstance(approval, Approval):
+    if isinstance(approval, Approval) and approval:
         approval.verify_input(path)
     if snapshot(path) != (approval if approval is not None else {}):
         raise FileExistsError(tr("确认后同名文件已变化，请重新核对。"))
@@ -165,6 +165,9 @@ def reserve(path, approval=None, *, job=None):
                     saved.unlink()
             except OSError:
                 pass
+        from concurrent.futures import CancelledError
+        if moved and isinstance(exc, CancelledError) and all(not b.exists() for _,b in moved):
+            raise
         if moved:
             detail = "\n".join(str(b if b.exists() else a) for a, b in moved)
             raise OSError(tr("{error}\n旧结果位置\n{paths}", error=exc, paths=detail)) from exc

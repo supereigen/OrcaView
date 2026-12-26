@@ -113,17 +113,26 @@ def bounds(default, peaks, width):
             left = low - pad
         if high > right:
             right = high + pad
-    return left, right, min(span, max(5 * width, 1.0e-6))
+    return left, right, 0.0
 
 
 def clamp(x0, x1, bounds):
-    lo, hi, minimum = bounds
-    left, right = sorted((x0, x1))
-    width = min(hi - lo, max(minimum, right - left))
-    if right - left < width:
-        left = left + (right - left - width) * 0.5
-    left = max(lo, min(left, hi - width))
-    return left, left + width
+    lo,hi,_ = bounds
+    left,right=sorted((x0,x1))
+    if not math.isfinite(left) or not math.isfinite(right):
+        return lo,hi
+    span=min(hi-lo,right-left)
+    if left<lo:
+        left,right=lo,lo+span
+    elif right>hi:
+        left,right=hi-span,hi
+    # Only guard precision collapse. The spectral line width does not set a zoom limit.
+    if right<=left:
+        if left>=hi:
+            return math.nextafter(hi,lo),hi
+        return left,math.nextafter(left,hi)
+    return left,right
+
 
 
 def _knots(centers, width, lo, hi):

@@ -64,47 +64,49 @@ class NmrPlot:
         if xmin == xmax or low_y == high_y:
             return
         self._xmin, self._xmax = lines.clamp(xmin, xmax, self._nmr_bounds)
-        # A user can inspect an upper part of a peak, but not an empty band
-        # beyond all signals. Hitting an edge preserves the requested span.
         scale = self._nmr_max
-        span = min(1.55 * scale, max(1.0e-5 * scale, high_y - low_y))
-        lower = max(-0.15 * scale, -0.2 * span)
-        upper = min(scale * 0.999, 1.4 * scale - span)
-        if low_y > 0:
-            x, y = self._nmr_full
-            start, stop = np.searchsorted(x, (self._xmin, self._xmax))
-            if self.fwhm:
-                upper = min(
-                    upper, max(0.0, float(y[start:stop].max(initial=0.0)) - 0.02 * span)
-                )
-        self._ymin = max(lower, min(low_y, upper))
-        self._ymax = self._ymin + span
+        span = min(1.55 * scale, abs(high_y - low_y))
+        bottom = max(-0.15 * scale, min(min(low_y, high_y), 1.4 * scale - span))
+        if bottom + span > bottom:
+            self._ymin, self._ymax = bottom, bottom + span
+
+    def _reset_axes(self):
+        self._drag = self._press = self._rect = self._hover = None
+        self._views.clear()
+        self._reset_view()
+        self.update()
 
     def _nmr_press(self, event):
         pos = event.position()
         self._press = self._rect = self._drag = self._hover = None
-        if not self._pr().contains(pos):
-            return
-        if event.button() in (Qt.LeftButton, Qt.MiddleButton):
+        if event.button() == Qt.RightButton:
+            self._press = pos
+            self._drag = "context"
+        elif self._pr().contains(pos) and event.button() in (
+            Qt.LeftButton,
+            Qt.MiddleButton,
+        ):
             self._drag = "pending" if event.button() == Qt.LeftButton else "move"
             self._press = pos
             self._start_limits = self._xmin, self._xmax, self._ymin, self._ymax
-        elif event.button() == Qt.RightButton:
-            self._drag, self._press = "rect", pos
         event.accept()
 
     def _nmr_move(self, pos):
-        if self._drag == "rect":
-            self._rect = QRectF(self._press, pos).normalized().intersected(self._pr())
+        offset = pos - self._press
+        if self._drag == "context":
+            return
+        if self._drag == "pending":
+            if offset.manhattanLength() < QApplication.startDragDistance():
+                return
+            self._drag = "box"
+        if self._drag == "box":
+            box = QRectF(self._press, pos).normalized().intersected(self._pr())
+            if box.height() <= 4 and box.width() > 4:
+                box.setTop(self._pr().top())
+                box.setBottom(self._pr().bottom())
+            self._rect = box
             self.update()
             return
-        offset = pos - self._press
-        if (
-            self._drag == "pending"
-            and offset.manhattanLength() < QApplication.startDragDistance()
-        ):
-            return
-        self._drag = "move"
         a, b, c, d = self._start_limits
         dx = offset.x() * (b - a) / self._pr().width()
         dy = offset.y() * (d - c) / self._pr().height()
@@ -114,7 +116,20 @@ class NmrPlot:
     def _nmr_release(self, event):
         if self._press is not None:
             self._nmr_move(event.position())
-        if self._drag == "pending" and event.button() == Qt.LeftButton:
+        if self._drag == "context" and event.button() == Qt.RightButton:
+            from display.plot_menu import reset_at
+
+            if (
+                event.position() - self._press
+            ).manhattanLength() < QApplication.startDragDistance():
+                reset_at(
+                    self,
+                    event.position(),
+                    self._pr(),
+                    self._reset_axes,
+                    self.zoom_out if self._views else None,
+                )
+        elif self._drag == "pending" and event.button() == Qt.LeftButton:
             hit = self._stick_at(event.position())
             if hit is not None:
                 self.select_peak(hit, emit=True, ensure_visible=False)
@@ -126,16 +141,21 @@ class NmrPlot:
             self.zoom_box(self._rect)
         self._press = self._rect = self._drag = None
         self.update()
+        event.accept()
 
     def _nmr_wheel(self, pos, factor):
         if not self._pr().contains(pos):
             return
-        lo, hi, minimum = self._nmr_bounds
+        lo, hi, _ = self._nmr_bounds
         current = self._xmax - self._xmin
-        width = min(hi - lo, max(current * factor, minimum))
-        if math.isclose(width, current, rel_tol=1.0e-12):
-            return
         anchor = self._px_to_x(pos.x())
+        width = min(hi - lo, max(current * factor, math.ulp(anchor) * 4))
+        if (
+            current <= 0
+            or (factor < 1 and width >= current)
+            or math.isclose(width, current, rel_tol=1.0e-12)
+        ):
+            return
         left = anchor - (anchor - self._xmin) * (width / current)
         self._xmin, self._xmax = self._x_view(left, left + width)
         self.update()

@@ -357,6 +357,16 @@ class WindowTests(unittest.TestCase):
             self.assertGreaterEqual(plot._xmin, 0.)
             if delta == 120:
                 self.assertLess(plot._xmax - plot._xmin, prior)
+        from PySide6.QtWidgets import QMenu
+        QTest.mouseClick(plot, right, pos=center)
+        menu = plot.findChild(QMenu, "plotMenu")
+        self.assertIsNotNone(menu)
+        menu.actions()[0].trigger()
+        menu.close()
+        self.assertEqual((plot._xmin, plot._xmax, plot._ymin, plot._ymax), original)
+        plot._set_view(2., 5., 1., 32.)
+        QTest.mouseClick(plot, right, pos=QPoint(2, 2))
+        self.assertEqual((plot._xmin, plot._xmax, plot._ymin, plot._ymax), original)
         QTest.mouseDClick(plot, left, pos=center)
         self.assertEqual((plot._xmin, plot._xmax, plot._ymin, plot._ymax), original)
         QTest.mouseClick(plot, left, pos=center)
@@ -1016,22 +1026,29 @@ Maximum memory used throughout the entire GRAD-calculation: 215.8 MB
 
         self.assertLessEqual(win._log_view.document().blockCount(), 4000)
         from PySide6.QtTest import QTest
-        for _ in range(500):
-            if win._reading is None:
-                break
-            QTest.qWait(10)
-        self.assertIsNone(win._reading)
-        self.assertIn("LOG_LINE_06500", win._log_view.toPlainText())
-        self.assertNotIn("LOG_LINE_00042", win._log_view.toPlainText())
 
-        # Full-history search still finds line 42; clearing search restores latest 4,000-line ring
+        def wait_for_line(token):
+            # Search is debounced. A simultaneous poll holds the reader until
+            # the next snapshot, so processing a single Qt event is insufficient.
+            for _ in range(500):
+                if win._reading is None and not win._log_debounce.isActive():
+                    if not win._log_view.document().find(token).isNull():
+                        break
+                QTest.qWait(10)
+            self.assertIsNone(win._reading)
+            self.assertIn(token, win._log_view.toPlainText())
+            self.assertLessEqual(win._log_view.document().blockCount(), 4000)
+
+        wait_for_line("LOG_LINE_06500")
+        self.assertNotIn("LOG_LINE_00042", win._log_view.toPlainText())
         win._log_search.setText("marker_early")
-        app.processEvents()
-        self.assertIn("LOG_LINE_00042", win._log_view.toPlainText())
-        win._log_search.setText("")
-        app.processEvents()
-        self.assertLessEqual(win._log_view.document().blockCount(), 4000)
-        self.assertIn("LOG_LINE_06500", win._log_view.toPlainText())
+        wait_for_line("LOG_LINE_00042")
+        self.assertNotIn("LOG_LINE_06500", win._log_view.toPlainText())
+        # Clear while a read is outstanding, even on fast machines.
+        win._tick()
+        win._log_search.clear()
+        wait_for_line("LOG_LINE_06500")
+        self.assertNotIn("LOG_LINE_00042", win._log_view.toPlainText())
 
         win.close()
         del win
