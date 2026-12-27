@@ -49,6 +49,7 @@ class _WorkerPool:
 
 _BRIDGE = _Bridge()
 _POOL = _WorkerPool(4, "OrcaView")
+_PREFETCH = _WorkerPool(1,"OrcaPrefetch")
 _CONTROL = _WorkerPool(2, "OrcaControl")
 _SSH = _WorkerPool(4, "OrcaSSH")
 
@@ -83,7 +84,7 @@ def run_in_background(fn: Callable, args: tuple = (),
                       on_done: Callable[[Any, Exception | None], None] | None = None,
                       on_error: Callable[[Exception], None] | None = None, *,
                       kwargs: dict | None = None, control: bool = False,
-                      ssh: bool = False, token: CancellationToken | None = None) -> None:
+                      ssh: bool = False, speculative: bool = False, token: CancellationToken | None = None) -> None:
     """在后台线程跑 fn(*args)，完成后在主线程调用 on_done(result, err)。
 
     模块永远不需要自己造线程 —— 用这一个就够（奥卡姆剃刀）。
@@ -115,7 +116,7 @@ def run_in_background(fn: Callable, args: tuple = (),
             except RuntimeError:
                 pass
 
-    (_SSH if ssh else _CONTROL if control else _POOL).submit(worker)
+    (_SSH if ssh else _CONTROL if control else _PREFETCH if speculative else _POOL).submit(worker)
 
 
 def _dispatch(payload):

@@ -36,6 +36,8 @@ _GRID_LOOKUP = {g.upper(): g for g in GRID_LEVELS if g}
 _TASK_KW_BY_KEY = {key: kw for _lbl, kw, key in TASKS}
 
 
+from core.orca_syntax import uncomment
+
 def default_memory_path() -> Path:
     base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
     folder = Path(base) / "OrcaView"
@@ -163,6 +165,8 @@ _NESTED_SUBBLOCKS = frozenset({
 
 def _extract_block(section: str, block_name: str) -> tuple[str, str]:
     """从单步 .inp 文本中提取 `%block_name ... end` 内容（支持单行 end 与 Constraints/Scan/NewGTO 嵌套子块）。"""
+    if "%"+block_name.casefold() not in section.casefold():
+        return "",section
     start_re = re.compile(rf"^[ \t]*%{re.escape(block_name)}\b(.*)$", re.I)
     bodies: list[str] = []
     kept_lines: list[str] = []
@@ -170,7 +174,10 @@ def _extract_block(section: str, block_name: str) -> tuple[str, str]:
     depth = 0
 
     for raw_ln in section.splitlines(keepends=True):
-        code = raw_ln.split("#", 1)[0].strip()
+        if not depth and not raw_ln.lstrip().startswith(("%","#")):
+            kept_lines.append(raw_ln)
+            continue
+        code = uncomment(raw_ln).strip()
         if depth == 0:
             m = start_re.match(code)
             if not m:
@@ -208,6 +215,28 @@ def _extract_block(section: str, block_name: str) -> tuple[str, str]:
     if depth > 0 and cur_body:
         bodies.append("".join(cur_body).strip("\r\n"))
     return "\n".join(b for b in bodies if b), "".join(kept_lines)
+
+
+def _route_tokens(section,cfg):
+    route_tokens: list[str] = []
+    saw_bang = False
+    for raw in section.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("#") and not saw_bang and not s.startswith("# <<<") and not s.startswith("# (Inherits"):
+            if not cfg["title"]:
+                cfg["title"] = s.lstrip("#").strip()
+            continue
+        if s.startswith("!"):
+            saw_bang = True
+            body = uncomment(s.lstrip("!")).strip()
+            # Commas within a solvent name or Pople basis are significant.
+            for tok in re.findall(r"(?:[^\s,()]|\([^()]*\))+", body):
+                if tok:
+                    route_tokens.append(tok)
+
+    return route_tokens
 
 
 def _parse_single_job_section(
@@ -313,23 +342,7 @@ def _parse_single_job_section(
     }
 
     # 1) 首行标题注释 + `!` 路线行 + 几何头电荷/多重度
-    route_tokens: list[str] = []
-    saw_bang = False
-    for raw in section.splitlines():
-        s = raw.strip()
-        if not s:
-            continue
-        if s.startswith("#") and not saw_bang and not s.startswith("# <<<") and not s.startswith("# (Inherits"):
-            if not cfg["title"]:
-                cfg["title"] = s.lstrip("#").strip()
-            continue
-        if s.startswith("!"):
-            saw_bang = True
-            body = s.lstrip("!").split("#", 1)[0].strip()
-            # Commas within a solvent name or Pople basis are significant.
-            for tok in re.findall(r"(?:[^\s,()]|\([^()]*\))+", body):
-                if tok:
-                    route_tokens.append(tok)
+    route_tokens = _route_tokens(section,cfg)
 
     m_geom = re.search(r"(?im)^[ \t]*\*[ \t]*(xyz|int|gzmt|xyzfile)[ \t]+([-+]?\d+)[ \t]+(\d+)", section)
     if m_geom:
@@ -511,12 +524,14 @@ def _parse_single_job_section(
 
     # 3) 解析 `%` 块
     work = re.sub(r"(?m)^([ \t]*)%[ \t]+(?=[a-zA-Z])",r"\1%",section)
-    m_pal_inline = re.search(r"(?is)%pal\b[\s\S]*?\bnprocs(?:_world)?(?:\s*=\s*|\s+)(\d+)\b[\s\S]*?\bend\b", work)
+    code=uncomment(work)
+    m_pal_inline = re.search(r"(?is)%pal\b[\s\S]*?\bnprocs(?:_world)?(?:\s*=\s*|\s+)(\d+)\b[\s\S]*?\bend\b", code)
     if m_pal_inline:
         cfg["nprocs"] = max(1, int(m_pal_inline.group(1)))
         work = re.sub(r"(?is)^[ \t]*%pal\b[\s\S]*?\bend\b[ \t]*\r?\n?", "", work, flags=re.M)
 
-    m_mc = re.search(r"(?im)^[ \t]*%maxcore\s+(\d+)[ \t]*\r?\n?", work)
+    code=uncomment(work)
+    m_mc = re.search(r"(?im)^[ \t]*%maxcore\s+(\d+)[ \t]*\r?\n?", code)
     if m_mc:
         cfg["maxcore"] = max(128, int(m_mc.group(1)))
         work = re.sub(r"(?im)^[ \t]*%maxcore\s+\d+[ \t]*\r?\n?", "", work)
@@ -802,6 +817,7 @@ def parse_inp_to_jobs(
     *,
     default_nprocs: int = 16,
     default_maxcore: int = 1500,
+    step_cache=None,
 ) -> list[dict]:
     """将完整 `.inp` 文件（含单任务或多步 `$new_job`）解析为 `JobSubmitDialog._jobs` 列表。"""
     text = (inp_text or "").replace("\r\n", "\n").strip()
@@ -811,17 +827,24 @@ def parse_inp_to_jobs(
     jobs: list[dict] = []
     cur_q, cur_m = 0, 1
     cur_np, cur_mc = default_nprocs, default_maxcore
+    import copy
+    if step_cache is not None:
+        for n in tuple(step_cache):
+            if n>=len(raw_sections):
+                del step_cache[n]
     for idx, sec in enumerate(raw_sections):
         if not sec.strip():
             continue
-        job = _parse_single_job_section(
-            sec,
-            step_idx=idx,
-            default_charge=cur_q,
-            default_mult=cur_m,
-            default_nprocs=cur_np,
-            default_maxcore=cur_mc,
-        )
+        key=(sec,cur_q,cur_m,cur_np,cur_mc)
+        cached=step_cache.get(idx) if step_cache is not None else None
+        if cached and cached[0]==key:
+            job=copy.deepcopy(cached[1])
+        else:
+            job = _parse_single_job_section(
+                sec, step_idx=idx, default_charge=cur_q, default_mult=cur_m,
+                default_nprocs=cur_np, default_maxcore=cur_mc)
+            if step_cache is not None:
+                step_cache[idx]=(key,copy.deepcopy(job))
         cur_q = int(job["charge"])
         cur_m = int(job["mult"])
         cur_np = int(job["nprocs"])

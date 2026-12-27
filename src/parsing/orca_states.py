@@ -245,7 +245,8 @@ JOB_FLAGS: tuple[tuple[str, str], ...] = (
     ("casscf", "CASSCF RESULTS"), ("thermo", "THERMOCHEMISTRY"),
 )
 
-_ENERGY_RE = re.compile(rf"FINAL SINGLE POINT ENERGY\s+({_NUM})")
+from core.orca_syntax import ENERGY, runtime
+_ENERGY_RE = re.compile(ENERGY)
 
 
 def job_bounds(marks):
@@ -261,6 +262,7 @@ def split_jobs(text: str) -> list[dict]:
 
     单作业返回空列表（调用方据此判断是否为多作业输出）。
     """
+    text=runtime(text)
     marks = [(m.start(), int(m.group(1))) for m in JOB_MARKER_RE.finditer(text)]
     if not marks:
         return []

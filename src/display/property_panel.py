@@ -293,7 +293,8 @@ class PropertyPanel:
             )
         if key == "vibration":
             displacements = meta["normal_modes"][self.mode.currentData()]["vectors"]
-            return np.linalg.norm(displacements, axis=1), tr("相对值"), False
+            from core.mode_vectors import column_array
+            return np.linalg.norm(column_array(displacements), axis=1), tr("相对值"), False
         if key in ("force", "gradient"):
             vector = np.asarray(meta[key + "_vectors"])
             component = self.component.currentData()

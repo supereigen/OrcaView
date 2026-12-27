@@ -31,7 +31,8 @@ def _f(s: str) -> float:
 def _sections(text: str) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     cur = None
-    for raw in text.splitlines():
+    import io
+    for raw in io.StringIO(text):
         line = raw.strip()
         if line.startswith("$"):
             cur = line[1:].split()[0].lower() if len(line) > 1 else None
@@ -44,7 +45,7 @@ def _sections(text: str) -> dict[str, list[str]]:
             if cur:
                 out[cur] = []
             continue
-        if cur is not None:
+        if cur in ("normal_modes","atoms","act_energy","vibrational_frequencies","ir_spectrum","multiplicity"):
             out[cur].append(raw)
     return out
 
@@ -53,31 +54,9 @@ def looks_like_hess(text: str) -> bool:
     return "$orca_hessian_file" in text or ("$hessian" in text and "$atoms" in text)
 
 
-def _matrix(lines: list[str], n_rows: int) -> dict[int, list[float]]:
-    """ORCA 分块矩阵：列号行 + 「行号 值…」数据行，返回 {列号: 长度 n_rows 的列向量}。"""
-    cols: dict[int, list[float]] = {}
-    cur: list[int] = []
-    for line in lines:
-        parts = line.split()
-        if not parts:
-            continue
-        if all(p.isdigit() for p in parts):
-            if len(parts) == 2 and not cols and not cur:
-                continue   # 维度行「3N 3N」
-            cur = [int(p) for p in parts]
-            for c in cur:
-                cols.setdefault(c, [0.0] * n_rows)
-            continue
-        if cur and parts[0].isdigit() and len(parts) == len(cur) + 1:
-            r = int(parts[0])
-            if 0 <= r < n_rows:
-                try:
-                    vals = [_f(x) for x in parts[1:]]
-                except ValueError:
-                    continue
-                for c, v in zip(cur, vals):
-                    cols[c][r] = v
-    return cols
+def _matrix(lines, n_rows):
+    from core.mode_vectors import columns
+    return columns(lines,n_rows,hess=True)
 
 
 def parse_hess(path: str | Path) -> dict:
@@ -154,7 +133,7 @@ def parse_hess(path: str | Path) -> dict:
             normal_modes.append({
                 "mode": idx, "freq": f.get("freq"), "imaginary": f.get("imaginary", False),
                 "kind": f.get("kind", "vibration"),
-                "vectors": [[vec[3 * a], vec[3 * a + 1], vec[3 * a + 2]] for a in range(n_atoms)],
+                "vectors": vec,
             })
 
     multiplicity = None
@@ -164,6 +143,9 @@ def parse_hess(path: str | Path) -> dict:
             multiplicity = int(m.group(0))
             break
 
+    complete = bool(n_atoms and (sec["atoms"][0].strip()==str(n_atoms)) and
+                    len(normal_modes)==n_dof and len(raw_freqs)==n_dof and
+                    {idx for idx,_ in raw_freqs}==set(range(n_dof)))
     geometry = [{k: a[k] for k in ("symbol", "x", "y", "z")} for a in atoms]
     return {
         "schema_version": SCHEMA_VERSION,
@@ -178,7 +160,7 @@ def parse_hess(path: str | Path) -> dict:
         "atomic_masses": [a["mass"] for a in atoms],
         "frames": [{"atoms": geometry}] if geometry else [],
         "task": "freq",
-        "terminated_normally": True,
+        "terminated_normally": complete, "hess_complete":complete,
         "frequencies": freqs,
         "normal_modes": normal_modes,
         "multiplicity": multiplicity,

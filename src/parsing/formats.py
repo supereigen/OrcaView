@@ -58,58 +58,37 @@ def parse_xyz(path: str | Path) -> dict:
     return out
 
 
-def parse_inp(path: str | Path) -> dict:
-    p = Path(path)
-    text = _read_text_auto(p)
-    routes = [m.group(1).strip() for m in re.finditer(r"^\s*!\s*(.+)$", text, re.M)]
-    route = " ".join(routes) if routes else None
-    bohr = bool(route and "BOHRS" in route.upper())
-    factor = BOHR_TO_ANGSTROM if bohr else 1.0
-
-    nprocs = None
-    mp = re.search(r"%pal[\s\S]*?nprocs\s+(\d+)", text, re.I)
-    if mp:
-        nprocs = int(mp.group(1))
-    elif route:
-        mp2 = re.search(r"\bPAL(\d+)\b", route, re.I)
-        if mp2:
-            nprocs = int(mp2.group(1))
-
-    maxcore = None
-    mc = re.search(r"%maxcore\s+(\d+)", text, re.I)
-    if mc:
-        maxcore = float(mc.group(1))
-
-    charge, mult = 0, 1
-    atoms: list[dict] = []
-    mx = re.search(r"^\s*\*\s*xyzfile\s+([-+]?\d+)\s+(\d+)\s+(\S+)", text, re.I | re.M)
-    if mx:
-        charge, mult = int(mx.group(1)), int(mx.group(2))
-        ext_xyz = p.parent / mx.group(3).strip('"\'')
-        if ext_xyz.is_file():
-            frs = parse_xyz_frames(ext_xyz)
-            atoms = frs[-1]["atoms"] if frs else []
-    else:
-        mi = re.search(r"^\s*\*\s*xyz\s+([-+]?\d+)\s+(\d+)", text, re.I | re.M)
-        if mi:
-            charge, mult = int(mi.group(1)), int(mi.group(2))
-            for line in text[mi.end():].splitlines():
-                s = line.strip()
-                if s.startswith("*"):
-                    break
-                parts = s.split()
-                if len(parts) >= 4 and parts[0].capitalize() in ELEMENTS:
-                    try:
-                        x, y, z = (float(parts[k].replace("D", "E")) * factor for k in (1, 2, 3))
-                        atoms.append({"symbol": parts[0].capitalize(), "x": x, "y": y, "z": z})
-                    except ValueError:
-                        continue
+def parse_inp(path: str | Path, *, step=1, replacement=None) -> dict:
+    from core.orca_coordinates import NEW_JOB, INPUT_HEADER, read_centers, input_meta, attributes
+    from core.orca_syntax import uncomment
+    p=Path(path)
+    sections=NEW_JOB.split(_read_text_auto(p).lstrip("\ufeff"))
+    if not 1<=step<=len(sections):
+        raise ValueError(step)
+    text=uncomment(sections[step-1])
+    meta=input_meta(text)
+    route=meta.get("route")
+    charge,mult=meta["charge"],meta["multiplicity"]
+    header=INPUT_HEADER.search(text)
+    centers=[]
+    if header and (header[1].lower()!="xyzfile" or (header[4] or "").strip()):
+        centers=read_centers(text,p.parent,replacement=replacement)
+    atoms=[dict(symbol=c.symbol,**dict(zip("xyz",c.xyz))) for c in centers]
+    nprocs=maxcore=None
+    for part in sections[:step]:
+        code=uncomment(part)
+        procs=re.search(r"(?is)%pal\b(?:(?!\bend\b).)*?\bnprocs\s*=?\s*(\d+)",code)
+        procs=procs or re.search(r"\bPAL(\d+)\b",input_meta(code)["route"],re.I)
+        if procs:
+            nprocs=int(procs[1])
+        if memory:=re.search(r"(?im)^\s*%maxcore\s+(\d+)",code):
+            maxcore=float(memory[1])
 
     return {
         "schema_version": 2,
         "source_path": str(p),
         "source_file": p.name,
-        "file_kind": "orca_inp",
+        "file_kind": "orca_inp", "job":step, **attributes(centers),
         "route": route,
         "charge": charge,
         "multiplicity": mult,

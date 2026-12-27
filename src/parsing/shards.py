@@ -21,7 +21,7 @@ from typing import Any
 from core.settings import cache_dir, source_cache_key
 from core.cancellation import parsing_checkpoint
 
-CACHE_REVISION = 14
+CACHE_REVISION = 15
 MOLDEN_REVISION = 2
 OPT_FRAME_REVISION = 1
 
@@ -240,6 +240,11 @@ def read_cached_sharded_json(
     ):
         return None
 
+    if doc.get("is_md"):
+        from .orca_extras import md_dependencies
+        previous=doc.get("md_dependencies",{})
+        if not isinstance(previous,dict) or md_dependencies(src,previous)!=previous:
+            return None
     shards = {} if summary_only else doc.get("shards") or {}
     if not isinstance(shards, dict):
         return None

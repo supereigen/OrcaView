@@ -23,6 +23,8 @@ from core.nmr_records import read_nmr
 from core.textio import char_width, detect_encoding, read_text
 from core.frequencies import classify
 from .output_scope import Scope
+from .frame_scope import atoms_of, property_scope, read_frames
+from core.orca_syntax import ECHO, number, runtime
 from core.display_metadata import from_output as display_records
 from .esd import read_esd
 from .orca_extras import (
@@ -96,7 +98,7 @@ def _meta_from_head(text_head: str) -> dict:
             re.search(_OPT_ROUTE_PAT, u) is not None
             and not (is_ts or is_irc or is_scan or is_neb)
         )
-    if not is_scan and re.search(r"^\s*\|\s*\d+>\s*Scan\b", text_head, re.I | re.M):
+    if not is_scan and re.search(r"^[ \t]*\|[ \t]*\d+>[ \t]*Scan\b", text_head, re.I | re.M):
         is_scan = True
     if not is_neb and "NEB OPTIMIZATION" in text_head:
         is_neb = True
@@ -145,41 +147,19 @@ def _input_echo_from_text(text_head: str) -> str | None:
     return None
 
 
-def _neb_frames_from_text(text: str) -> list[dict]:
-    """NEB / xTB2 输出兜底几何提取（REACTANT / SADDLE POINT / PRODUCT (ANGSTROEM)）。"""
-    frames: list[dict] = []
-    for m in re.finditer(r"(?:REACTANT|SADDLE POINT|PRODUCT)\s*\(ANGSTROEM\)", text):
-        end = min(len(text), m.start() + 200_000)
-        atoms = _parse_geometry_block(_frame_text(text,m.start(),end), False)
-        if atoms:
-            label = m.group(0).split("(")[0].strip()
-            frames.append({"atoms": atoms, "label": label})
-    return frames
+def geometry_from_output(text):
+    """Use exactly the main reader's last invocation and job when importing for editing."""
+    text=text[Scope(text).last_run()[0]:]
+    text=runtime(text)
+    jobs=split_jobs(text)
+    if jobs:
+        text=text[jobs[-1]["offset"]:]
+    frames,idx,_,_=read_frames(Scope(text),_mark_cycle_frames,preview=True)
+    return frames[idx]["atoms"] if frames else []
 
 
 def _frames_from_text(text: str) -> list[dict]:
-    frames: list[dict] = []
-    positions = []
-    for m in re.finditer(r"CARTESIAN COORDINATES \(ANGSTROEM\)", text):
-        end = min(len(text), m.start() + 1_000_000)
-        atoms = _parse_geometry_block(_frame_text(text,m.start(),end), False)
-        if atoms:
-            frames.append({"atoms": atoms})
-            positions.append(m.start())
-    if not frames:
-        for m in re.finditer(r"CARTESIAN COORDINATES \(A\.U\.\)", text):
-            end = min(len(text), m.start() + 1_000_000)
-            atoms = _parse_geometry_block(_frame_text(text,m.start(),end), True)
-            if atoms:
-                frames.append({"atoms": atoms})
-                positions.append(m.start())
-    if frames:
-        _mark_cycle_frames(frames, positions,
-                           (m.start() for m in re.finditer("GEOMETRY OPTIMIZATION CYCLE", text)),
-                           (m.start() for m in re.finditer("FINAL ENERGY EVALUATION", text)))
-    if not frames:
-        frames = _neb_frames_from_text(text)
-    return frames
+    return read_frames(Scope(runtime(text)), _mark_cycle_frames)[0]
 
 
 def _mark_cycle_frames(frames, positions, cycles, finals=()) -> None:
@@ -642,9 +622,15 @@ def _vibration_result(source, n_atoms: int, encoding: str | None = None, *, prov
             }
         )
 
-    normal = section("NORMAL MODES", 50_000_000, "IR SPECTRUM", "RAMAN SPECTRUM",
-                     "VCD SPECTRUM", "THERMOCHEMISTRY") if n_atoms else ""
-    vectors = _normal_modes_from_text(normal, n_atoms)
+    matrix=heading("NORMAL MODES",start,stop)
+    vectors={}
+    if matrix>=0 and n_atoms:
+        limit=stop
+        for marker in ("IR SPECTRUM","RAMAN SPECTRUM","VCD SPECTRUM","THERMOCHEMISTRY","VIBRATIONAL FREQUENCIES"):
+            next_block=source.find(token(marker),matrix,limit)
+            if next_block>=0:
+                limit=next_block
+        vectors=_mode_columns(source,matrix,limit,n_atoms,encoding)
     raman = _raman_from_text(section("RAMAN SPECTRUM", max(40_000, n_atoms * 240),
                                     "VCD SPECTRUM", "THERMOCHEMISTRY"))
     vcd = parse_vcd(section("VCD SPECTRUM CALCULATION", 40_000) or section("VCD SPECTRUM", 40_000))
@@ -690,47 +676,30 @@ def _vibration_result(source, n_atoms: int, encoding: str | None = None, *, prov
     return freqs,modes,raman,vcd,thermo
 
 
-def _normal_modes_from_text(text: str, n_atoms: int) -> dict[int, list[list[float]]]:
-    if n_atoms <= 0:
-        return {}
-    i = text.find("NORMAL MODES")
-    if i < 0:
-        return {}
-    end = text.find("IR SPECTRUM", i)
-    if end < 0:
-        end = min(len(text), i + 50_000_000)
-    n_dof = 3 * n_atoms
-    cols_map: dict[int, list[float]] = {}
-    filled: dict[int, int] = {}
-    cur_cols: list[int] = []
-    for line in text[i:end].splitlines():
-        parts = line.split()
-        if not parts:
-            continue
-        if all(p.isdigit() for p in parts):
-            cur_cols = [int(p) for p in parts]
-            for c in cur_cols:
-                if c < n_dof:
-                    cols_map.setdefault(c, [0.0] * n_dof)
-                    filled.setdefault(c, 0)
-            continue
-        if cur_cols and parts[0].isdigit() and len(parts) == len(cur_cols) + 1:
-            row_idx = int(parts[0])
-            if 0 <= row_idx < n_dof:
-                try:
-                    vals = [float(x.replace("D", "E")) for x in parts[1:]]
-                except ValueError:
-                    continue
-                for c, v in zip(cur_cols, vals):
-                    if c in cols_map and filled[c] == row_idx:
-                        cols_map[c][row_idx] = v
-                        filled[c] += 1
-    out: dict[int, list[list[float]]] = {}
-    for mode_idx, vec in cols_map.items():
-        if filled[mode_idx] != n_dof:
-            continue
-        out[mode_idx] = [[vec[3 * a], vec[3 * a + 1], vec[3 * a + 2]] for a in range(n_atoms)]
-    return out
+def _mode_columns(source,start,end,n_atoms,encoding):
+    from core.mode_vectors import columns
+    from codecs import getincrementaldecoder
+
+    def lines():
+        tail=""
+        decoder=getincrementaldecoder(encoding)(errors="replace") if encoding else None
+        for pos in range(start,end,262144):
+            parsing_checkpoint()
+            block=source[pos:min(pos+262144,end)]
+            if decoder:
+                block=decoder.decode(block,final=pos+262144>=end)
+            batch=(tail+block).split("\n")
+            tail=batch.pop()
+            yield from batch
+        if tail:
+            yield tail
+    return columns(lines(),3*n_atoms)
+
+
+def _normal_modes_from_text(text,n_atoms):
+    start=text.find("NORMAL MODES")
+    stop=text.find("IR SPECTRUM",start)
+    return _mode_columns(text,start,len(text) if stop<0 else stop,n_atoms,None) if start>=0 else {}
 
 
 def _assemble_normal_modes(freqs: list[dict], modes: dict[int, list[list[float]]],
@@ -741,7 +710,7 @@ def _assemble_normal_modes(freqs: list[dict], modes: dict[int, list[list[float]]
     out: list[dict] = []
     for m_idx in sorted(modes.keys()):
         vecs = modes[m_idx]
-        if len(vecs) != n_atoms:
+        if (vecs.get("n") if isinstance(vecs,dict) else len(vecs)) != n_atoms:
             continue
         fi = freq_by_mode.get(m_idx)
         out.append({
@@ -830,7 +799,7 @@ def _charges_from_text(text: str) -> dict:
                 elif out["mbis"] and not line.strip():
                     break
     out["hirshfeld"] = parse_hirshfeld(text)
-    marker = list(re.finditer(r"(?im)^\s*CHELPG Charges\s*$",text))
+    marker = list(re.finditer(r"(?im)^[ \t]*CHELPG Charges\s*$",text))
     if marker:
         rows=[]
         for line in text[marker[-1].end():].splitlines():
@@ -1082,21 +1051,7 @@ def _frame_text(source, start, stop, encoding=None):
 
 
 def _parse_frame_atoms(block: str, bohr: bool) -> list[dict]:
-    factor = BOHR_TO_ANGSTROM if bohr else 1.0
-    atoms, started = [], False
-    for line in block.splitlines():
-        parts = line.split()
-        if len(parts) >= 4 and parts[0].capitalize() in _ELM:
-            try:
-                x, y, z = (float(parts[i].replace("D", "E")) for i in (1, 2, 3))
-            except ValueError:
-                break
-            atoms.append({"symbol": parts[0].capitalize(),
-                          "x": x * factor, "y": y * factor, "z": z * factor})
-            started = True
-        elif started:
-            break
-    return atoms
+    return atoms_of(block, bohr)
 
 
 def _find_all(mm, needle: bytes) -> list[int]:
@@ -1117,32 +1072,19 @@ def _find_all(mm, needle: bytes) -> list[int]:
 
 
 def _frames_from_mmap(mm, enc: str) -> list[dict]:
-    ang = "CARTESIAN COORDINATES (ANGSTROEM)".encode(enc)
-    positions = _find_all(mm, ang)
-    bohr = False
-    if not positions:
-        positions = _find_all(mm, "CARTESIAN COORDINATES (A.U.)".encode(enc))
-        bohr = True
-    frames: list[dict] = []
-    parsed_positions = []
-    for i, pos in enumerate(positions):
-        checkpoint()
-        end = (positions[i + 1] if i + 1 < len(positions)
-               else min(len(mm), pos + 4 * 1024 * 1024))
-        atoms = _parse_geometry_block(_frame_text(mm,pos,end,enc), bohr)
-        if atoms:
-            frames.append({"atoms": atoms})
-            parsed_positions.append(pos)
-    starts = _find_all(mm, "GEOMETRY OPTIMIZATION CYCLE".encode(enc))
-    _mark_cycle_frames(frames, parsed_positions, starts,
-                       _find_all(mm, "FINAL ENERGY EVALUATION".encode(enc)) if starts else ())
-    return frames
+    return read_frames(Scope(mm, enc), _mark_cycle_frames)[0]
 
 
 class _JobWindow:
     """Bound existing mmap scanners to a single calculation without copying its text."""
     def __init__(self, source, start, size):
         self.source, self.start, self.size = source, start, size
+        self.output_encoding = None
+
+    def output(self, encoding, start=0, end=None):
+        result = _JobWindow(self.source,self.start+start,(self.size if end is None else end)-start)
+        result.output_encoding=encoding
+        return result
 
     def __len__(self):
         return self.size
@@ -1168,6 +1110,16 @@ class _JobWindow:
             hi = b if reverse else min(b, a+step+overlap)
             pos = search(needle, self.start+lo, self.start+hi)
             if pos >= 0:
+                if self.output_encoding:
+                    w=char_width(self.output_encoding)
+                    prefix=self.source[max(self.start,pos-1024*w):pos]
+                    if "|".encode(self.output_encoding) in prefix and ECHO.match(
+                        prefix.decode(self.output_encoding,errors="replace").rsplit("\n",1)[-1]):
+                        if reverse:
+                            b=pos-self.start
+                        else:
+                            a=pos-self.start+len(needle)
+                        continue
                 return pos-self.start
             if reverse:
                 b -= step
@@ -1180,6 +1132,25 @@ class _JobWindow:
 
     def rfind(self, needle, start=0, end=None):
         return self._locate(needle, start, end, True)
+
+
+def _without_blank_tail(mm, enc):
+    """Trim only long, line-terminated padding, in bounded windows."""
+    scope=Scope(mm,enc)
+    stop=len(mm)
+    if stop<4096 or scope.read(max(0,stop-4096),stop).strip():
+        return mm
+    while stop:
+        parsing_checkpoint()
+        at=max(0,stop-131072)
+        chunk=scope.read(at,stop)
+        if chunk.strip():
+            # Preserve genuine delimiters. UTF-8 code points need not be one byte.
+            count=len(chunk)-len(chunk.rstrip(" \t\r\n"))
+            stop-=count*scope.width
+            break
+        stop=at
+    return _JobWindow(mm.source,mm.start,min(len(mm),stop+8*scope.width))
 
 
 def _job_metadata(jobs, echo, read_head):
@@ -1205,6 +1176,10 @@ def _parse_text(text: str, encoding: str, path: Path,
     checkpoint()
     if progress:
         progress(25, "嗅探 ORCA 版本与基本元信息")
+    # Long blank padding from interrupted writers must not turn multiline
+    # regular expressions into unbounded whitespace backtracking.
+    if len(text)>4096 and not text[-4096:].strip():
+        text=text.rstrip()+"\n\n"
     run_start, run_number = Scope(text).last_run()
     text = text[run_start:]
     head = text[:65536]
@@ -1212,7 +1187,7 @@ def _parse_text(text: str, encoding: str, path: Path,
     mver = re.search(r"Program Version\s+(\S+)", head)
     rule = rule_for(major)
 
-    jobs = split_jobs(text)
+    jobs = split_jobs(runtime(text))
     input_echo = _input_echo_from_text(text[:200_000])
     emission = read_esd(Scope(text), jobs, input_echo, path)
     if jobs:
@@ -1222,56 +1197,45 @@ def _parse_text(text: str, encoding: str, path: Path,
         meta = _meta_from_head(text[:200_000])
     origin = Scope(text).metadata(run_number,run_start+(jobs[-1]["offset"] if jobs else 0),
                                   jobs[-1]["job"] if jobs else 1)
-    energies = re.findall(rule.energy_re, text)
-    final_energy = float(energies[-1]) if energies else None
-
-    atoms: list[dict] = []
-    marker_positions = [m.start() for m in re.finditer(re.escape(rule.geometry_marker), text)]
-    if not marker_positions:
-        marker_positions = [m.start() for m in re.finditer(r"CARTESIAN COORDINATES \(A\.U\.\)", text)]
-        bohr = True
-    else:
-        bohr = False
-    if marker_positions:
-        atoms = _parse_geometry_block(text[marker_positions[-1]:], bohr)
-
-    checkpoint()
+    raw_text=text
+    text=runtime(text)
+    scope=Scope(text)
+    frames,selected,left,pending=read_frames(scope,_mark_cycle_frames)
+    atoms=frames[selected]["atoms"] if frames else []
+    source_data=property_scope(scope,frames,selected,left,pending,origin)
+    active=text[left:source_data.get("property_source",{}).get("stop")]
+    energies=re.findall(rule.energy_re,active)
+    final_energy=number(energies[-1]) if energies else None
     if progress:
         progress(50, "解析几何帧、电荷与光谱数据")
-    frames = _frames_from_text(text)
-    if not atoms and frames:
-        # NEB-TS 等无标准 CARTESIAN COORDINATES 块时优先取 SADDLE POINT，否则末帧
-        saddle = [f for f in frames if f.get("label") == "SADDLE POINT"]
-        atoms = (saddle[-1] if saddle else frames[-1])["atoms"]
-    vibration_meta={"vibration_source":{"run":run_number,"job":origin["job"]}}
+    vibration_meta={"vibration_source":{"run":run_number,"job":origin["job"]},**source_data}
     freqs, modes, raman, vcd, thermo = _vibration_result(text, len(atoms),provenance=vibration_meta,
                                                           geometry=atoms,energy=final_energy)
-    charges = _charges_from_text(text)
-    nbo = _nbo_from_text(text)
+    charges = _charges_from_text(active)
+    nbo = _nbo_from_text(active)
     if nbo["charges"] and not charges.get("nbo"):
         charges["nbo"] = nbo["charges"]
     spin_pop,invalid_charges = _checked_populations(charges,atoms,meta.get("charge"))
     if "nbo" in invalid_charges:
         nbo["charges"]=[]
-    mayer = _bond_orders_from_text(text)
-    bo_extra = parse_bond_orders_extra(text)
+    mayer = _bond_orders_from_text(active)
+    bo_extra = parse_bond_orders_extra(active)
     bond_orders_by_type = {"mayer": mayer, "loewdin": bo_extra["loewdin"], "wiberg": bo_extra["wiberg"]}
 
     checkpoint()
     if progress:
         progress(75, "解析热化学、资源与扩展性质")
     memory = _memory_from_text(text)
-    res = parse_compute_resources(text)
+    res = parse_compute_resources(raw_text)
     xas, xps = parse_xas_xps(text)
     is_md, md_steps, md_frames = parse_md_out(
-        text, path, elements=[a["symbol"] for a in atoms], job=origin["job"]
+        raw_text, path, elements=[a["symbol"] for a in atoms], job=origin["job"],provenance=vibration_meta
     )
     if md_frames:
         frames = md_frames
-        if not atoms:
-            atoms=frames[-1]["atoms"]
+        atoms=frames[vibration_meta.get("selected_frame",-1)]["atoms"]
     if is_md and final_energy is None and md_steps:
-        final_energy=md_steps[-1].get("e_tot_eh")
+        final_energy=frames[vibration_meta["selected_frame"]].get("energy") if md_frames else md_steps[-1].get("e_tot_eh")
     md_complete = bool(is_md and ("FINISHED MD RUN" in text.upper() or Scope(text).normal()))
     irc_points = parse_irc_summary(text)
 
@@ -1280,7 +1244,7 @@ def _parse_text(text: str, encoding: str, path: Path,
     nmr_status.update(job=origin["job"], run=run_number, normal=Scope(text).normal())
     uvvis_tables = _uv_tables(text)
     uvvis = uvvis_tables[-1]["rows"] if uvvis_tables else []
-    epr = _epr_from_text(text)
+    epr = _epr_from_text(active)
 
     if not (meta["is_ts"] or meta["is_irc"] or meta["is_scan"] or meta["is_neb"] or is_md):
         if any(f.get("opt_cycle") is not None for f in frames) or _OPT_CYCLE_BODY_RE.search(text):
@@ -1335,8 +1299,8 @@ def _parse_text(text: str, encoding: str, path: Path,
         "orca_version": mver.group(1) if mver else None,
         "orca_major": major,
         "final_energy": final_energy,
-        "n_energy_lines": len(energies),
-        "converged": "THE OPTIMIZATION HAS CONVERGED" in text or "HURRAY" in text,
+        "n_energy_lines": len(re.findall(rule.energy_re,text)),
+        "converged": not pending and ("THE OPTIMIZATION HAS CONVERGED" in text or "HURRAY" in text),
         "terminated_normally": Scope(text).normal(),
         "n_atoms": len(atoms),
         "geometry": atoms,
@@ -1368,15 +1332,15 @@ def _parse_text(text: str, encoding: str, path: Path,
         "vcd": vcd,
         "xas": xas,
         "xps": xps,
-        "dipole": _dipole_from_text(text),
+        "dipole": _dipole_from_text(active),
         "charges": charges,
         "spin_population": spin_pop,
         "incomplete_charges": invalid_charges,
         "bond_orders": mayer,
         "bond_orders_by_type": bond_orders_by_type,
         "nbo": nbo,
-        "polarizability": _polarizability_from_text(text),
-        "magnetizability": _magnetizability_from_text(text),
+        "polarizability": _polarizability_from_text(active),
+        "magnetizability": _magnetizability_from_text(active),
         "epr": epr,
         "thermochemistry": thermo,
         "memory_mb": memory["memory_mb"],
@@ -1386,7 +1350,7 @@ def _parse_text(text: str, encoding: str, path: Path,
         "timings": res["timings"],
         "detailed_timings": res["detailed_timings"],
         "total_seconds": res["total_seconds"],
-        "orbital_energies": parse_orbital_energies(text),
+        "orbital_energies": parse_orbital_energies(active),
         "jobs": jobs,
         **states,
     }
@@ -1429,7 +1393,7 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
         checkpoint()
         if progress:
             progress(20, "大文件 mmap 扫描头部与版本")
-        mm = _JobWindow(mm, 0, len(mm))
+        mm = _without_blank_tail(_JobWindow(mm, 0, len(mm)),search_enc)
         run_start, run_number = Scope(mm, search_enc).last_run()
         if run_start:
             mm = _JobWindow(mm.source, run_start, len(mm) - run_start)
@@ -1445,7 +1409,7 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
             return _parse_text(text, report_enc, path, progress)
 
         input_echo = _input_echo_from_text(mm[:W(200_000)].decode(enc, errors="replace"))
-        jobs = _mapped_jobs(mm, search_enc, cw)
+        jobs = _mapped_jobs(mm.output(search_enc), search_enc, cw)
         emission = read_esd(Scope(mm, search_enc), jobs, input_echo, path)
         if jobs:
             def job_head(j):
@@ -1455,35 +1419,23 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
             start = W(jobs[-1]["offset"])
             mm = _JobWindow(mm.source, mm.start+start, len(mm)-start)
         origin=Scope(mm,search_enc).metadata(run_number,mm.start,jobs[-1]["job"] if jobs else 1)
-        ep = mm.rfind(eb(marker))
-        final_energy = None
-        if ep != -1:
-            m = re.search(rule.energy_re, mm[ep:ep + W(256)].decode(enc, errors="replace"))
-            final_energy = float(m.group(1)) if m else None
-
-        n_energy = len(_find_all(mm, eb(marker)))
-
-        gp = mm.rfind(eb("CARTESIAN COORDINATES (ANGSTROEM)"))
-        bohr = False
-        if gp == -1:
-            gp = mm.rfind(eb("CARTESIAN COORDINATES (A.U.)"))
-            bohr = True
-        atoms: list[dict] = []
-        if gp != -1:
-            atoms = _parse_geometry_block(
-                mm[gp:gp + W(4 * 1024 * 1024)].decode(enc, errors="replace"), bohr)
-
-        converged = (mm.find(eb("THE OPTIMIZATION HAS CONVERGED")) != -1
-                     or mm.find(eb("HURRAY")) != -1)
-        terminated = Scope(mm,search_enc).normal()
-
         head200 = mm[:W(200_000)].decode(enc, errors="replace")
         if not jobs:
             meta = _meta_from_head(head200)
+        mm=mm.output(search_enc)
+        scope=Scope(mm,search_enc)
+        frames,selected,left,pending=read_frames(scope,_mark_cycle_frames)
+        atoms=frames[selected]["atoms"] if frames else []
+        source_data=property_scope(scope,frames,selected,left,pending,origin)
+        props=mm.output(search_enc,left,source_data.get("property_source",{}).get("stop"))
+        final_energy=Scope(props,search_enc).energy(len(props))
+        n_energy=len(_find_all(mm,eb(marker)))
+        converged = not pending and (mm.find(eb("THE OPTIMIZATION HAS CONVERGED")) != -1
+                     or mm.find(eb("HURRAY")) != -1)
+        terminated = scope.normal()
         checkpoint()
         if progress:
             progress(45, "提取轨迹帧与光谱块")
-        frames = _frames_from_mmap(mm, search_enc)
 
         # 按原子数动态扩展局部窗口并使用 rfind 获取最终构型的电荷/偶极/键级（零整文件 decode）
         n_at = len(atoms)
@@ -1491,24 +1443,24 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
         bo_win = W(max(40_000, n_at * 320))
         charges = {"mulliken": [], "loewdin": [], "mbis": [], "hirshfeld": []}
         for key, mk in (("mulliken", "MULLIKEN ATOMIC CHARGES"), ("loewdin", "LOEWDIN ATOMIC CHARGES")):
-            p = mm.rfind(eb(mk))
+            p = props.rfind(eb(mk))
             if p != -1:
-                charges[key] = _charges_from_text(mm[p:p + chg_win].decode(search_enc, errors="replace"))[key]
-        mbis = mm.rfind(eb("MBIS ANALYSIS"))
+                charges[key] = _charges_from_text(props[p:p + chg_win].decode(search_enc, errors="replace"))[key]
+        mbis = props.rfind(eb("MBIS ANALYSIS"))
         if mbis != -1:
-            charges["mbis"] = _charges_from_text(mm[mbis:mbis + chg_win].decode(search_enc, errors="replace"))["mbis"]
-        hir = mm.rfind(eb("HIRSHFELD ANALYSIS"))
+            charges["mbis"] = _charges_from_text(props[mbis:mbis + chg_win].decode(search_enc, errors="replace"))["mbis"]
+        hir = props.rfind(eb("HIRSHFELD ANALYSIS"))
         if hir != -1:
-            end = mm.find(eb("TOTAL"), hir)
+            end = props.find(eb("TOTAL"), hir)
             size = max(W(40_000), chg_win)
             if end >= 0:
                 size = max(size, end - hir + W(140))
-            charges["hirshfeld"] = parse_hirshfeld(mm[hir:hir+size].decode(search_enc,errors="replace"))
+            charges["hirshfeld"] = parse_hirshfeld(props[hir:hir+size].decode(search_enc,errors="replace"))
 
-        chelpg = max(mm.rfind(eb("CHELPG Charges")),mm.rfind(eb("CHELPG CHARGES")))
+        chelpg = max(props.rfind(eb("CHELPG Charges")),props.rfind(eb("CHELPG CHARGES")))
         if chelpg >= 0:
-            charges["chelpg"] = _charges_from_text(mm[chelpg:chelpg+chg_win].decode(search_enc,errors="replace")).get("chelpg",[])
-        vibration_meta={"vibration_source":{"run":run_number,"job":origin["job"]}}
+            charges["chelpg"] = _charges_from_text(props[chelpg:chelpg+chg_win].decode(search_enc,errors="replace")).get("chelpg",[])
+        vibration_meta={"vibration_source":{"run":run_number,"job":origin["job"]},**source_data}
         freqs, normal_modes, raman, vcd, thermo = _vibration_result(mm, n_at, search_enc, provenance=vibration_meta,
                                                                     geometry=atoms,energy=final_energy)
 
@@ -1544,38 +1496,37 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
             xas, xps = parse_xas_xps("\n".join(xas_parts))
 
         is_md, md_steps, md_frames = parse_md_out(
-            mm, path, encoding=search_enc, elements=[a["symbol"] for a in atoms], job=origin["job"]
+            mm, path, encoding=search_enc, elements=[a["symbol"] for a in atoms], job=origin["job"],provenance=vibration_meta
         )
         if md_frames:
             frames = md_frames
-            if not atoms:
-                atoms = frames[-1]["atoms"]
+            atoms = frames[vibration_meta.get("selected_frame",-1)]["atoms"]
         if is_md and final_energy is None and md_steps:
-            final_energy = md_steps[-1].get("e_tot_eh")
+            final_energy = frames[vibration_meta["selected_frame"]].get("energy") if md_frames else md_steps[-1].get("e_tot_eh")
         md_complete=bool(is_md and (mm.rfind(eb("Finished MD run"))>=0 or terminated))
 
         dipole = None
-        dip = mm.rfind(eb("Total Dipole Moment"))
+        dip = props.rfind(eb("Total Dipole Moment"))
         if dip != -1:
-            dipole = _dipole_from_text(mm[max(0, dip - W(200)):dip + W(400)].decode(search_enc, errors="replace"))
+            dipole = _dipole_from_text(props[max(0, dip - W(200)):dip + W(400)].decode(search_enc, errors="replace"))
         mayer = []
-        p = mm.rfind(eb("Mayer bond orders larger than"))
+        p = props.rfind(eb("Mayer bond orders larger than"))
         if p != -1:
-            mayer = _bond_orders_from_text(mm[p:p + bo_win].decode(search_enc, errors="replace"))
+            mayer = _bond_orders_from_text(props[p:p + bo_win].decode(search_enc, errors="replace"))
         bo_extra = {"loewdin": [], "wiberg": []}
         for mk in ("LOEWDIN BOND ORDERS", "Wiberg bond index matrix in the NAO basis"):
-            p = mm.rfind(eb(mk))
+            p = props.rfind(eb(mk))
             if p != -1:
-                got = parse_bond_orders_extra(mm[p:p + cw * max(80_000, n_at * 400)].decode(search_enc, errors="replace"))
+                got = parse_bond_orders_extra(props[p:p + cw * max(80_000, n_at * 400)].decode(search_enc, errors="replace"))
                 bo_extra["loewdin"].extend(got["loewdin"])
                 bo_extra["wiberg"].extend(got["wiberg"])
 
         nbo = {"charges": [], "e2": []}
-        npa = mm.rfind(eb("Summary of Natural Population Analysis"))
-        e2 = mm.rfind(eb("SECOND ORDER PERTURBATION THEORY ANALYSIS OF FOCK MATRIX IN NBO BASIS"))
+        npa = props.rfind(eb("Summary of Natural Population Analysis"))
+        e2 = props.rfind(eb("SECOND ORDER PERTURBATION THEORY ANALYSIS OF FOCK MATRIX IN NBO BASIS"))
         if npa != -1 or e2 != -1:
             st = [x for x in (npa, e2) if x != -1]
-            nbo = _nbo_from_text(mm[min(st):min(len(mm), max(st) + W(300_000))].decode(search_enc, errors="replace"))
+            nbo = _nbo_from_text(props[min(st):min(len(props), max(st) + W(300_000))].decode(search_enc, errors="replace"))
             if nbo["charges"]:
                 charges["nbo"] = nbo["charges"]
 
@@ -1583,26 +1534,26 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
         if "nbo" in invalid_charges:
             nbo["charges"]=[]
         pol = None
-        p = mm.rfind(eb("STATIC POLARIZABILITY TENSOR"))
+        p = props.rfind(eb("STATIC POLARIZABILITY TENSOR"))
         if p == -1:
-            p = mm.rfind(eb("THE POLARIZABILITY TENSOR"))
+            p = props.rfind(eb("THE POLARIZABILITY TENSOR"))
         if p != -1:
-            pol = _polarizability_from_text(mm[p:p + W(4000)].decode(search_enc, errors="replace"))
+            pol = _polarizability_from_text(props[p:p + W(4000)].decode(search_enc, errors="replace"))
         mag = None
-        p = mm.rfind(eb("MAGNETIZABILITY"))
+        p = props.rfind(eb("MAGNETIZABILITY"))
         if p != -1:
-            mag = _magnetizability_from_text(mm[p:p + W(4000)].decode(search_enc, errors="replace"))
+            mag = _magnetizability_from_text(props[p:p + W(4000)].decode(search_enc, errors="replace"))
         epr = None
-        gm = mm.rfind(eb("ELECTRONIC G-MATRIX"))
-        hfc = mm.rfind(eb("ELECTRIC AND MAGNETIC HYPERFINE STRUCTURE"))
+        gm = props.rfind(eb("ELECTRONIC G-MATRIX"))
+        hfc = props.rfind(eb("ELECTRIC AND MAGNETIC HYPERFINE STRUCTURE"))
         if gm != -1 or hfc != -1:
             st = [x for x in (gm, hfc) if x != -1]
-            epr = _epr_from_text(mm[min(st):min(len(mm), max(st) + W(200_000))].decode(search_enc, errors="replace"))
+            epr = _epr_from_text(props[min(st):min(len(props), max(st) + W(200_000))].decode(search_enc, errors="replace"))
 
         irc_pts = []
-        p = mm.rfind(eb("IRC PATH SUMMARY"))
+        p = props.rfind(eb("IRC PATH SUMMARY"))
         if p != -1:
-            irc_pts = parse_irc_summary(mm[p:p + W(40_000)].decode(search_enc, errors="replace"))
+            irc_pts = parse_irc_summary(props[p:p + W(40_000)].decode(search_enc, errors="replace"))
 
         checkpoint()
         if progress:
@@ -1628,10 +1579,10 @@ def _parse_large(path: Path, progress: Callable[[int, str], None] | None = None)
         res_chunks.append(mm[start:end].decode(search_enc, errors="replace"))
         res = parse_compute_resources("\n".join(res_chunks))
         orb_e_large: list[dict] = []
-        p_mo = mm.rfind(eb("ORBITAL ENERGIES"))
+        p_mo = props.rfind(eb("ORBITAL ENERGIES"))
         if p_mo != -1:
             orb_e_large = parse_orbital_energies(
-                mm[p_mo:min(len(mm), p_mo + W(16_000_000))].decode(search_enc, errors="replace")
+                props[p_mo:min(len(props), p_mo + W(16_000_000))].decode(search_enc, errors="replace")
             )
 
         states, _ = _states_from_mmap(mm, enc, search_enc, cw)
@@ -1825,8 +1776,8 @@ def _mapped_jobs(mm, search_enc, cw):
             inside = [q for q in e_pos if start <= q < end]
             fe = None
             if inside:
-                mm_e = re.search(r"FINAL SINGLE POINT ENERGY\s+([-+]?\d+\.\d+)", dec(inside[-1], inside[-1] + 120 * cw))
-                fe = float(mm_e.group(1)) if mm_e else None
+                mm_e = re.search(rule_for(None).energy_re, dec(inside[-1], inside[-1] + 120 * cw))
+                fe = number(mm_e.group(1)) if mm_e else None
             flags = list(dict.fromkeys(key for key,pat in JOB_FLAGS if mm.find(eb(pat),start,end)!=-1))
             jobs.append({"job": num, "offset": start // cw, "length": (end - start) // cw,
                          "final_energy": fe, "n_energies": len(inside), "contains": flags})
@@ -1862,7 +1813,7 @@ def quick_peek_orca_out(path: str | Path) -> dict | None:
     atoms: list[dict] = []
     final_energy: float | None = None
     with open(p, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-        mm = _JobWindow(mm, 0, len(mm))
+        mm = _without_blank_tail(_JobWindow(mm, 0, len(mm)),search_enc)
         run_start, run_number = Scope(mm, search_enc).last_run()
         if run_start:
             mm = _JobWindow(mm.source, run_start, len(mm) - run_start)
@@ -1873,7 +1824,7 @@ def quick_peek_orca_out(path: str | Path) -> dict | None:
         rule = rule_for(major)
         meta = _meta_from_head(head)
         if mm.rfind(eb("JOB NUMBER")) >= 0:
-            jobs = _mapped_jobs(mm, search_enc, cw)
+            jobs = _mapped_jobs(mm.output(search_enc), search_enc, cw)
             if jobs:
 
                 def job_head(j):
@@ -1891,43 +1842,13 @@ def quick_peek_orca_out(path: str | Path) -> dict | None:
                 if meta["task"] in (None, "sp"):
                     meta["task"] = "opt"
 
-        gp = mm.rfind(eb("CARTESIAN COORDINATES (ANGSTROEM)"))
-        bohr = False
-        if gp == -1:
-            gp = mm.rfind(eb("CARTESIAN COORDINATES (A.U.)"))
-            bohr = True
-        if gp != -1:
-            atoms = _parse_geometry_block(
-                mm[gp:min(len(mm), gp + W(1_024_000))].decode(search_enc, errors="replace"),
-                bohr,
-            )
-        if not atoms:
-            for mk_neb in ("SADDLE POINT (ANGSTROEM)", "PRODUCT (ANGSTROEM)", "REACTANT (ANGSTROEM)"):
-                np_pos = mm.rfind(eb(mk_neb))
-                if np_pos != -1:
-                    atoms = _parse_geometry_block(
-                        mm[np_pos:min(len(mm), np_pos + W(256_000))].decode(search_enc, errors="replace"),
-                        False,
-                    )
-                    if atoms:
-                        break
-        if not atoms:
+        mm=mm.output(search_enc)
+        frames,selected,left,pending=read_frames(Scope(mm,search_enc),_mark_cycle_frames,preview=True)
+        if not frames:
             return None
-
-        marker = "FINAL SINGLE POINT ENERGY"
-        if marker in rule.energy_re:
-            ep = mm.rfind(eb(marker))
-            if ep != -1:
-                m_e = re.search(
-                    rule.energy_re,
-                    mm[ep:min(len(mm), ep + W(256))].decode(search_enc, errors="replace"),
-                )
-                if m_e:
-                    try:
-                        final_energy = float(m_e.group(1))
-                    except ValueError:
-                        final_energy = None
-
+        atoms=frames[selected]["atoms"]
+        props=mm.output(search_enc,left)
+        final_energy=Scope(props,search_enc).energy(len(props))
     return {
         "schema_version": SCHEMA_VERSION,
         "source_path": str(p),
@@ -1948,7 +1869,7 @@ def quick_peek_orca_out(path: str | Path) -> dict | None:
         "is_irc": meta["is_irc"],
         "is_scan": meta["is_scan"],
         "is_neb": meta["is_neb"],
-        "_quick_preview": True,"run":run_number,
+        "_quick_preview": True,"run":run_number,"geometry_pending":pending,
     }
 
 

@@ -330,6 +330,12 @@ class ThermochemistryWidget(QWidget):
             else tr("按当前温度从频率和几何重新计算。")
         )
         self._qrrho_bar.setVisible(bool(source.get("frequencies")))
+        if comp and comp.get("scf_unknown"):
+            names=[tr("低级别") if k=="low" else tr("高级别") for k in comp["scf_unknown"]]
+            rows.append([tr("SCF 状态未注明")," / ".join(names),"—"])
+        if comp:
+            for mode,freq in comp.get("imaginary_modes",[]):
+                rows.append([tr("虚频模式 {mode}",mode=mode),f"{freq:g} cm⁻¹" if freq is not None else "—","—"])
         if ref.get("temperature_k") is not None:
             model_label = "ORCA qRRHO" if model else "RRHO" if model is False else tr("未注明")
             rows.append([tr("原始模型"), model_label, "—"])

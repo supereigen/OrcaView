@@ -133,8 +133,8 @@ class RemoteOutput:
                 io.close_handle(handle)
                 raise SSHError(tr("读取期间文件发生变化，将重新同步。"))
             if keep and offset>65536 and block:
-                tail=(self.tail[-64:]+block).upper()
-                if any(marker in tail for marker in (b"ORCA TERMINATED NORMALLY",b"ERROR TERMINATION",
+                tail=(self.tail[-96:]+block).replace(b"\0",b"").upper()
+                if any(marker in tail for marker in (b"ORCA TERMINATED NORMALLY",b"ERROR TERMINATION",b"PROGRAM VERSION",
                             b"ERROR IN TERMINATION",b"FATAL ERROR",b"ORCA TERMINATED ABNORMALLY",b"ABORTING")):
                     start=self._final_at
                     length=min(self.CHUNK,offset-start)

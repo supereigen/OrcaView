@@ -31,16 +31,27 @@ class SpinMatch:
 
     signature: str = ""
 
+    @property
+    def dimension(self):
+        return round(sum((self.weights or self.unpaired).values()))
+
+    def unique(self, confirm):
+        weights=self.weights or self.unpaired
+        ordered=sorted(weights.values(),reverse=True)
+        rank=self.dimension
+        # A tie across the subspace boundary cannot be resolved by MO number.
+        cutoff=ordered[rank] if rank<len(ordered) else 0.0
+        return {i for i,w in weights.items() if i not in self.ambiguous and
+                w+1.e-12>=confirm and w>max(.5,cutoff)+1.e-7}
+
     def assignments(self, confirm=.9, candidate=.7):
         if not 0 < candidate < confirm <= 1:
             raise ValueError("Invalid SOMO thresholds")
-        result, possible = set(), set()
+        result, possible = self.unique(confirm), set()
         for idx, w in (self.weights or self.unpaired).items():
             if idx in self.ambiguous:
                 continue
-            if w+1.e-12>=confirm:
-                result.add(idx)
-            elif w+1.e-12>=candidate:
+            if idx not in result and w+1.e-12>=candidate:
                 possible.add(idx)
         return result, possible
 
@@ -110,7 +121,8 @@ def _classify(alpha, beta, overlap) -> SpinMatch:
                 if (opposite[j].occupation<=1.e-6 and strength>=_MIN_PAIR_OVERLAP
                         and int(np.argmax(abs(cross[:,j])))==i):
                     virtual[idx]=(opposite[j].index,strength)
-    unpaired = {i:w for i,w in weights.items() if w+1.e-12>=_MIN_UNPAIRED_WEIGHT and i not in ambiguous}
+    eligible=SpinMatch({}, {}, weights=weights,ambiguous=frozenset(ambiguous)).unique(_MIN_UNPAIRED_WEIGHT)
+    unpaired={i:weights[i] for i in eligible}
     # UCOs rotate only occupied columns; singular values (not energies) label pairs.
     transformed = []
     for group, indices, rotation in ((alpha,aocc,u),(beta,bocc,vt.T)):

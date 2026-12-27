@@ -1318,6 +1318,13 @@ class MainWindow(
         quality=settings.get("mesh_quality","high")
         appearance=dict(settings.get("appearance",{}))
         original=self._file_signature(path)
+        old=doc.get("meta") or {}
+        # Only share immutable geometry descriptors with the parser worker.
+        from app.style_tracking import atom_keys
+        old_atoms=old.get("geometry") or []
+        identity=atom_keys(old_atoms) if old_atoms else None
+        source_origin=old.get("origin") or {}
+        prior=np.array([[a[k] for k in "xyz"] for a in old_atoms]) if old_atoms else None
         def load():
             import parsing
             from modules.structure_viewer.viewer import precompute_structure_buffers
@@ -1342,7 +1349,14 @@ class MainWindow(
             if kind == sniff.KIND_GAUSSIAN_OUT:
                 from core.fchk import companion
                 data["_associated_wave"] = companion(path, data)
-            data["_precomputed_mesh"]=precompute_structure_buffers(symbols,coords,quality,appearance)
+            origin=data.get("origin") or {}
+            if (prior is not None and kind==sniff.KIND_ORCA_OUT and
+                    identity==atom_keys(atoms) and np.array_equal(coords,prior)
+                    and all(source_origin.get(k)==origin.get(k) for k in ("job","run"))
+                    and all(data.get(k)==old.get(k) for k in ("source_ids","xyz_labels","isotope_masses","nuclear_charges"))):
+                data["_mesh_reuse"]=True
+            else:
+                data["_precomputed_mesh"]=precompute_structure_buffers(symbols,coords,quality,appearance)
             return data
 
         def done(result,error):
@@ -1383,7 +1397,7 @@ class MainWindow(
         返回是否已发起载入。
         """
         if not path or not os.path.isfile(path):
-            self.lbl_status.setText(f"文件不存在，无法同步：{path}")
+            self.lbl_status.setText(tr("文件不存在，无法同步：{path}",path=path))
             return False
         key = os.path.abspath(path)
         ident = self._same_file_key(key)
@@ -1404,7 +1418,7 @@ class MainWindow(
         doc = self._docs[idx]
         key = doc["path"]
         if self._doc_is_busy(doc):
-            self.lbl_status.setText(f"{doc['title']} 正在载入，请稍后再同步")
+            self.lbl_status.setText(tr("{name} 正在载入，请稍后再同步",name=doc["title"]))
             return False
         is_active = idx == self._active
         kind=doc.get("kind")
@@ -1423,8 +1437,8 @@ class MainWindow(
             if not steal_focus:
                 return False
             ans = QMessageBox.question(
-                self, "重新载入文档",
-                f"「{doc['title']}」存在尚未保存的结构编辑。\n重新载入最新文件将丢弃这些编辑，是否继续？",
+                self, tr("重新载入文档"),
+                tr("重新载入「{name}」将丢弃未保存的编辑。是否继续？",name=doc["title"]),
                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
             )
             if ans != QMessageBox.Yes:
@@ -1481,7 +1495,7 @@ class MainWindow(
                 keep["kind"] = sniffed
         check_path = keep.get("molden_path") or key
         if _prepared is None and keep["kind"] != sniff.KIND_GBW and not self._reload_precheck(check_path, keep["kind"]):
-            self.lbl_status.setText(f"「{doc['title']}」尚未写入完整的分子结构，已保留当前视图，请稍后再同步")
+            self.lbl_status.setText(tr("「{name}」结构尚未写完，已保留当前视图。",name=doc["title"]))
             return False
 
         if is_active:
@@ -1493,6 +1507,20 @@ class MainWindow(
             self._appearance_dlg.close()
         from .style_tracking import capture_reload
         keep["_reload_display"]=capture_reload(canvas,doc)
+        if (_prepared is not None and is_active and isinstance(result,dict)
+                and result.pop("_mesh_reuse",False) and canvas is not None
+                and all(doc.get(k) is not None for k in ("canvas","holder","colorbar"))
+                and not (doc.get("dirty") or doc.get("edited") or doc.get("orbital_panel")
+                         or canvas.bond_overrides or getattr(canvas,"_surface_kind",None) not in (None,"","off","none")
+                         or getattr(canvas,"_attr_colors",None) is not None or getattr(canvas,"_vib_active",False))
+                and tuple(canvas.symbols)==tuple(a["symbol"] for a in result["geometry"])
+                and np.array_equal(canvas.coords,[[a[k] for k in "xyz"] for a in result["geometry"]])):
+            for field in ("canvas","holder","colorbar"):
+                keep[field]=doc.pop(field)
+            keep["_preview_rendered"]=True
+            keep["_preview_geom_sig"]=(tuple(canvas.symbols),canvas.coords.copy())
+            canvas.set_custom_atom_labels(None)
+            canvas.set_dipole(None)
         self._dispose_doc_widgets(doc)
         doc.update(keep)
         doc.update({"orbital_win": None, "frame_idx": 0, "vib_offsets": {}})
@@ -1573,7 +1601,7 @@ class MainWindow(
         if self.reload_document(watch_path):
             doc["_file_sig"] = sig
             self.lbl_status.setText(
-                f"检测到外部更新，已自动刷新「{doc['title']}」与结果面板（可在「设置 → 常规」关闭）"
+                tr("文件有变化，已刷新「{name}」和结果面板。",name=doc["title"])
             )
         else:
             doc["_declined_sig"] = sig
@@ -1584,10 +1612,10 @@ class MainWindow(
         try:
             killed = kill_orca_processes()
         except Exception as exc:  # noqa: BLE001
-            self.lbl_status.setText(f"终止 ORCA 进程失败：{exc}")
+            self.lbl_status.setText(tr("终止 ORCA 进程失败：{error}",error=exc))
             return
         if sys.platform == "win32":
-            self.lbl_status.setText("已向全部 orca.exe 进程发送终止信号")
+            self.lbl_status.setText(tr("已向全部 orca.exe 进程发送终止信号"))
         else:
             self.lbl_status.setText(
                 tr("已向 {killed} 个运行中的 ORCA 进程发送终止信号", killed=killed)
@@ -1600,13 +1628,13 @@ class MainWindow(
         try:
             rows = list_orca_processes()
         except Exception as exc:  # noqa: BLE001
-            self.lbl_status.setText(f"查看 ORCA 进程失败：{exc}")
+            self.lbl_status.setText(tr("查看 ORCA 进程失败：{error}",error=exc))
             return
         if not rows:
-            QMessageBox.information(self, "ORCA 进程", tr("当前没有运行中的 ORCA 进程"))
+            QMessageBox.information(self, tr("ORCA 进程"), tr("当前没有运行中的 ORCA 进程"))
             return
         QMessageBox.information(
-            self, "ORCA 进程", "\n".join(f"PID {pid}  {name}" for pid, name in rows)
+            self, tr("ORCA 进程"), "\n".join(f"PID {pid}  {name}" for pid, name in rows)
         )
 
     def _detect_orca_dir(self) -> str:
@@ -1618,11 +1646,11 @@ class MainWindow(
         """弹出目录选择对话框设置 ORCA 安装目录并持久化。"""
         from PySide6.QtWidgets import QFileDialog
         cur = self._detect_orca_dir() or ""
-        d = QFileDialog.getExistingDirectory(self, "选择 ORCA 安装目录（包含 orca.exe / orca_2mkl.exe）", cur)
+        d = QFileDialog.getExistingDirectory(self, tr("选择 ORCA 安装目录（包含 orca.exe / orca_2mkl.exe）"), cur)
         if not d:
             return ""
         settings.set("orca_dir", d)
-        self.lbl_status.setText(f"已设置 ORCA 安装目录：{d}")
+        self.lbl_status.setText(tr("已设置 ORCA 安装目录：{path}",path=d))
         return d
 
     def _ensure_orca_dir(self, *, require_2mkl: bool = False, reason: str = "") -> str:
@@ -1706,12 +1734,12 @@ class MainWindow(
         d = self._detect_orca_dir()
         if not d:
             from PySide6.QtWidgets import QFileDialog
-            d = QFileDialog.getExistingDirectory(self, "选择 ORCA 安装目录")
+            d = QFileDialog.getExistingDirectory(self, tr("选择 ORCA 安装目录"))
             if not d:
                 return
             settings.set("orca_dir", d)
         subprocess.Popen(["explorer", d])
-        self.lbl_status.setText(f"ORCA 目录：{d}")
+        self.lbl_status.setText(tr("ORCA 目录：{path}",path=d))
 
     def _extract_last_step_geometry(self, doc: dict | None = None) -> tuple[list[str], np.ndarray]:
         """提取用于生成输入文件的分子坐标：始终优先提取结构优化或轨迹的最后一步（平衡态）坐标。"""
@@ -1733,7 +1761,13 @@ class MainWindow(
                 return syms, crds
         frames = (self._frames if is_active else None) or ((doc or {}).get("frames") or [])
         if frames:
-            last_atoms = frames[-1].get("atoms") or []
+            meta=(self._meta if is_active else (doc or {}).get("meta")) or {}
+            pick=-1
+            if meta.get("is_md") or any(f.get("record") or f.get("label")=="SADDLE POINT" for f in frames):
+                pick=getattr(self,"_frame_idx",-1) if is_active else doc.get("frame_idx",-1)
+                if not 0<=pick<len(frames):
+                    pick=-1
+            last_atoms = frames[pick].get("atoms") or []
             if last_atoms:
                 return (
                     [a["symbol"] for a in last_atoms],
@@ -1863,6 +1897,9 @@ class MainWindow(
             "saved_job_state": None if vibration_geometry else (doc or {}).get("job_submit_state"),
             "vibration_geometry": vibration_geometry,
             "external_geometry": electronic.get("external_geometry"),
+            "record_specific": bool(getattr(self,"_frames",None) and 0<=self._frame_idx<len(self._frames)
+                                    and self._frames[self._frame_idx].get("record")),
+            "geometry_edited": bool(self._editing or (doc or {}).get("edited")),
             "restored_input": restored_input,
             "save_draft": save_draft, "draft_edited": draft_edited,
             "source_input": (self._meta.get("input_echo") or
@@ -1877,7 +1914,7 @@ class MainWindow(
         raw = save_draft or restored_input or structure["source_input"]
         try:
             known = electronic
-            if raw:
+            if raw and (restored_input or save_draft or not structure["geometry_edited"]):
                 centers = inline(raw)
                 if centers:
                     known = attributes(centers)

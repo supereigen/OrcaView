@@ -116,7 +116,8 @@ def parse_bond_orders_extra(text: str) -> dict[str, list[dict]]:
 
 def parse_compute_resources(text: str) -> dict:
     """提取分配核数 nprocs、MaxCore (MB)、各模块耗时、详细分步耗时与总墙钟时间。"""
-    head = text[:120_000]
+    from core.orca_syntax import uncomment
+    head = uncomment(text[:120_000])
     nprocs = None
     m = re.search(r"PAL\s+running\s+on\s+(\d+)\s+processors", head, re.I)
     if not m:
@@ -374,20 +375,39 @@ def parse_irc_summary(text: str) -> list[dict]:
 
 # ---------------------------------------------------------------- MD（ORCA AIMD）
 
-def _trajectory(path, header, elements=()):
-    if path is None:
-        return []
-    from .formats import parse_xyz_frames
-
-    src = Path(path)
-    # A sibling named "trajectory.xyz" is not evidence of a shared calculation.
+def _md_names(src,header):
     names = re.findall(
         r'(?im)(?:dump\s+position\b[^\n]*?filename|dump:\s+will write position\b[^\n]*?\bto)\s*(?:=|:)?\s*["\x27]?([^"\x27\r\n]+?\.xyz)\b',
         header,
     )
     names.extend(src.stem + suffix for suffix in ("-postrj-all.xyz", "_trj.xyz", "_md.xyz"))
-    parent = src.resolve().parent
-    for name in dict.fromkeys(names):
+    return list(dict.fromkeys(names))
+
+
+def md_dependencies(path,names):
+    """All higher-priority candidates matter even when missing."""
+    src=Path(path)
+    parent=src.resolve().parent
+    result={}
+    for name in names:
+        candidate=(parent/name).resolve()
+        if not candidate.is_relative_to(parent):
+            continue
+        try:
+            st=candidate.stat()
+            result[name]=[st.st_size,st.st_mtime_ns,st.st_ino,st.st_ctime_ns]
+        except OSError:
+            result[name]=None
+    return result
+
+
+def _trajectory(path, header, elements=(), provenance=None):
+    if path is None:
+        return []
+    from .formats import parse_xyz_frames
+    src=Path(path)
+    parent=src.resolve().parent
+    for name in _md_names(src,header):
         candidate = (parent / name).resolve()
         if not candidate.is_relative_to(parent) or not candidate.is_file():
             continue
@@ -396,6 +416,8 @@ def _trajectory(path, header, elements=()):
             continue
         expected = elements or [a["symbol"] for a in frames[0]["atoms"]]
         if all([a["symbol"] for a in f["atoms"]] == expected for f in frames):
+            if provenance is not None:
+                provenance["md_trajectory"]=name
             return frames
     return []
 
@@ -438,7 +460,7 @@ def _md_lines(source, encoding):
         yield tail.rstrip("\r")
 
 
-def parse_md_out(text, source_path=None, *, encoding=None, elements=(), job=1):
+def parse_md_out(text, source_path=None, *, encoding=None, elements=(), job=1, provenance=None):
     """One decoder for the live monitor and plain/mapped result readers."""
     from core.dynamics import Dynamics, frame_links
     from core.cancellation import parsing_checkpoint
@@ -449,7 +471,7 @@ def parse_md_out(text, source_path=None, *, encoding=None, elements=(), job=1):
         header = text[:120_000]
     explicit = bool(
         re.search(
-            r"(?im)(?:AB INITIO|ORCA)\s+MOLECULAR DYNAMICS|^\s*(?:\|\s*\d+>\s*)?%MD\b|STARTING MD LOOP|\bMD\s+STEP\s+\d+|!\s*[^\n]*\bMD\b",
+            r"(?im)(?:AB INITIO|ORCA)\s+MOLECULAR DYNAMICS|^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?%MD\b|STARTING MD LOOP|\bMD\s+STEP\s+\d+|!\s*[^\n]*\bMD\b",
             header,
         )
     )
@@ -463,6 +485,10 @@ def parse_md_out(text, source_path=None, *, encoding=None, elements=(), job=1):
         )
         if not any(text.find(m.encode(encoding) if encoding else m) >= 0 for m in markers):
             return False, [], []
+    if provenance is not None and source_path:
+        src=Path(source_path)
+        names=_md_names(src,header)+[src.stem+"-md-ener.csv"]
+        provenance["md_dependencies"]=md_dependencies(src,names)
     decoder = Dynamics(history=True)
     for i, line in enumerate(_md_lines(text, encoding)):
         if i % 2048 == 0:
@@ -491,10 +517,12 @@ def parse_md_out(text, source_path=None, *, encoding=None, elements=(), job=1):
                 raw=row["raw"],
             )
         )
-    frames = _trajectory(source_path, header, elements)
+    frames = _trajectory(source_path, header, elements, provenance)
     for i, k in frame_links(steps, frames).items():
         steps[i]["frame_index"] = k
         frames[k].update(
-            md_step=steps[i]["step"], time_fs=steps[i]["time_fs"], segment=steps[i]["segment"]
+            md_step=steps[i]["step"], time_fs=steps[i]["time_fs"], segment=steps[i]["segment"], energy=steps[i]["e_tot_eh"]
         )
+    if provenance is not None and frames:
+        provenance["selected_frame"]=next((r["frame_index"] for r in reversed(steps) if "frame_index" in r),len(frames)-1)
     return True,steps,frames

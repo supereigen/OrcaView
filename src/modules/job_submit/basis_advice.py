@@ -122,7 +122,8 @@ def input_issues(text, version=None):
     previous = []
     if re.search(r"(?im)^\s*# ORCAVIEW-DRAFT PM6",text):
         return 1,issue("PM6",version)
-    text = re.sub(r"(?m)#.*$", "", text)
+    from core.orca_syntax import uncomment
+    text = uncomment(text)
     sections = re.split(r"(?im)^[ \t]*\$new_job\b[^\n]*\n?", text)
     for step, section in enumerate(sections, 1):
         if not section.strip():
@@ -168,6 +169,15 @@ def input_issues(text, version=None):
                 entries.append({"atom_index": i, "basis": inline[1]})
         if not valid or len(entries) != len(re.findall(r"(?i)\bNewGTO\b", section)):
             continue
+        from .data import F12_AUX, F12_AUX_ELEMENTS
+        for name,orbital in F12_AUX.items():
+            if name.casefold() not in route.casefold().split():
+                continue
+            if basis[0].casefold()!=orbital.casefold() and not entries:
+                return step,tr("{aux} 需要与 {basis} 配套。",aux=name,basis=orbital)
+            missing=sorted(set(symbols)-set(F12_AUX_ELEMENTS[name].split(",")))
+            if missing and not entries:
+                return step,tr("{basis} 不支持 {elements}。",basis=name,elements=", ".join(missing))
         errors, _ = issues(basis[0], effective(symbols, entries), version or "7.0")
         if errors:
             return step, explanation(errors)

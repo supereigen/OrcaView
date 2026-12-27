@@ -717,7 +717,11 @@ def zmatrix_lines(symbols, coords) -> list[str]:
                          f"{ang(i, a, b):.6f}  0.0")
         else:
             b = min((j for j in prev if j != a), key=lambda j: d(a, j))
-            c = min((j for j in prev if j != a and j != b), key=lambda j: d(b, j))
+            choices=sorted((j for j in prev if j not in (a,b)),key=lambda j:d(b,j))
+            c=next((k for k in choices if np.linalg.norm(np.cross(coords[b]-coords[a],coords[k]-coords[b]))>1.e-9),choices[0])
+            if measure_internal_coord(coords,"D",[i,a,b,c]) is None and abs(np.sin(np.radians(ang(i,a,b))))>1.e-7:
+                from core.i18n import tr
+                raise ValueError(tr("第 {n} 个原子的参考点共线，请改用笛卡尔坐标。",n=i+1))
             lines.append(f"{symbols[i]:<3}  {a + 1}  {b + 1}  {c + 1}   "
                          f"{d(i, a):.6f}  {ang(i, a, b):.6f}  {dih(i, a, b, c):.6f}")
     return lines
@@ -984,20 +988,70 @@ _COORD_HEADER = re.compile(r"(?im)^([ \t]*\*[ \t]*(?:xyzfile|xyz|int|gzmt)[ \t]+
 
 
 def with_current_coordinates(text, structure):
-    """For a new calculation from an output use the visible structure once."""
-    from core.orca_coordinates import HEADER
-    header = HEADER.search(_JOB_BOUNDARY.split(text)[0])
-    if not header or header[1].lower() != "xyz":
+    """Keep a reference only when it still resolves to the requested structure."""
+    from core.orca_coordinates import INPUT_HEADER, read_centers
+    from pathlib import Path
+    part=_JOB_BOUNDARY.split(text)[0]
+    header = INPUT_HEADER.search(part)
+    if not header:
         return text
+    if structure.get("geometry_edited") and structure.get("charge") is not None and structure.get("mult"):
+        text=text[:header.start(2)]+str(structure["charge"])+" "+str(structure["mult"])+text[header.end(3):]
+        part=_JOB_BOUNDARY.split(text)[0]
+        header=INPUT_HEADER.search(part)
+    if header[1].lower() in ("xyzfile","int"):
+        only_ref=header[1].lower()=="xyzfile"
+        if only_ref and not (header[4] or "").strip():
+            return text
+        src=structure.get("source_path")
+        try:
+            original=read_centers(part,Path(src).parent if src else None)
+            if ([row.symbol for row in original]==list(structure["symbols"]) and
+                np.allclose([row.xyz for row in original],structure["coords"],rtol=0,atol=1e-7)
+                and not structure.get("external_geometry")):
+                return text
+        except (ValueError,OSError):
+            pass
+        end=header.end()
+        if not only_ref:
+            close=re.search(r"(?m)^[ \t]*\*[ \t]*(?:#[^\n]*)?$",part[end:])
+            if not close:
+                return None
+            end+=close.end()
+        settings={"charge":int(header[2]),"mult":int(header[3])}
+        block=build_geometry(settings,dict(structure,coords=np.asarray(structure["coords"])/scale(part)))
+        return text[:header.start()]+"\n".join(block)+text[end:]
     try:
         return replace_xyz(text, structure["symbols"], structure["coords"])
     except ValueError:
         return None
 
 
+def relocate_references(text,source,target):
+    """Retain external coordinates when Save As moves a job to another folder."""
+    from pathlib import Path
+    from core.orca_coordinates import HEADER
+    from core.orca_syntax import uncomment
+    if not source or Path(source).parent.resolve()==Path(target).parent.resolve():
+        return text
+    for m in reversed(list(HEADER.finditer(uncomment(text)))):
+        if m[1].lower()!="xyzfile" or not (m[4] or "").strip():
+            continue
+        path=m[4].strip()
+        original=Path(path.strip("\'\""))
+        if original.is_absolute():
+            continue
+        resolved=(Path(source).parent/original).resolve()
+        if resolved.is_file():
+            a=m.start(4)
+            text=text[:a]+'"'+str(resolved)+'"'+text[a+len(path):]
+    return text
+
+
 def patch_restored(text, index, before, after, n_atoms):
     """Edit only the active step, retaining unsupported directives, comments and other jobs."""
     from core.orca_scheduler import patch_resources
+    from core.orca_syntax import uncomment
     from collections import Counter
     parts = _JOB_BOUNDARY.split(text)
     part = parts[index * 2]
@@ -1057,8 +1111,13 @@ def patch_restored(text, index, before, after, n_atoms):
             if not line.lstrip().startswith("!"):
                 continue
             first = i if first is None else first
-            code,sep,comment = line.partition("#")
-            lines[i] = re.sub(r"(?:[^\s,!()]|\([^()]*\))+", replace_token, code) + sep + comment
+            spans=[]
+            for match in re.finditer(r"(?:[^\s,!()]|\([^()]*\))+",uncomment(line)):
+                if not replace_token(match):
+                    spans.append(match.span())
+            for a,b in reversed(spans):
+                line=line[:a]+line[b:]
+            lines[i]=line
         # Defaults inferred for omitted route fields need no deletion from the source.
         implicit = {str(before.get(k) or "").casefold() for k in ("basis", "method", "task_keyword")}
         implicit.update(("sp", "def2/j"))
@@ -1095,7 +1154,7 @@ def patch_restored(text, index, before, after, n_atoms):
         if len(starts) != 1:
             raise ValueError
         start = starts[0].end()
-        masked = re.sub(r"#[^\n]*", lambda m: " " * len(m[0]), part[start:])
+        masked = uncomment(part[start:])
         end = re.search(r"(?im)\bend\b|^[ \t]*[%*!$]", masked)
         if not end or end[0].lower() != "end":
             raise ValueError
@@ -1110,7 +1169,7 @@ def patch_restored(text, index, before, after, n_atoms):
             if key not in {"maxiter", "tole", "tolrmsp", "tolmaxp", "tolg", "convforced", "guess"}:
                 raise ValueError
             value = " ".join(right[key]) if key in right else ""
-            mask = re.sub(r"#[^\n]*", lambda m: " "*len(m[0]), body)
+            mask = uncomment(body)
             hits = list(re.finditer(r"(?i)\b" + key + r"[ \t]+\S+", mask))
             if len(hits) > 1:
                 raise ValueError

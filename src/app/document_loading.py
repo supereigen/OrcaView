@@ -43,6 +43,46 @@ class DocumentLoadingMixin:
 
         QTimer.singleShot(1, self, lambda: step(True))
 
+    def _restore_cached_document(self,doc):
+        if hasattr(self, "_sync_results_progress"):
+            self._sync_results_progress(doc)
+        if self._workspace is None:
+            self._build_view()
+        self._body_stack.setCurrentWidget(self._workspace)
+        self._ensure_doc_views(doc)
+        if self.canvas is not None and hasattr(self.canvas, "restore_secondary_buffers"):
+            self.canvas.restore_secondary_buffers()
+        self._hibernate_excess_background_tabs(active_doc=doc)
+        self._current_path = doc["path"] or None
+        self._meta = doc.get("meta") or {}
+        self._frames = doc.get("frames") or []
+        frame_idx = int(doc.get("frame_idx", 0))
+        self._vib_modes = doc.get("vib_modes") or []
+        self._vib_base = doc.get("vib_base")
+        self._vib_active = doc.get("vib_active")
+        self._vib_signature = doc.get("vib_signature")
+        self._opt_win = doc.get("opt_widget")
+        self._set_frames(self._frames)
+        if self._frames:
+            self._frame_idx = min(frame_idx, len(self._frames) - 1)
+            self._update_frame_label()
+        if getattr(self, "spectra_panel", None) is not None:
+            self.spectra_panel.hide()
+        self._refresh_v2_priority_panel(self._meta, doc=doc)
+        self.lbl_status.setText(doc.get("status_text") or doc["title"])
+        self.lbl_stats.setText(doc.get("stats_text") or "")
+        self.setWindowTitle(doc.get("window_title") or f"{APP_NAME} — {doc['title']}")
+        if self.canvas is not None:
+            from core.atom_groups import frozen_atom_indices
+            self.canvas.set_frozen_atoms(
+                frozen_atom_indices(doc.get("atom_groups"), len(self.canvas.symbols))
+            )
+        self._attach_companions(doc)
+        if doc["kind"] == "blank" and not (self.canvas and len(self.canvas.symbols)):
+            self._enter_edit_mode()
+        return
+
+
     def _activate_doc(self, idx: int):
         if not (0 <= idx < len(self._docs)):
             return
@@ -91,43 +131,7 @@ class DocumentLoadingMixin:
                 QTimer.singleShot(0,self,lambda:self.reload_document(doc["path"],steal_focus=False,
                     target_opt_step=step,_prepared=(signature,data,kind)) if self._doc_by_path(None) is doc else None)
         if doc.get("loaded") and doc["kind"] != sniff.KIND_CUBE:
-            if hasattr(self, "_sync_results_progress"):
-                self._sync_results_progress(doc)
-            if self._workspace is None:
-                self._build_view()
-            self._body_stack.setCurrentWidget(self._workspace)
-            self._ensure_doc_views(doc)
-            if self.canvas is not None and hasattr(self.canvas, "restore_secondary_buffers"):
-                self.canvas.restore_secondary_buffers()
-            self._hibernate_excess_background_tabs(active_doc=doc)
-            self._current_path = doc["path"] or None
-            self._meta = doc.get("meta") or {}
-            self._frames = doc.get("frames") or []
-            frame_idx = int(doc.get("frame_idx", 0))
-            self._vib_modes = doc.get("vib_modes") or []
-            self._vib_base = doc.get("vib_base")
-            self._vib_active = doc.get("vib_active")
-            self._vib_signature = doc.get("vib_signature")
-            self._opt_win = doc.get("opt_widget")
-            self._set_frames(self._frames)
-            if self._frames:
-                self._frame_idx = min(frame_idx, len(self._frames) - 1)
-                self._update_frame_label()
-            if getattr(self, "spectra_panel", None) is not None:
-                self.spectra_panel.hide()
-            self._refresh_v2_priority_panel(self._meta, doc=doc)
-            self.lbl_status.setText(doc.get("status_text") or doc["title"])
-            self.lbl_stats.setText(doc.get("stats_text") or "")
-            self.setWindowTitle(doc.get("window_title") or f"{APP_NAME} — {doc['title']}")
-            if self.canvas is not None:
-                from core.atom_groups import frozen_atom_indices
-                self.canvas.set_frozen_atoms(
-                    frozen_atom_indices(doc.get("atom_groups"), len(self.canvas.symbols))
-                )
-            self._attach_companions(doc)
-            if doc["kind"] == "blank" and not (self.canvas and len(self.canvas.symbols)):
-                self._enter_edit_mode()
-            return
+            return self._restore_cached_document(doc)
 
         if doc["kind"] == "blank":
             if self._workspace is None:
@@ -441,7 +445,7 @@ class DocumentLoadingMixin:
                         prev_sig is not None
                         and tuple(syms) == prev_sig[0]
                         and crds.shape == prev_sig[1].shape
-                        and np.allclose(crds, prev_sig[1], atol=1e-4)
+                        and np.array_equal(crds,prev_sig[1])
                     )
                     if not same_geom:
                         self._emit_v2_progress(94, tr("正在构建分子三维结构网格…"), doc=doc)
@@ -734,7 +738,7 @@ class DocumentLoadingMixin:
             and prev_sig is not None
             and tuple(symbols) == prev_sig[0]
             and coords.shape == prev_sig[1].shape
-            and np.allclose(coords, prev_sig[1], atol=1e-4)
+            and np.array_equal(coords, prev_sig[1])
         )
         if not skip_mesh_reload:
             self.canvas.load_structure(symbols, coords, quality, precomputed=precomputed)
@@ -776,7 +780,7 @@ class DocumentLoadingMixin:
                 self._frame_idx = -1
                 self._goto_frame(target_f)
             else:
-                self._frame_idx = len(frames) - 1
+                self._frame_idx = min(len(frames)-1,data.get("selected_frame",len(frames)-1))
                 self._update_frame_label()
                 if pending_step is not None and doc is not None:
                     doc["_pending_path_step"] = int(pending_step)

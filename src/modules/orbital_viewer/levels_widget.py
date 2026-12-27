@@ -1032,6 +1032,12 @@ class OrbitalLevelListWidget(QWidget):
         if s["unrestricted"]:
             if self._spin_match and not s["fractional_indices"] and s["spin_excess"]:
                 confirmed, maybe = self._spin_match.assignments(*self._thresholds)
+                eligible = {e.index for e in self._entries if abs(e.occupation-1.)<=1.e-6}
+                confirmed &= eligible
+                maybe &= eligible
+                if len(confirmed)>round(abs(s["spin_excess"])):
+                    maybe.update(confirmed)
+                    confirmed=set()
                 s["somo_indices"]=confirmed
                 s["candidate_indices"]=maybe
             self._auto_rows = self._pair_rows("auto")
@@ -1270,6 +1276,8 @@ class OrbitalLevelListWidget(QWidget):
             ids = s["somo_indices"] | s["candidate_indices"]
             if ids:
                 mark = "SOMO" if s["somo_indices"] else "SOMO?"
+                if not s["somo_indices"] and self._spin_match and self._spin_match.weights:
+                    mark = tr("分散投影")
                 names = [("α" if e.spin_key=="alpha" else "β")+str(e.label_no)
                          + ("?" if e.index in s["candidate_indices"] else "")
                          for e in sorted((self._entry_by_index[i] for i in ids),
@@ -1284,6 +1292,7 @@ class OrbitalLevelListWidget(QWidget):
                 if s["candidate_indices"] and self._spin_match is None:
                     tip.append(tr("SOMO? 为能量表中的候选，需波函数核实。"))
             if self._spin_match and self._spin_match.weights:
+                tip.append(tr("未配对子空间维数 {n}",n=self._spin_match.dimension))
                 tip.append(tr("未配对子空间的投影权重（非概率）"))
                 for idx,weight in sorted(self._spin_match.weights.items(), key=lambda v:-v[1])[:6]:
                     e = self._entry_by_index.get(idx)

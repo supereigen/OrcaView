@@ -285,9 +285,12 @@ class Structure:
     def merge(self, other: "Structure", offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
               *, infer_cross_bonds: bool = True) -> list[int]:
         """把 other 的全部原子（加偏移）、键与未连接空键并入 self；返回新增原子下标列表（片段插入用）。"""
+        from copy import deepcopy
         base = self.n_atoms
+        if hasattr(other, "input_metadata") or any(a.center is not None for a in other.atoms):
+            self.input_metadata=getattr(self,"input_metadata",{})
         for a in other.atoms:
-            self.atoms.append(Atom(a.symbol, a.x + offset[0], a.y + offset[1], a.z + offset[2]))
+            self.atoms.append(Atom(a.symbol, a.x + offset[0], a.y + offset[1], a.z + offset[2],deepcopy(a.center)))
         for b in other.bonds():
             self.add_bond(base + b.i, base + b.j, b.order)
         for i, j, order in other.bond_overrides():
@@ -307,14 +310,22 @@ class Structure:
 
     def substructure(self, indices: list[int]) -> "Structure":
         """抽取选中原子组成的子结构（键自动重编号，只保留两端都在 indices 内的键）。"""
+        from copy import deepcopy
         sel = sorted(set(indices))
         remap = {old: new for new, old in enumerate(sel)}
         atoms = [Atom(self.atoms[i].symbol, self.atoms[i].x,
-                      self.atoms[i].y, self.atoms[i].z) for i in sel]
+                      self.atoms[i].y, self.atoms[i].z, deepcopy(self.atoms[i].center)) for i in sel]
         s = Structure(atoms)
         for b in self.bonds():
             if b.i in remap and b.j in remap:
                 s.add_bond(remap[b.i], remap[b.j], b.order)
+        for i,j,order in self.bond_overrides():
+            if i in remap and j in remap:
+                s.set_bond_order(remap[i],remap[j],order)
+        if hasattr(self,"input_metadata"):
+            from core.orca_coordinates import editor_metadata
+            s.input_metadata={}
+            s.input_metadata=editor_metadata(s,{})
         s.bond_sites = [(remap[idx], direction, order) for idx, direction, order in self.bond_sites if idx in remap]
         return s
 

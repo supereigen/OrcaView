@@ -189,42 +189,43 @@ smdsolventname numleb maxiter printlevel thresh gridsize smooth switch solventna
 
 def _check_block_line(block, line, offset, depth, problem):
     """Count nested terminators and check common controls without consuming custom fields."""
-    masked = re.sub(r'"[^"]*"', lambda m: " " * len(m[0]), line[offset:])
-    tokens = list(re.finditer(r"[^\s=]+", masked))
-    if not tokens:
-        return depth
-    key = tokens[0][0].casefold()
-    if depth == 1 and key != "end":
-        loc = offset + tokens[0].start()
-        if key in _INTEGER.get(block, {}):
-            minimum = _INTEGER[block][key]
-            param = tokens[1] if len(tokens) > 1 and tokens[1][0].casefold() != "end" else None
-            if param is None:
-                problem(tokens[0][0], Hint.tr("缺少参数。"), loc)
-            elif not re.fullmatch(r"\+?[0-9]{1,10}", param[0]) or int(param[0]) < minimum:
-                problem(
-                    param[0], Hint.tr("应填写不小于 {value} 的整数。", value=minimum), offset + param.start()
-                )
-        elif (
-            block in _FIELDS
-            and key not in _FIELDS[block]
-            and key not in _SUBBLOCKS.get(block, ())
-            and re.fullmatch("[a-z_][a-z_0-9]{1,80}", key)
-        ):
-            near = get_close_matches(key, _FIELDS[block], n=1, cutoff=0.87)
-            explanation = Hint.tr("未识别 %{block} 中的参数。", block=block)
-            if near:
-                explanation += Hint.tr(" 请检查是否为 {name}。", name=near[0])
-            problem(tokens[0][0], explanation, loc)
-    for t in tokens:
-        word = t[0].casefold()
+    fields=_FIELDS.get(block,set())
+    subblocks=_SUBBLOCKS.get(block,())
+    it=iter(re.finditer(r"""(?:"(?:\\.|[^"])*"|'[^']*'|[^\s=;]+)""",line[offset:]))
+    pending=None
+    for t in it:
+        token=t[0]
+        word=token.casefold()
+        pos=offset+t.start()
+        if pending:
+            name,where,limit=pending
+            pending=None
+            if word=="end" or word in fields or word in subblocks:
+                if limit is not None:
+                    problem(name, Hint.tr("缺少参数。"),where)
+            else:
+                if limit is not None and (not re.fullmatch(r"\+?[0-9]{1,10}",token) or int(token)<limit):
+                    problem(token,Hint.tr("应填写不小于 {value} 的整数。",value=limit),pos)
+                continue
         if not depth:
-            problem(word, Hint.tr("end 后有多余内容。"), offset + t.start())
+            problem(token,Hint.tr("end 后有多余内容。"),pos)
             break
-        if word == "end":
-            depth -= 1
-        elif depth == 1 and word in _SUBBLOCKS.get(block, ()):
-            depth += 1
+        if word=="end":
+            depth-=1
+        elif depth==1 and word in subblocks:
+            depth+=1
+        elif depth==1 and fields:
+            if word in fields or word in _INTEGER.get(block,{}):
+                pending=(token,pos,_INTEGER.get(block,{}).get(word))
+            elif re.fullmatch("[a-z_][a-z_0-9]{1,80}",word):
+                near=get_close_matches(word,fields,n=1,cutoff=.87)
+                hint=Hint.tr("未识别 %{block} 中的参数。",block=block)
+                if near:
+                    hint+=Hint.tr(" 请检查是否为 {name}。",name=near[0])
+                problem(token,hint,pos)
+                pending=(token,pos,None)
+    if pending and pending[2] is not None:
+        problem(pending[0],Hint.tr("缺少参数。"),pending[1])
     return depth
 
 
@@ -321,7 +322,7 @@ def _route_check(token, version):
     return msg, ""
 
 
-def diagnose(raw, version, *, symbols=()):
+def diagnose(raw, version, *, symbols=(), centers_by_offset=None):
     """Return position-aware errors and non-blocking version warnings, per job.
 
     Only claim errors we can check locally. Specialist nested block grammars belong
@@ -337,15 +338,9 @@ def diagnose(raw, version, *, symbols=()):
     compound = in_step = False
     start = None
     depth = 0
+    from core.orca_syntax import uncomment
     for number, original in enumerate(raw.splitlines(), 1):
-        # ORCA comments may be delimited by two # on the same line.
-        def mask(match):
-            token = match[0]
-            if token.startswith("#"):
-                return " " * len(token)
-            return token
-
-        line = re.sub(r'"[^"]*"|#[^#]*(?:#|$)', mask, original).rstrip()
+        line = uncomment(original).rstrip()
         value = line.lstrip()
         if not value:
             continue
@@ -524,7 +519,9 @@ def diagnose(raw, version, *, symbols=()):
         if header[1].casefold() != "xyz":
             continue
         try:
-            inline(raw, header)
+            parsed_centers=inline(raw, header)
+            if centers_by_offset is not None:
+                centers_by_offset[header.start()]=parsed_centers
         except InvalidCoordinate as exc:
             bad = raw.splitlines()[exc.line - 1]
             issues.append(
@@ -544,7 +541,8 @@ def version_marks(raw, version):
     for number, line in enumerate(raw.splitlines(), 1):
         if not line.lstrip().startswith("!"):
             continue
-        for column, token in _route_tokens(line.split("#", 1)[0], line.index("!") + 1):
+        from core.orca_syntax import uncomment
+        for column, token in _route_tokens(uncomment(line), line.index("!") + 1):
             required = minimum.get(token.casefold())
             if required and not data.version_supports(version, required):
                 reason = data.version_message(token, version, required)

@@ -282,6 +282,8 @@ def build(symbols, xyz, quality, mapping, source, req, *, checked=None, refresh=
         if any(stamp(r[0]) != r for r in revisions):
             raise ValueError(wave.message("changed"))
         label = "Cube" if density and field else ("ESP Cube" if field else tr("电子密度"))
+        if field and field.unit_assumed:
+            label += tr("（未注明电势单位，按原子单位读取）")
     elif role in ("auto", "quantum"):
         quantum = locate(source, req)
         if quantum:
@@ -427,6 +429,7 @@ def export(result, dest, progress=None, *, target=None):
         grid,
         values,
         nuclear_charges=result.get("nuclei"), target=target,
+        atom_records=result["field"].atoms[:,:2] if result.get("field") is not None else None,
         comment1=f"OrcaView Electrostatic Potential ({label})",
         comment2="Bohr, Hartree/e (a.u.) | "
         + ("total density" if result["real_density"] else "approximate surface"),

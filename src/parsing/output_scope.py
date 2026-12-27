@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from core.cancellation import parsing_checkpoint
 from core.textio import char_width
+from core.orca_syntax import ENERGY, number
 
 
 class Scope:
@@ -54,6 +55,7 @@ class Scope:
             for mark in (
                 "ORCA finished by error termination",
                 "ERROR TERMINATION",
+                "FATAL ERROR",
                 "ORCA TERMINATED ABNORMALLY",
                 "VIBRATIONAL FREQUENCIES",
                 "FINAL SINGLE POINT ENERGY",
@@ -65,12 +67,8 @@ class Scope:
         offset = self.last("FINAL SINGLE POINT ENERGY", stop)
         if offset < 0:
             return None
-        match = re.search(r"ENERGY\s+([-+.\dEDed]+)", self.read(offset, offset + 140 * self.width))
-        if match:
-            try:
-                return float(match[1].upper().replace("D", "E"))
-            except ValueError:
-                return None
+        match = re.match(ENERGY, self.read(offset, min(stop,offset + 180*self.width)))
+        return number(match[1]) if match else None
 
     def metadata(self, run, offset, job=1):
         return {

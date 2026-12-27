@@ -302,88 +302,142 @@ def cache_usage(subdir: str | None = None) -> tuple[int, int]:
     return total_bytes, file_count
 
 
-def enforce_cache_limit(limit_mb: int) -> tuple[int, int]:
-    """按「最久未使用优先」删除缓存文件，使缓存总量不超过上限，返回 (释放字节, 删除文件数)。"""
-    root = cache_root()
-    entries = []
-    total = 0
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for fn in filenames:
-            fp = os.path.join(dirpath, fn)
-            try:
-                st = os.stat(fp)
-            except OSError:
-                continue
-            total += st.st_size
-            entries.append((max(st.st_atime, st.st_mtime), st.st_size, fp))
-    limit = max(0, int(limit_mb)) * 1024 * 1024
-    freed = removed = 0
-    if total <= limit:
-        return 0, 0
-    for _t, size, fp in sorted(entries):
-        if total - freed <= limit:
-            break
-        try:
-            os.remove(fp)
-            freed += size
-            removed += 1
-        except OSError:
-            continue
-    return freed, removed
-
+from contextlib import contextmanager
 
 _wave_users = 0
-_wave_lock = threading.Lock()
+_wave_lock = threading.RLock()
+_wave_handles = {}
+
+
+def _wave_lease(root, *, cleaning):
+    """OS locks vanish on process exit. The lock file is outside the evictable tree."""
+    path=os.path.abspath(os.fspath(root)).rstrip(os.sep)+".wave-lock"
+    if os.name=="nt":
+        # Share delete access on the coordination file only. A profile can
+        # be retired even if a Qt wrapper is awaiting deferred destruction.
+        import ctypes as ct
+        from ctypes import wintypes as wt
+        import msvcrt
+        create=ct.WinDLL("kernel32",use_last_error=True).CreateFileW
+        create.argtypes=(wt.LPCWSTR,wt.DWORD,wt.DWORD,ct.c_void_p,wt.DWORD,wt.DWORD,wt.HANDLE)
+        create.restype=wt.HANDLE
+        native=create(path,0xc0000000,0x7,None,4,0x80,None)
+        if native==ct.c_void_p(-1).value:
+            raise ct.WinError(ct.get_last_error())
+        try:
+            fd=msvcrt.open_osfhandle(native,os.O_RDWR|os.O_BINARY)
+        except OSError:
+            ct.windll.kernel32.CloseHandle(wt.HANDLE(native))
+            raise
+        handle=os.fdopen(fd,"r+b")
+    else:
+        handle=open(path,"a+b")
+    try:
+        if os.name=="nt":
+            import msvcrt
+            # Readers use separate byte ranges. A cleaner must lock the whole range.
+            handle.seek(0 if cleaning else 1+os.getpid()%1073741823)
+            msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK if cleaning else msvcrt.LK_LOCK,
+                            1073741824 if cleaning else 1)
+        else:
+            import fcntl
+            fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB if cleaning else fcntl.LOCK_SH)
+        return handle
+    except Exception:
+        handle.close()
+        raise
 
 
 def hold_wave_files(owner):
-    """Keep the conversion workspace alive as long as a lazy reader or task uses it."""
+    """One process lease per workspace until its last task or lazy reader is gone."""
     import weakref
     global _wave_users
+    root=os.path.abspath(cache_root())
     with _wave_lock:
-        _wave_users += 1
+        if root not in _wave_handles:
+            _wave_handles[root]=[_wave_lease(root,cleaning=False),0]
+        _wave_handles[root][1]+=1
+        _wave_users+=1
 
     def release():
         global _wave_users
         with _wave_lock:
-            _wave_users -= 1
-    weakref.finalize(owner, release)
+            _wave_users-=1
+            row=_wave_handles[root]
+            row[1]-=1
+            if not row[1]:
+                _wave_handles.pop(root)[0].close()
+    weakref.finalize(owner,release)
+
+
+@contextmanager
+def _eligible_cache(root):
+    handle=None
+    wave=os.path.normcase(os.path.abspath(os.path.join(root,"wave")))
+    protected=True
+    with _wave_lock:
+        try:
+            if not _wave_users:
+                try:
+                    handle=_wave_lease(root,cleaning=True)
+                    protected=any(f.endswith((".remote",".part")) for _,_,files in os.walk(wave) for f in files)
+                except OSError:
+                    protected=True
+            def eligible(path):
+                candidate=os.path.normcase(os.path.abspath(path))
+                return not (candidate.endswith((".remote",".part")) or os.path.islink(path) or
+                            protected and (candidate==wave or candidate.startswith(wave+os.sep)))
+            yield eligible
+        finally:
+            if handle:
+                handle.close()
+
+
+def _prune_cache(limit, subdir=None):
+    root=cache_root()
+    tree=cache_dir(subdir) if subdir else root
+    if os.path.commonpath((os.path.realpath(tree),os.path.realpath(root)))!=os.path.realpath(root):
+        return 0,0
+    entries=[]
+    total=0
+    for folder,dirs,files in os.walk(tree):
+        dirs[:]=[d for d in dirs if not os.path.islink(os.path.join(folder,d)) and not
+                 getattr(os.path,"isjunction",lambda x:False)(os.path.join(folder,d))]
+        for name in files:
+            path=os.path.join(folder,name)
+            try:
+                st=os.stat(path,follow_symlinks=False)
+            except OSError:
+                continue
+            total+=st.st_size
+            entries.append((max(st.st_mtime_ns,st.st_atime_ns),path,st))
+    freed=removed=0
+    if limit is not None and total<=limit:
+        return 0,0
+    with _eligible_cache(root) as eligible:
+        for _,path,st in sorted(entries):
+            if limit is not None and total-freed<=limit:
+                break
+            if not eligible(path):
+                continue
+            try:
+                current=os.stat(path,follow_symlinks=False)
+                if (st.st_ino,st.st_size,st.st_mtime_ns)!=(current.st_ino,current.st_size,current.st_mtime_ns):
+                    continue
+                os.remove(path)
+                freed+=st.st_size
+                removed+=1
+            except OSError:
+                continue
+    return freed,removed
+
+
+def enforce_cache_limit(limit_mb: int) -> tuple[int, int]:
+    return _prune_cache(max(0,int(limit_mb))*1024*1024)
 
 
 def clear_cache(subdir: str | None = None) -> tuple[int, int]:
-    """安全清理缓存目录中的衍生缓存文件（绝不触碰 settings.json），返回 (freed_bytes, removed_files)。"""
-    import shutil
-
-    root = cache_dir(subdir) if subdir else cache_root()
-    freed_bytes = 0
-    removed_files = 0
-    if not os.path.isdir(root):
-        return 0, 0
-    for entry in os.scandir(root):
-        try:
-            if (entry.name == "wave" and entry.is_dir(follow_symlinks=False)) or subdir == "wave":
-                # Never lose the receipt of an active/uncertain remote submission.
-                folder = root if subdir else entry.path
-                with _wave_lock:
-                    if _wave_users or any(x.name.endswith(".remote") for x in os.scandir(folder)):
-                        continue
-            if entry.is_file(follow_symlinks=False):
-                sz = entry.stat(follow_symlinks=False).st_size
-                os.remove(entry.path)
-                freed_bytes += sz
-                removed_files += 1
-            elif entry.is_dir(follow_symlinks=False):
-                for dp, _dn, fns in os.walk(entry.path):
-                    for fn in fns:
-                        try:
-                            freed_bytes += os.path.getsize(os.path.join(dp, fn))
-                            removed_files += 1
-                        except OSError:
-                            pass
-                shutil.rmtree(entry.path, ignore_errors=True)
-        except OSError:
-            pass
-    return freed_bytes, removed_files
+    return _prune_cache(None,subdir)
 
 
 def resolve_orca_dir() -> str:

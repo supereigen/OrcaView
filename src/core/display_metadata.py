@@ -91,6 +91,7 @@ def from_output(scope, atoms, echo, job):
     if start >= 0:
         text = scope.read(start, start + scope.width * (512 + n * 168))
         entries = {}
+        masses = {}
         if re.search(r"NO\s+LB\s+ZA\s+FRAG\s+MASS", text[:360]):
             for line in text.splitlines():
                 words = line.split()
@@ -106,14 +107,19 @@ def from_output(scope, atoms, echo, job):
                 ):
                     break
                 try:
-                    coordinates = np.asarray([float(c) for c in words[5:]]) * BOHR
+                    coordinates = np.asarray([float(c.replace("D","E")) for c in words[5:]]) * BOHR
+                    mass = float(words[4].replace("D","E"))
                 except ValueError:
                     break
                 if not np.allclose(coordinates, target[idx], atol=2.0e-4, rtol=0):
                     break
+                if np.isfinite(mass) and mass>0:
+                    masses[idx]=mass
                 entries[idx] = int(words[3]) or None
                 if len(entries) == n:
                     break
+        if len(entries)==n and len(masses)==n:
+            result["atomic_masses"]=[masses[i] for i in range(n)]
         if len(entries) == n and any(entries.values()):
             result["fragment_final"] = [entries[i] for i in range(n)]
     if echo:
@@ -130,6 +136,11 @@ def from_output(scope, atoms, echo, job):
                     if np.allclose(
                         target, [c.xyz for c in centers], rtol=0, atol=0.0002
                     ):
+                        if any(c.mass is not None for c in centers):
+                            from core.elements import atomic_mass
+                            result["isotope_masses"]=[c.mass for c in centers]
+                            recorded=result.get("atomic_masses") or [atomic_mass(s) for s in syms]
+                            result["atomic_masses"]=[c.mass if c.mass is not None else m for c,m in zip(centers,recorded)]
                         result.update(
                             declarations(active, syms, [c.label for c in centers])
                         )

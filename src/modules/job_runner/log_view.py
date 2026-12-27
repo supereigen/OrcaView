@@ -161,6 +161,53 @@ def filtered(lines, mode, query):
             yield line
 
 
+class HitIndex:
+    """Non-overlapping literal matches in Qt UTF-16 units. Keep offsets in one array."""
+    def __init__(self,text,query):
+        import numpy as np
+        self.query=query
+        self.width=len(query.encode("utf-16-le"))//2
+        self.positions=np.empty(0,dtype=np.int32)
+        self.length=0
+        self.suffix=""
+        self.extend(text)
+
+    def __len__(self):
+        return len(self.positions)
+
+    def __getitem__(self,i):
+        pos=int(self.positions[i])
+        return pos,pos+self.width
+
+    def extend(self,delta,removed=0):
+        import numpy as np
+        old=self.positions
+        if removed:
+            old=old[np.searchsorted(old,removed):]-removed
+        base=self.length-removed
+        # Retain at most the unmatched suffix so a split hit is counted once.
+        tail=self.suffix if base>0 else ""
+        text=tail+delta
+        origin=base-len(tail.encode("utf-16-le"))//2
+        raw=text.encode("utf-16-le")
+        self.length=origin+len(raw)//2
+        if self.width==1 and not self.query.isalpha():
+            added=np.flatnonzero(np.frombuffer(raw,dtype="<u2")==ord(self.query)).astype(np.int32)
+        else:
+            pattern=re.compile(re.escape(self.query),re.I)
+            added=np.fromiter((m.start() for m in pattern.finditer(text)),dtype=np.int32)
+            if len(raw)!=2*len(text) and added.size:
+                wide=np.fromiter((m.start() for m in re.finditer("[\U00010000-\U0010ffff]",text)),dtype=np.int32)
+                added+=np.searchsorted(wide,added).astype(np.int32)
+        if added.size:
+            added+=origin
+            old=np.concatenate((old,added)) if old.size else added
+        self.positions=old
+        left=max(0,self.length-(int(old[-1])+self.width if old.size else 0))
+        count=min(left,self.width-1)
+        self.suffix=raw[-2*count:].decode("utf-16-le",errors="ignore") if count else ""
+
+
 class LogViewMixin:
     def _search_controls(self, head, bar):
         from PySide6.QtCore import Qt, QTimer
@@ -247,27 +294,22 @@ class LogViewMixin:
             extra.append(mark)
         self._log_view.setExtraSelections(extra)
 
-    def _find_displayed(self, *, seek=False):
+    def _find_displayed(self, *, seek=False, delta=None):
         query = self._log_search.text().strip()
         previous = self._hits[self._hit] if 0 <= self._hit < len(self._hits) else None
         reset = query != self._hit_query
         self._hit_query = query
-        if query:
-            text = self._log_view.toPlainText()
-            # QTextCursor uses UTF-16 positions, including in logs containing non-BMP names.
-            offsets = [m.start() for m in re.finditer("[\U00010000-\U0010ffff]", text)]
-            from bisect import bisect_left
-
-            pattern = re.compile(re.escape(query), re.IGNORECASE)
-            self._hits = [
-                (
-                    m.start() + bisect_left(offsets, m.start()),
-                    m.end() + bisect_left(offsets, m.end()),
-                )
-                for m in pattern.finditer(text)
-            ]
+        if not query:
+            self._hits=()
+        elif not reset and delta is not None and isinstance(self._hits,HitIndex):
+            current=self._log_view.document().characterCount()-1
+            removed=max(0,self._hits.length+len(delta.encode("utf-16-le"))//2-current)
+            if previous:
+                previous=(max(0,previous[0]-removed),max(0,previous[1]-removed))
+            self._hits.extend(delta,removed)
         else:
-            self._hits = ()
+            self._hits=HitIndex(self._log_view.toPlainText(),query)
+        from bisect import bisect_left
         self._hit = -1
         if self._hits:
             self._hit = (
@@ -354,7 +396,7 @@ class LogViewMixin:
             else:
                 sb.setValue(min(old, sb.maximum()))
             view.horizontalScrollBar().setValue(horiz)
-            self._find_displayed(seek=seek)
+            self._find_displayed(seek=seek,delta=delta)
         finally:
             self._updating_log = False
 
@@ -439,6 +481,7 @@ class LogViewMixin:
             self._search_again = False
             self._search_active = True
             end = monitor.offset
+            generation=monitor.revision
             encoding = monitor._encoding or "utf-8"
             previous = getattr(self, "_log_index", None)
 
@@ -446,7 +489,7 @@ class LogViewMixin:
                 return (
                     self._closed
                     or token != self._log_request
-                    or self._monitor is not monitor
+                    or self._monitor is not monitor or monitor.revision!=generation
                 )
 
             def scan():

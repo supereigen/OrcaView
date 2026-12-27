@@ -48,10 +48,52 @@ class PlaybackMixin:
                 from .style_tracking import prepare_frame
                 self.canvas._display_remapped=prepare_frame(self,previous,idx,coords)
             self._sync_frame_orbitals(symbols, coords)
-            self.canvas.set_trajectory_frame(symbols, coords, self._quality, refit=not playback)
+            if frame.get("record"):
+                self._show_record(frame,symbols,coords,playback,previous)
+            else:
+                self.canvas.set_trajectory_frame(symbols, coords, self._quality, refit=not playback)
+                meta=getattr(self,"_meta",None) or {}
+                if meta.get("property_source") and idx!=meta.get("selected_frame",len(self._frames)-1):
+                    if getattr(self,"_last_charge_color_args",None):
+                        self._clear_charge_overlay()
             if getattr(self, "_overview_widget", None) is not None or "overview" in self._structure_panels:
                 self._overview_timer.start()
         self._update_frame_label()
+
+    def _show_record(self, frame, symbols, coords, playback, previous):
+        from collections import Counter
+        from core.elements import lookup
+        from core.elements import hill_formula
+
+        doc=self._doc_by_path(None)
+        data=self._meta
+        atoms=frame["atoms"]
+        for key in ("source_ids","residues","formal_charges","charge","multiplicity","multiplicity_inferred"):
+            data.pop(key,None)
+        data.update(geometry=atoms, n_atoms=len(symbols), bonds=frame.get("bonds",[]))
+        if "charge" in frame:
+            q=frame["charge"]
+            data["charge"]=q
+            data["formal_charges"]=[a.get("formal_charge",0) for a in atoms]
+            data["multiplicity"]=frame.get("multiplicity") or 1+int(sum(lookup(s)["z"] for s in symbols)-q)%2
+            data["multiplicity_inferred"]="multiplicity" not in frame
+        if all("atom_id" in a for a in atoms):
+            data["source_ids"]=[a["atom_id"] for a in atoms]
+            data["residues"]=[dict(a) for a in atoms]
+        if doc is not None:
+            records=doc.setdefault("_record_settings",{})
+            if previous>=0 and "job_submit_state" in doc:
+                records[previous]=doc.pop("job_submit_state")
+            if self._frame_idx in records:
+                doc["job_submit_state"]=records[self._frame_idx]
+            doc["meta"]=data
+            doc["frame_idx"]=self._frame_idx
+        self.canvas.explicit_graph=bool(frame.get("explicit_graph"))
+        self.canvas.load_structure(symbols,coords,self._quality,preserve_view=True,
+                                   bond_overrides=data["bonds"],refit=not playback)
+        self._set_header(hill_formula(Counter(symbols)),data.get("charge"),data.get("multiplicity"),n_atoms=len(symbols))
+        self.panel.set_elements(symbols)
+        self._refresh_v2_priority_panel(data)
 
     def _sync_frame_orbitals(self, symbols, coords):
         doc = self._doc_by_path(None) or {}

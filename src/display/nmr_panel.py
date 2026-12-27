@@ -61,7 +61,8 @@ class NmrPanel(QWidget):
         self._custom_refs = {}
         self._pending_ref = None
         self.rows = data.get("nmr") or []
-        self.pairs = data.get("nmr_2d") or []
+        from core.nmr_pairs import valid_rows
+        self.pairs = valid_rows(data)
         self.types = {nucleus(row): row for row in self.rows}
         box = QVBoxLayout(self)
         box.setContentsMargins(7, 6, 7, 6)
@@ -243,6 +244,16 @@ class NmrPanel(QWidget):
         row = self.pairs[i]
         return row.get(("atom_a", "atom_b", "j_hz")[column], 0)
 
+    def accept_partner(self, data):
+        from core.nmr_pairs import valid_rows
+        self.paired = data
+        self.pairs = valid_rows(data)
+        self.j_table.replace_rows(len(self.pairs), self._pair_cells, self._pair_value)
+        if self.mode.findData("pairs")<0 and self.pairs:
+            self.mode.addItem(tr("J 耦合常数"),"pairs")
+        self.mode.setEnabled(self.mode.count()>1)
+        self.refresh()
+
     def _pair_cells(self, idx):
         pair = self.pairs[idx]
         names = [
@@ -261,7 +272,7 @@ class NmrPanel(QWidget):
         self.atomsSelected.emit([pair.get("atom_a"), pair.get("atom_b")])
 
     def refresh(self, *_):
-        status = self.data.get("nmr_status") or {}
+        status = getattr(self,"paired",self.data).get("nmr_status") or {}
         pairs = self.mode.currentData() == "pairs"
         self.pages.setCurrentWidget(self.j_table if pairs else self.table)
         self.filters.setVisible(not pairs)

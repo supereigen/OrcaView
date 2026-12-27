@@ -1055,6 +1055,15 @@ class SpectrumPlot(NmrPlot, QWidget):
         return _nice_step(span, 5)
 
 
+def axis_label(value,step):
+    if step<=0:
+        return f"{value:g}"
+    decimals=max(1,math.ceil(-math.log10(step)))
+    if not math.isclose(step*10**min(decimals,15),round(step*10**min(decimals,15)),abs_tol=1.e-8):
+        decimals+=1
+    return f"{value:.{decimals}f}" if decimals<=14 else f"{value:.17g}"
+
+
 class NMR2DPlot(QWidget):
     """二维核磁共振相关谱图（COSY / HSQC / J 耦合交叉峰等高线图，支持高 ppm 在左/上反转与真矢量导出）。"""
 
@@ -1141,14 +1150,14 @@ class NMR2DPlot(QWidget):
         p.setFont(f)
 
         # 网格与刻度
-        xs = _nice_step(self._xmax - self._xmin, 6)
+        xs = _nice_step(self._xmax - self._xmin, min(8,max(2,int(r.width()//92))))
         for x in _ticks(self._xmin,self._xmax,xs):
             px = self._x_to_px(x)
             if r.left() <= px <= r.right():
                 p.setPen(QPen(QColor(GRID), 1))
                 p.drawLine(QPointF(px, r.top()), QPointF(px, r.bottom()))
                 p.setPen(QColor(DIM))
-                p.drawText(QRectF(px - 26, r.bottom() + 4, 52, 16), Qt.AlignHCenter | Qt.AlignTop, f"{x:.1f}")
+                p.drawText(QRectF(px - 44, r.bottom() + 4, 88, 18), Qt.AlignHCenter | Qt.AlignTop, axis_label(x,xs))
 
         ys = _nice_step(self._ymax - self._ymin, 6)
         for y in _ticks(self._ymin,self._ymax,ys):
@@ -1157,7 +1166,7 @@ class NMR2DPlot(QWidget):
                 p.setPen(QPen(QColor(GRID), 1))
                 p.drawLine(QPointF(r.left(), py), QPointF(r.right(), py))
                 p.setPen(QColor(DIM))
-                p.drawText(QRectF(0, py - 8, r.left() - 8, 16), Qt.AlignRight | Qt.AlignVCenter, f"{y:.1f}")
+                p.drawText(QRectF(0, py - 8, r.left() - 8, 16), Qt.AlignRight | Qt.AlignVCenter, axis_label(y,ys))
 
         p.setPen(QPen(QColor(BORDER_STRONG), 1.2))
         p.drawRect(r)
@@ -1544,9 +1553,15 @@ class SpectrumWindow(NmrControls, sampled.SampleControls, LineControls, QMainWin
         # A language switch must not discard a zoomed region of the plot.
         limits = self.plot._xmin,self.plot._xmax,self.plot._ymin,self.plot._ymax
         history = self.plot._views.copy()
+        corr=self.plot_2d
+        limits2=(corr._xmin,corr._xmax,corr._ymin,corr._ymax)
+        history2=corr._views.copy()
         self._on_switch(self.combo.currentIndex())
         self.plot._set_view(*limits)
         self.plot._views = history
+        corr._xmin,corr._xmax,corr._ymin,corr._ymax=limits2
+        corr._views=history2
+        corr.update()
 
     def current_spec_name(self) -> str:
         return str(self.combo.currentData(Qt.UserRole + 1) or self.combo.currentText())
@@ -1965,10 +1980,37 @@ class SpectrumWindow(NmrControls, sampled.SampleControls, LineControls, QMainWin
         self._rng_ymin.setValue(pl._ymin)
         self._rng_ymax.setValue(pl._ymax)
 
-    def update_nmr(self, data, references):
+    def _replace_correlations(self, updated):
+        previous=self.current_spec_name()
+        for k in tuple(self.specs):
+            if self.specs[k].get("is_2d"):
+                del self.specs[k]
+        self.specs.update((k,v) for k,v in updated.items() if v.get("is_2d"))
+        with QSignalBlocker(self.combo):
+            for i in reversed(range(self.combo.count())):
+                name=self.combo.itemData(i,Qt.UserRole+1)
+                if name and name.startswith("2D NMR") and name!="2D NMR":
+                    self.combo.removeItem(i)
+            for name in ["2D NMR"]+[k for k in updated if k.startswith("2D NMR ·")]:
+                row=self.combo.findData(name,Qt.UserRole+1)
+                if row<0:
+                    row=self.combo.count()
+                    self.combo.addItem(self._label(name))
+                    self.combo.setItemData(row,name,Qt.UserRole+1)
+                present=name in self.specs
+                self.combo.setItemText(row,self._label(name) if present else self._label(name)+tr("（未计算）"))
+                self.combo.setItemData(row,present,Qt.UserRole+2)
+                self.combo.setItemData(row,None if present else QColor(FAINT),Qt.ForegroundRole)
+                self.combo.setItemData(row,self._label(name) if present else tr("本次计算无相关数据"),Qt.ToolTipRole)
+            selected=previous if previous in self.specs else next(iter(self.specs))
+            self._available_row=self.combo.findData(selected,Qt.UserRole+1)
+            self.combo.setCurrentIndex(self._available_row)
+        self._fit_controls()
+
+    def update_nmr(self, data, references, *, accepted=None):
         """Refresh only the active document, retaining the selected nucleus/atom."""
         from .nmr import nmr_specs
-        self._change_nmr(None, replace=nmr_specs(data, references))
+        self._change_nmr(None, replace=nmr_specs(data, references),accepted=accepted)
 
     def _restore_available(self):
         if hasattr(self, "_available_row") and self.combo.currentData(Qt.UserRole + 1) not in self.specs:

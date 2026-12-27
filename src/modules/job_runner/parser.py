@@ -49,7 +49,8 @@ _TASK_PATTERNS = (
 )
 
 _ROUTE_RE = re.compile(r"\|\s*\d+>\s*!\s*(.+?)(?:\r?\n|$)")
-_ENERGY_RE = re.compile(r"FINAL SINGLE POINT ENERGY\s+(" + FLOAT + r")")
+from core.orca_syntax import ENERGY, runtime
+_ENERGY_RE = re.compile(ENERGY)
 _TOTAL_E_RE = re.compile(r"Total Energy\s*:\s*(" + FLOAT + r")\s+Eh")
 _MEM_RE = re.compile(
     r"Maximum memory used throughout the entire (\S+?)-calculation:\s*([\d.]+)\s*MB"
@@ -953,6 +954,7 @@ def parse_snapshot(text: str, task_hint: str | None = None, *, include_details: 
         import itertools
         import io
         text = "".join(itertools.islice(io.StringIO(text,newline=None),snap["start_line"]-1,None))
+    text = runtime(text)
     module_times = _parse_module_times(text)
     warnings, errors, error_terminated_diag = _parse_diagnostics(
         text, snap["freq"], snap["spin"], snap["opt_cycles"]
@@ -1314,12 +1316,8 @@ class _IncrementalCoreParser:
             "converged": False,
         })
 
-    def _process_line(self, line: str) -> None:
-        self._chars_seen += len(line)+1
-        self._line_no += 1
-        if self._line_no == 1:
-            line = line.removeprefix("\ufeff")
-        u = line.upper()
+    def _job_boundary_or_input(self,line,u):
+        """Consume execution boundaries and input echoes before parsing physical results."""
         if "JOB NUMBER" in u and "|" not in u:
             banner = JOB_MARKER_RE.fullmatch(u)
             if banner:
@@ -1327,11 +1325,21 @@ class _IncrementalCoreParser:
                 if (n!=self._job or self._terminated or self._error_terminated) and 0<n<=100000:
                     self._reset_for_next_job(self._version,n)
                 self._banner = self._job
-                return
+                return True
         if u.strip()=="$NEW_JOB" and self._route_locked:
             self._reset_for_next_job(self._version)
-            return
+            return True
         if (not self._route_locked or ">" in line or "END OF INPUT" in u) and self._input_line(line,u):
+            return True
+        return False
+
+    def _process_line(self, line: str) -> None:
+        self._chars_seen += len(line)+1
+        self._line_no += 1
+        if self._line_no == 1:
+            line = line.removeprefix("\ufeff")
+        u = line.upper()
+        if self._job_boundary_or_input(line,u):
             return
         if "PROGRAM VERSION" in u and (vm:=_VERSION_RE.search(line)):
             if self._version is not None and (not self._banner or self._energy_points or self._terminated):
@@ -2439,6 +2447,8 @@ class OutMonitor:
         self._pending_bytes = b""
         self._file_id: tuple[int, int] | None = None
         self._last_mtime_ns: int = -1
+        import hashlib
+        self._prefix_hash = hashlib.blake2b(digest_size=16)
         self._tail_sample = b""
         self._head_sample: bytes = b""
         self._chunks: list[str] = []
@@ -2474,6 +2484,8 @@ class OutMonitor:
         self._pending_bytes = b""
         self._file_id = None
         self._last_mtime_ns = -1
+        import hashlib
+        self._prefix_hash = hashlib.blake2b(digest_size=16)
         self._tail_sample = b""
         self._head_sample = b""
         self._chunks.clear()
@@ -2516,7 +2528,29 @@ class OutMonitor:
                     cur_head = fh_chk.read(len(self._head_sample))
                     fh_chk.seek(self.offset - len(self._tail_sample))
                     cur_tail = fh_chk.read(len(self._tail_sample))
-                if size == self.offset or cur_head != self._head_sample or cur_tail != self._tail_sample:
+                    # A rewrite may leave both samples intact. Verify the prefix
+                    # on termination/restart, and always for small outputs.
+                    fh_chk.seek(max(0,size-16384))
+                    newest=fh_chk.read(16384).replace(b"\0",b"").upper()
+                    verify=(self.offset<=1048576 or mtime_ns<=self._last_mtime_ns or
+                            any(key in newest for key in (b"ORCA TERMINATED",b"ERROR TERMINATION",
+                                b"FATAL ERROR",b"PROGRAM VERSION",b"ABORTING",b"JOB NUMBER")))
+                    different=False
+                    if verify and size>self.offset:
+                        import hashlib
+                        test=hashlib.blake2b(digest_size=16)
+                        left=self.offset
+                        fh_chk.seek(0)
+                        while left:
+                            if cancelled is not None and cancelled():
+                                return False
+                            block=fh_chk.read(min(left,self._READ_CHUNK_BYTES))
+                            if not block:
+                                return False
+                            test.update(block)
+                            left-=len(block)
+                        different=test.digest()!=self._prefix_hash.digest()
+                if size == self.offset or different or cur_head != self._head_sample or cur_tail != self._tail_sample:
                     self.reset()
                     was_reset = True
             except OSError:
@@ -2542,6 +2576,7 @@ class OutMonitor:
                         break
                     if self.offset == 0 and not self._head_sample:
                         self._head_sample = chunk[:256]
+                    self._prefix_hash.update(chunk)
                     self._tail_sample = (self._tail_sample + chunk[-4096:])[-4096:]
                     self.offset += len(chunk)
                     remaining -= len(chunk)

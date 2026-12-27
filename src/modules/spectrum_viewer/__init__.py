@@ -45,10 +45,14 @@ def build_specs(data: dict, *, nmr_references=None) -> dict:
     freqs = data.get("frequencies") or []
     ir_rows = [f for f in freqs if f.get("intensity") is not None and not f.get("imaginary")]
     if ir_rows:
+        geometry=data.get("geometry")
+        masses=data.get("atomic_masses") or data.get("isotope_masses")
+        if geometry and masses and len(geometry)==len(masses):
+            geometry=[dict(atom,mass=m) for atom,m in zip(geometry,masses)]
         specs["IR"] = {"peaks": [(f["freq"], f["intensity"]) for f in ir_rows],
                        "ids": [int(f.get("mode", i)) for i, f in enumerate(ir_rows)],
                        "id_kind": "mode", "vibrational": True,
-                       "assignment_input": (data.get("geometry"), data.get("normal_modes"), ir_rows),
+                       "assignment_input": (geometry, data.get("normal_modes"), ir_rows),
                        "xlabel": tr("波数 (cm⁻¹)"), "fwhm": 20.0, "invert_x": True}
 
     raman = data.get("raman") or []

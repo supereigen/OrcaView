@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from .elements import ELEMENTS
+from .orca_syntax import uncomment
 from .i18n import tr
 from .textio import read_text
 
@@ -15,6 +16,7 @@ BOHR = 0.529177210903
 HEADER = re.compile(
     r"(?im)^[ \t]*\*[ \t]*(xyzfile|xyz)[ \t]+([-+]?\d+)[ \t]+(\d+)(?:[ \t]+([^\r\n]+))?[ \t]*\r?$"
 )
+INPUT_HEADER = re.compile(HEADER.pattern.replace("xyzfile|xyz","xyzfile|xyz|int"))
 NEW_JOB = re.compile(r"(?im)^[ \t]*\$new_job\b")
 _LABEL = re.compile(r"(?i)([a-z]{1,3})(:)?(?:\(\s*(\d+)\s*\))?(:)?")
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?"
@@ -43,12 +45,12 @@ def scale(text):
     """Factor from a single job's declared units to angstroms, ignoring comments."""
     unit = "angs"
     for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
+        line = uncomment(raw).strip()
         if line.startswith("!"):
             for word in line.lstrip("!").lower().split():
                 if word in ("angs", "angstrom", "bohrs", "bohr"):
                     unit = word
-    block = re.search(r"(?ims)^\s*%coords\b(.*?)(?:\bend\b|\Z)", re.sub(r"#[^\n]*", "", text))
+    block = re.search(r"(?ims)^\s*%coords\b(.*?)(?:\bend\b|\Z)", uncomment(text))
     if block and (match := re.search(r"(?i)\bunits\s*=?\s*(angs?|bohrs?)\b", block[1])):
         unit = match[1].lower()
     return BOHR if unit.startswith("bohr") else 1.0
@@ -81,7 +83,7 @@ class Center:
 
 
 def parse_row(raw, index, factor=1.0):
-    line = raw.split("#", 1)[0].rstrip()
+    line = uncomment(raw).rstrip()
     match = ROW.match(line)
     if not match or match[2].capitalize() not in ELEMENTS or (match[3] and match[5]):
         raise InvalidCoordinate(index, line.strip()[:90])
@@ -126,7 +128,7 @@ def inline(text, header=None):
     centers = []
     basis = False
     for num, raw in enumerate(text[header.end() :].splitlines(), start):
-        value = raw.split("#", 1)[0].strip()
+        value = uncomment(raw).strip()
         if not value:
             continue
         if value.startswith("*"):
@@ -142,18 +144,82 @@ def inline(text, header=None):
     raise ValueError(tr("坐标段缺少结束符 *。"))
 
 
+def input_meta(text):
+    part = uncomment(NEW_JOB.split(text.lstrip("\ufeff"), 1)[0])
+    header = INPUT_HEADER.search(part)
+    routes = [line.lstrip("!").strip() for raw in part.splitlines()
+              if (line:=raw.strip()).startswith("!")]
+    return dict(route=" ".join(routes),charge=int(header[2]) if header else None,
+                multiplicity=int(header[3]) if header else None)
+
+
+def _internal(text,header):
+    """ORCA numeric 1-based distance, angle and signed dihedral references."""
+    import numpy as np
+    from dataclasses import replace
+    rows=[]
+    coords=[]
+    factor=scale(text)
+    for line_no, raw in enumerate(text[header.end():].splitlines(),text.count("\n",0,header.end())+1):
+        parts=uncomment(raw).split()
+        if not parts:
+            continue
+        if parts==["*"] and rows:
+            return rows
+        i=len(coords)
+        try:
+            if len(parts)!=7 or not element(parts[0]):
+                raise ValueError
+            refs=[int(v) for v in parts[1:4]]
+            used=min(3,i)
+            if (len(set(refs[:used]))!=used or any(k<1 or k>i for k in refs[:used])
+                    or any(refs[used:])):
+                raise ValueError
+            length,angle,dihedral=map(number,parts[4:])
+            if not all(math.isfinite(x) for x in (length,angle,dihedral)) or (i and length<=0) or not 0<=angle<=180:
+                raise ValueError
+            point=np.zeros(3)
+            if i:
+                origin=coords[refs[0]-1]
+                direction=np.array([1.,0.,0.])
+                if i>=2:
+                    axis=coords[refs[1]-1]-origin
+                    if np.linalg.norm(axis)<1.e-10:
+                        raise ValueError
+                    axis=axis/np.linalg.norm(axis)
+                    w=coords[refs[2]-1]-origin if i>=3 else np.array([0.,1.,0.])
+                    w=w-axis*np.dot(w,axis)
+                    a,d=map(math.radians,(angle,dihedral))
+                    if np.linalg.norm(w)<1.e-10:
+                        if abs(math.sin(a))>1.e-8:
+                            raise ValueError
+                        direction=axis*math.cos(a)
+                    else:
+                        w=w/np.linalg.norm(w)
+                        direction=axis*math.cos(a)+math.sin(a)*(w*math.cos(d)-np.cross(axis,w)*math.sin(d))
+                point=origin+length*factor*direction
+            atom=parse_row(parts[0]+" 0 0 0",line_no)
+            rows.append(replace(atom,xyz=tuple(map(float,point))))
+            coords.append(point)
+        except (IndexError,TypeError,ValueError,OverflowError) as exc:
+            raise InvalidCoordinate(line_no,raw[:96]) from exc
+    raise ValueError(tr("坐标段缺少结束符 *。"))
+
+
 def read_centers(text, base_dir=None, *, replacement=None):
     text = NEW_JOB.split(text.lstrip("\ufeff"), 1)[0]
-    header = HEADER.search(text)
+    header = INPUT_HEADER.search(uncomment(text))
     if not header:
-        raise ValueError(tr("未找到 * xyz 或 * xyzfile 坐标段。"))
+        raise ValueError(tr("未找到 * xyz、* int 或 * xyzfile 坐标段。"))
+    if header[1].lower()=="int":
+        return _internal(text,header)
     if header[1].lower() == "xyz":
         return inline(text, header)
     ref = (header[4] or "").strip()
     if ref[:1] in ("'", '"'):
         ref = ref[1:].split(ref[0], 1)[0]
     else:
-        ref = ref.split("#", 1)[0].strip()
+        ref = uncomment(ref).strip()
     if not ref:
         raise ValueError(tr("* xyzfile 缺少坐标文件名。"))
     path = Path(replacement) if replacement else Path(base_dir or ".") / ref
@@ -249,7 +315,7 @@ def restore_centers(structure, metadata):
 
 def editor_metadata(structure, original):
     """Follow atoms through deletion and reordering, never recover by a row number."""
-    if not hasattr(structure, "input_metadata"):
+    if not hasattr(structure, "input_metadata") and not any(getattr(a,"center",None) for a in structure.atoms):
         return original or {}
     result = dict(original or {})
     centers = []

@@ -248,8 +248,10 @@ class OrbitalRenderQueue:
         if (self._closed or self.molden is None or self.evaluator is None
                 or getattr(self,"_basis_blocked",False) or getattr(self,"_uco_active",False)):
             return
+        if self._render_busy or getattr(self,"_inactive_document",False):
+            return
         targets = frontier_prefetch_targets(self.molden, below=3, above=3, max_count=8)
-        if self._render_busy and self._current in targets:
+        if self._current in targets:
             targets.remove(self._current)
         if self.grid.size*4 > min(volume_budget()//3,64<<20):
             return
@@ -264,7 +266,7 @@ class OrbitalRenderQueue:
             with cancellation_scope(lambda: self._closed or gen != self._prefetch_gen):
                 _prefetch_frontier_worker(self, gen, targets, grid_snap, iso_snap, eval_snap)
 
-        run_in_background(prefetch)
+        run_in_background(prefetch,speculative=True)
 
     def _invalidate_render(self, *, preview=False):
         if not preview:
@@ -440,6 +442,12 @@ class OrbitalRenderQueue:
                 self._present_surfaces(meshes, preview)
                 self.lbl_status.hide()
             self._end_progress(success=bool(result) and not err and not preview)
+            if result and not err and not preview and hasattr(self,"isVisible") and self.isVisible():
+                from PySide6.QtCore import QTimer
+                # A pending click supersedes speculative work, including delayed timers.
+                generation=self._prefetch_gen
+                QTimer.singleShot(500,self,lambda:self._start_frontier_prefetch()
+                                  if generation==self._prefetch_gen else None)
 
         def render():
             with cancellation_scope(lambda: not current()):

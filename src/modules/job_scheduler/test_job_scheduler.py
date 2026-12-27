@@ -112,7 +112,7 @@ class JobSchedulerTests(unittest.TestCase):
             with patch("core.orca_scheduler.subprocess.run", side_effect=OSError):
                 self.assertFalse(sched.cancel_job(0))
             self.assertEqual(job.status, "running")
-            self.assertEqual(sched.used_resources(), (1, 1500))
+            self.assertEqual(sched.used_resources(), (1, 4096))
             self.assertFalse(sched.remove_job(0))
 
     def test_new_job_peaks_and_changes_after_queueing(self):

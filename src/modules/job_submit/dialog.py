@@ -367,6 +367,13 @@ class JobSubmitDialog(
         self._atom_groups: dict = dict(structure.get("atom_groups") or {})
         self._memory_source_path: str = str(structure.get("source_path") or "").strip()
         self._initial_saved_state: dict | None = structure.get("saved_job_state")
+        if structure.get("record_specific"):
+            self._memory_source_path = ""
+        if structure.get("geometry_edited") and self._initial_saved_state:
+            state=copy.deepcopy(self._initial_saved_state)
+            if state.get("jobs"):
+                state["jobs"][0].update(charge=structure.get("charge",0),mult=structure.get("mult",1))
+            self._initial_saved_state=state
 
         raw_orca_ver = str(structure.get("orca_version") or "").strip()
         self._initial = {
@@ -879,6 +886,127 @@ class JobSubmitDialog(
 
     # ------------------------------------------------------------ Tab 1: 任务
 
+    def _add_frequency_controls(self,page,lay):
+        # 常规条件区 B：频率计算（默认仅展示：温度 T / 压强 P / 校正因子；默认值不写入 %freq）
+        self._freq_section = QWidget(page)
+        self._freq_section.setObjectName("jsTrans")
+        fv = QVBoxLayout(self._freq_section)
+        fv.setContentsMargins(0, 0, 0, 0)
+        fv.setSpacing(8)
+        fv.addWidget(_hline(self._freq_section))
+        fv.addWidget(_section_label(tr("振动频率"), self._freq_section))
+        fform = FormGrid(self._freq_section, label_width=_FGRID_W)
+
+        tp_wrap = QWidget(self._freq_section)
+        tp_lay = QHBoxLayout(tp_wrap)
+        tp_lay.setContentsMargins(0, 0, 0, 0)
+        tp_lay.setSpacing(6)
+        self.freq_temp_spin = QDoubleSpinBox(tp_wrap)
+        self.freq_temp_spin.setFixedHeight(28)
+        self.freq_temp_spin.setDecimals(2)
+        self.freq_temp_spin.setRange(1.0, 5000.0)
+        self.freq_temp_spin.setValue(298.15)
+        self.freq_temp_spin.setSuffix(" K")
+        tp_lay.addWidget(self.freq_temp_spin, 1)
+        lbl_pr = QLabel(tr("压强"), tp_wrap)
+        lbl_pr.setStyleSheet(f"color: {T.TEXT_2}; background: transparent;")
+        tp_lay.addWidget(lbl_pr)
+        self.freq_press_spin = QDoubleSpinBox(tp_wrap)
+        self.freq_press_spin.setFixedHeight(28)
+        self.freq_press_spin.setDecimals(2)
+        self.freq_press_spin.setRange(0.01, 1000.0)
+        self.freq_press_spin.setValue(1.00)
+        self.freq_press_spin.setSuffix(" atm")
+        tp_lay.addWidget(self.freq_press_spin, 1)
+        fform.add_row(tr("温度 / 压强"), tp_wrap)
+
+        self.freq_scale_spin = QDoubleSpinBox(self._freq_section)
+        self.freq_scale_spin.setFixedHeight(28)
+        self.freq_scale_spin.setDecimals(4)
+        self.freq_scale_spin.setRange(0.5, 1.5)
+        self.freq_scale_spin.setSingleStep(0.005)
+        self.freq_scale_spin.setValue(1.0000)
+        fform.add_row(tr("校正因子"), self.freq_scale_spin)
+        fv.addWidget(fform)
+        self._freq_section.hide()
+        lay.addWidget(self._freq_section)
+
+    def _add_excited_state_and_path_controls(self,page,lay):
+        # 常规条件区 C：激发态选项
+        self.nroots_row = QWidget(page)
+        self.nroots_row.setObjectName("jsTrans")
+        tv = QVBoxLayout(self.nroots_row)
+        tv.setContentsMargins(0, 0, 0, 0)
+        tv.setSpacing(8)
+        tv.addWidget(_hline(self.nroots_row))
+        tv.addWidget(_section_label(tr("电子激发态设置"), self.nroots_row))
+        tform = FormGrid(self.nroots_row, label_width=_FGRID_W)
+        self.nroots_spin = QSpinBox(self.nroots_row)
+        self.nroots_spin.setFixedHeight(30)
+        self.nroots_spin.setRange(1, 200)
+        self.nroots_spin.setValue(10)
+        tform.add_row(tr("激发态数目"), self.nroots_spin)
+
+        self.tda_check = ToggleSwitch(tr("启用单激发截断近似"), self.nroots_row)
+        self.tda_check.setChecked(False)
+        tform.add_row(tr("近似方式"), self.tda_check)
+        tv.addWidget(tform)
+        self.nroots_row.hide()
+        lay.addWidget(self.nroots_row)
+
+        # 常规条件区 D：弹性带终点结构
+        self._neb_section = QWidget(page)
+        self._neb_section.setObjectName("jsTrans")
+        nv = QVBoxLayout(self._neb_section)
+        nv.setContentsMargins(0, 0, 0, 0)
+        nv.setSpacing(8)
+        nv.addWidget(_hline(self._neb_section))
+        nv.addWidget(_section_label(tr("弹性带过渡态路径"), self._neb_section))
+        nform = FormGrid(self._neb_section, label_width=_FGRID_W)
+        neb_end_wrap = QWidget(self._neb_section)
+        ne_lay = QHBoxLayout(neb_end_wrap)
+        ne_lay.setContentsMargins(0, 0, 0, 0)
+        ne_lay.setSpacing(6)
+        self.neb_end_edit = QLineEdit(neb_end_wrap)
+        self.neb_end_edit.setFixedHeight(28)
+        self.neb_end_edit.setPlaceholderText(tr("产物结构文件路径，例如：product.xyz"))
+        ne_lay.addWidget(self.neb_end_edit, 1)
+        btn_neb_end = GhostButton(tr("浏览…"), neb_end_wrap)
+        btn_neb_end.setFixedHeight(28)
+        btn_neb_end.clicked.connect(self._browse_neb_end_xyz)
+        ne_lay.addWidget(btn_neb_end)
+        nform.add_row(tr("终点结构文件"), neb_end_wrap)
+        nv.addWidget(nform)
+        self._neb_section.hide()
+        lay.addWidget(self._neb_section)
+
+        # 常规条件区 E：柔性扫描坐标
+        self.scan_row = QWidget(page)
+        self.scan_row.setObjectName("jsTrans")
+        sv = QVBoxLayout(self.scan_row)
+        sv.setContentsMargins(0, 0, 0, 0)
+        sv.setSpacing(8)
+        sv.addWidget(_hline(self.scan_row))
+        sv.addWidget(_section_label(tr("势能面扫描坐标"), self.scan_row))
+        s_inner = QHBoxLayout()
+        s_inner.setContentsMargins(0, 0, 0, 0)
+        s_inner.setSpacing(8)
+        self.scan_button = SecondaryButton(tr("定义扫描坐标…"), self.scan_row)
+        self.scan_button.setFixedHeight(28)
+        self.scan_button.clicked.connect(self._open_scan)
+        self.scan_label = QLabel(tr("未定义"), self.scan_row)
+        self.scan_label.setFont(make_font(T.FONT_CAPTION))
+        self.scan_label.setStyleSheet(f"color: {T.TEXT_3}; background: transparent;")
+        s_inner.addWidget(self.scan_button)
+        s_inner.addWidget(self.scan_label, 1)
+        sv.addLayout(s_inner)
+        self.scan_row.hide()
+        lay.addWidget(self.scan_row)
+        from .nmr_options import NmrOptions
+        self.nmr_options = NmrOptions(self, page)
+        lay.addWidget(self.nmr_options)
+        self.nmr_options.hide()
+
     def _build_tab_task(self) -> QWidget:
         page = QWidget()
         page.setObjectName("jsTrans")
@@ -980,124 +1108,8 @@ class JobSubmitDialog(
         ov.addWidget(opt_basic_form)
         lay.addWidget(self._opt_section)
 
-        # 常规条件区 B：频率计算（默认仅展示：温度 T / 压强 P / 校正因子；默认值不写入 %freq）
-        self._freq_section = QWidget(page)
-        self._freq_section.setObjectName("jsTrans")
-        fv = QVBoxLayout(self._freq_section)
-        fv.setContentsMargins(0, 0, 0, 0)
-        fv.setSpacing(8)
-        fv.addWidget(_hline(self._freq_section))
-        fv.addWidget(_section_label(tr("振动频率"), self._freq_section))
-        fform = FormGrid(self._freq_section, label_width=_FGRID_W)
-
-        tp_wrap = QWidget(self._freq_section)
-        tp_lay = QHBoxLayout(tp_wrap)
-        tp_lay.setContentsMargins(0, 0, 0, 0)
-        tp_lay.setSpacing(6)
-        self.freq_temp_spin = QDoubleSpinBox(tp_wrap)
-        self.freq_temp_spin.setFixedHeight(28)
-        self.freq_temp_spin.setDecimals(2)
-        self.freq_temp_spin.setRange(1.0, 5000.0)
-        self.freq_temp_spin.setValue(298.15)
-        self.freq_temp_spin.setSuffix(" K")
-        tp_lay.addWidget(self.freq_temp_spin, 1)
-        lbl_pr = QLabel(tr("压强"), tp_wrap)
-        lbl_pr.setStyleSheet(f"color: {T.TEXT_2}; background: transparent;")
-        tp_lay.addWidget(lbl_pr)
-        self.freq_press_spin = QDoubleSpinBox(tp_wrap)
-        self.freq_press_spin.setFixedHeight(28)
-        self.freq_press_spin.setDecimals(2)
-        self.freq_press_spin.setRange(0.01, 1000.0)
-        self.freq_press_spin.setValue(1.00)
-        self.freq_press_spin.setSuffix(" atm")
-        tp_lay.addWidget(self.freq_press_spin, 1)
-        fform.add_row(tr("温度 / 压强"), tp_wrap)
-
-        self.freq_scale_spin = QDoubleSpinBox(self._freq_section)
-        self.freq_scale_spin.setFixedHeight(28)
-        self.freq_scale_spin.setDecimals(4)
-        self.freq_scale_spin.setRange(0.5, 1.5)
-        self.freq_scale_spin.setSingleStep(0.005)
-        self.freq_scale_spin.setValue(1.0000)
-        fform.add_row(tr("校正因子"), self.freq_scale_spin)
-        fv.addWidget(fform)
-        self._freq_section.hide()
-        lay.addWidget(self._freq_section)
-
-        # 常规条件区 C：激发态选项
-        self.nroots_row = QWidget(page)
-        self.nroots_row.setObjectName("jsTrans")
-        tv = QVBoxLayout(self.nroots_row)
-        tv.setContentsMargins(0, 0, 0, 0)
-        tv.setSpacing(8)
-        tv.addWidget(_hline(self.nroots_row))
-        tv.addWidget(_section_label(tr("电子激发态设置"), self.nroots_row))
-        tform = FormGrid(self.nroots_row, label_width=_FGRID_W)
-        self.nroots_spin = QSpinBox(self.nroots_row)
-        self.nroots_spin.setFixedHeight(30)
-        self.nroots_spin.setRange(1, 200)
-        self.nroots_spin.setValue(10)
-        tform.add_row(tr("激发态数目"), self.nroots_spin)
-
-        self.tda_check = ToggleSwitch(tr("启用单激发截断近似"), self.nroots_row)
-        self.tda_check.setChecked(False)
-        tform.add_row(tr("近似方式"), self.tda_check)
-        tv.addWidget(tform)
-        self.nroots_row.hide()
-        lay.addWidget(self.nroots_row)
-
-        # 常规条件区 D：弹性带终点结构
-        self._neb_section = QWidget(page)
-        self._neb_section.setObjectName("jsTrans")
-        nv = QVBoxLayout(self._neb_section)
-        nv.setContentsMargins(0, 0, 0, 0)
-        nv.setSpacing(8)
-        nv.addWidget(_hline(self._neb_section))
-        nv.addWidget(_section_label(tr("弹性带过渡态路径"), self._neb_section))
-        nform = FormGrid(self._neb_section, label_width=_FGRID_W)
-        neb_end_wrap = QWidget(self._neb_section)
-        ne_lay = QHBoxLayout(neb_end_wrap)
-        ne_lay.setContentsMargins(0, 0, 0, 0)
-        ne_lay.setSpacing(6)
-        self.neb_end_edit = QLineEdit(neb_end_wrap)
-        self.neb_end_edit.setFixedHeight(28)
-        self.neb_end_edit.setPlaceholderText(tr("产物结构文件路径，例如：product.xyz"))
-        ne_lay.addWidget(self.neb_end_edit, 1)
-        btn_neb_end = GhostButton(tr("浏览…"), neb_end_wrap)
-        btn_neb_end.setFixedHeight(28)
-        btn_neb_end.clicked.connect(self._browse_neb_end_xyz)
-        ne_lay.addWidget(btn_neb_end)
-        nform.add_row(tr("终点结构文件"), neb_end_wrap)
-        nv.addWidget(nform)
-        self._neb_section.hide()
-        lay.addWidget(self._neb_section)
-
-        # 常规条件区 E：柔性扫描坐标
-        self.scan_row = QWidget(page)
-        self.scan_row.setObjectName("jsTrans")
-        sv = QVBoxLayout(self.scan_row)
-        sv.setContentsMargins(0, 0, 0, 0)
-        sv.setSpacing(8)
-        sv.addWidget(_hline(self.scan_row))
-        sv.addWidget(_section_label(tr("势能面扫描坐标"), self.scan_row))
-        s_inner = QHBoxLayout()
-        s_inner.setContentsMargins(0, 0, 0, 0)
-        s_inner.setSpacing(8)
-        self.scan_button = SecondaryButton(tr("定义扫描坐标…"), self.scan_row)
-        self.scan_button.setFixedHeight(28)
-        self.scan_button.clicked.connect(self._open_scan)
-        self.scan_label = QLabel(tr("未定义"), self.scan_row)
-        self.scan_label.setFont(make_font(T.FONT_CAPTION))
-        self.scan_label.setStyleSheet(f"color: {T.TEXT_3}; background: transparent;")
-        s_inner.addWidget(self.scan_button)
-        s_inner.addWidget(self.scan_label, 1)
-        sv.addLayout(s_inner)
-        self.scan_row.hide()
-        lay.addWidget(self.scan_row)
-        from .nmr_options import NmrOptions
-        self.nmr_options = NmrOptions(self, page)
-        lay.addWidget(self.nmr_options)
-        self.nmr_options.hide()
+        self._add_frequency_controls(page,lay)
+        self._add_excited_state_and_path_controls(page,lay)
 
         # ---- 固定于常规设置正下方的低调 4 字「高级设置」复选框 ----
         lay.addWidget(_hline(page))
@@ -2811,6 +2823,10 @@ class JobSubmitDialog(
         self._active_job_idx = max(0, min(int(state.get("active_job_idx") or 0), len(self._jobs) - 1))
         self._rebuild_job_selector()
         self._load_job_into_controls(self._jobs[self._active_job_idx])
+        if state.get("session_input") and self.structure.get("geometry_edited"):
+            from .builder import with_current_coordinates
+            updated=with_current_coordinates(state["session_input"],self.structure)
+            state=dict(state,session_input=updated,raw_summary=updated)
         if state.get("session_input"):
             self._echo_baseline = self.collect_settings()
             self._verbatim_input = True
@@ -2890,7 +2906,9 @@ class JobSubmitDialog(
                 if not re.search(r"(?im)^\s*\*\s*(?:xyz|xyzfile|int|gzmt)\b", source):
                     for job in jobs:
                         job.update(charge=self.structure["charge"], mult=self.structure["mult"])
-                if re.search(r"(?im)^[ \t]*\*[ \t]*xyz\b", source):
+                if self.structure.get("geometry_edited"):
+                    jobs[0].update(charge=self.structure["charge"],mult=self.structure["mult"])
+                if re.search(r"(?im)^[ \t]*\*[ \t]*(?:xyz|xyzfile|int)\b", source):
                     from .builder import with_current_coordinates
                     raw = with_current_coordinates(source, self.structure)
                     if raw:
@@ -2918,6 +2936,8 @@ class JobSubmitDialog(
                 and Path(self._memory_source_path).is_file()):
             restored = None
         if restored:
+            if self.structure.get("geometry_edited") and restored.get("jobs"):
+                restored["jobs"][0].update(charge=self.structure.get("charge",0),mult=self.structure.get("mult",1))
             from .mixed_basis import atom_rule,signature
             for cfg in restored.get("jobs",[]):
                 for assignment in cfg.get("custom_basis") or ():
@@ -2944,6 +2964,8 @@ class JobSubmitDialog(
                     from .builder import with_current_coordinates
 
                     raw = inp_source
+                    if self.structure.get("geometry_edited"):
+                        parsed_jobs[0].update(charge=self.structure["charge"],mult=self.structure["mult"])
                     if self.structure.get("external_geometry"):
                         # A user-selected replacement is authoritative. Inline the
                         # verified coordinates, never write the original missing path.
@@ -3815,6 +3837,9 @@ class JobSubmitDialog(
             return
         target = approved.path
         path = str(target)
+        from .builder import relocate_references
+        if not self.uses_ssh:
+            text=relocate_references(text,self.structure.get("source_path"),target)
         if run and not self.uses_ssh:
             from core.esd import kind
             from core.esd_input import prepare

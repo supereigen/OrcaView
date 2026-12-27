@@ -12,6 +12,7 @@ import numpy as np
 from core.cancellation import checkpoint
 from core.i18n import tr
 from core.nmr_reference import frequency, normalize, nucleus
+from core.nmr_pairs import System, spin_system, valid_rows
 
 from .nmr_lines import observed
 
@@ -27,96 +28,6 @@ class Line:
     area: float
     atoms: tuple[int, ...]
     source: str = "shift"
-
-
-@dataclass(frozen=True)
-class System:
-    sites: tuple  # (atom, nucleus, ppm, coordinate)
-    couplings: tuple  # (atom, atom, signed Hz)
-    partial: bool = False
-    conflicts: int = 0
-
-
-def _identity(row, status):
-    return tuple(
-        row.get(key, status.get(key)) for key in ("job", "run", "structure_id")
-    )
-
-
-def spin_system(data, sites):
-    """Reject conflicting or misidentified pairs before any intensity calculation."""
-    status = data.get("nmr_status") or {}
-    geometry = data.get("geometry") or []
-    blocked, invalid, pairs, ids = set(), set(), {}, {}
-    partial = bool(
-        status.get("partial_j")
-        or status.get("partial_shield")
-        or status.get("normal") is False
-        or data.get("terminated_normally") is False
-    )
-    for i, row in enumerate(data.get("nmr") or ()):
-        atom = int(row.get("index", i))
-        if atom in ids or (
-            geometry
-            and (
-                not 0 <= atom < len(geometry)
-                or normalize(geometry[atom].get("symbol"))
-                != nucleus(row).lstrip("0123456789")
-            )
-        ):
-            blocked.add(atom)
-        ids[atom] = _identity(row, status)
-    for row in data.get("nmr_2d") or ():
-        if not isinstance(row, dict):
-            continue
-        a = row.get("atom_a", row.get("atom_i", row.get("i")))
-        b = row.get("atom_b", row.get("atom_j", row.get("j")))
-        if a is None or b is None:
-            continue
-        if a == b or a not in sites or b not in sites:
-            partial = True
-            continue
-        key = tuple(sorted((a, b)))
-        try:
-            j = float(row.get("j_hz", row.get("coupling_hz")))
-        except (ValueError, TypeError):
-            partial = True
-            continue
-        if not math.isfinite(j) or row.get("computed") is False:
-            partial = True
-            continue
-        for atom, side in ((a, "a"), (b, "b")):
-            el = row.get("element_" + side)
-            mass = row.get("isotope_" + side)
-            if el and normalize(el) != sites[atom][1].lstrip("0123456789"):
-                invalid.add(key)
-            if (
-                mass
-                and nucleus({"element": el or sites[atom][1], "isotope": mass})
-                != sites[atom][1]
-            ):
-                invalid.add(key)
-        if (
-            a in blocked
-            or b in blocked
-            or ids.get(a) != ids.get(b)
-            or _identity(row, status) != ids.get(a)
-            or key in pairs
-            and not math.isclose(j, pairs[key], abs_tol=1.0e-8)
-        ):
-            invalid.add(key)
-            continue
-        pairs[key] = j
-    for key in invalid:
-        pairs.pop(key, None)
-    if status.get("normal") is False or data.get("terminated_normally") is False:
-        pairs.clear()
-    return System(
-        tuple(sorted((i, v[1], float(v[0]), v[2]) for i, v in sites.items())),
-        tuple((a, b, v) for (a, b), v in sorted(pairs.items())),
-        bool(partial or invalid or blocked),
-        len(invalid) + status.get("conflicts", 0),
-    )
 
 
 def verified_partner(shield, coupling):
@@ -151,7 +62,18 @@ def verified_partner(shield, coupling):
     for key in ("conflicts", "partial_j", "requested_pairs", "skipped_pairs"):
         status[key] = other.get(key, 0)
     status["paired_file"] = coupling.get("source_file", "")
-    return dict(shield, nmr_status=status, nmr_2d=coupling["nmr_2d"])
+    # Explicitly verified companion runs need not share the primary run number.
+    rows=[]
+    for row in coupling["nmr_2d"]:
+        keys=("run","job","structure_id")
+        if any(k in row and k in other and row[k]!=other[k] for k in keys):
+            continue
+        rows.append({k:v for k,v in row.items() if k not in keys})
+    combined=dict(shield,nmr_status=status,nmr_2d=rows)
+    combined["nmr_2d"]=valid_rows(combined)
+    if not combined["nmr_2d"]:
+        raise ValueError(tr("没有与当前核种和原子对应的有效 J 耦合。"))
+    return combined
 
 
 def _components(atoms, edges):

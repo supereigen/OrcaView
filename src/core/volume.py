@@ -27,6 +27,7 @@ class Cube:
     scale: float = BOHR
     role: str = "unknown"
     layout: str = "single"
+    unit_assumed: bool = False
 
     @property
     def coords_ang(self):
@@ -232,12 +233,19 @@ def parse_cube(path: str) -> Cube:
     scale = 1.0 if signs[0] else BOHR
     if role == "density" and re.search(r"e\s*/\s*(?:å|ang(?:strom)?)\^?[³3]", comment):
         datasets[0] *= BOHR**3
+    assumed = False
     if role == "esp":
-        if re.search(r"potential\s*\(?volts?\)?|units?\s*[:=]\s*(?:v|volts?)\b", comment):
+        # Ignore the word "V" in filenames or an element list. Value and grid units differ.
+        volts = re.search(r"(?:potential|\besp\b|units?\s*[:=])\s*[\[(]?\s*(?:v|volts?)\b",comment)
+        au = re.search(r"\b(?:hartree\s*/\s*e|eh\s*/\s*e|a\.?u\.?\b|atomic units)\b",comment)
+        if volts and (au or re.search(r"\b(?:kcal|kj|ev)\b",comment)):
+            raise CubeError(tr("电势单位冲突，请核对 Cube 文件。"))
+        if volts:
             datasets[0] /= 27.211386246
         elif re.search(r"\b(?:kcal|kj|ev)\b", comment):
             raise CubeError(tr("请将静电势转换为原子单位后载入。"))
 
+        assumed = not (volts or au)
     atoms_arr = np.array(atoms, dtype=np.float64) if atoms else np.zeros((0, 5), dtype=np.float64)
     return Cube(
         comments=[c1, c2],
@@ -247,7 +255,7 @@ def parse_cube(path: str) -> Cube:
         shape=shape,
         datasets=datasets,
         scale=scale,
-        role=role,
+        role=role,unit_assumed=assumed,
         layout="interleaved" if interleaved else ("blocks" if count > 1 else "single"),
     )
 
@@ -256,7 +264,7 @@ def serialize(*args, **kwargs):
     return "".join(iter_cube(*args,**kwargs))
 
 
-def iter_cube(symbols, coords, grid, values, comment1, comment2, step_vec_ang=None, *, nuclear_charges=None):
+def iter_cube(symbols, coords, grid, values, comment1, comment2, step_vec_ang=None, *, nuclear_charges=None, atom_records=None):
     from .cancellation import checkpoint
     from .elements import lookup
     import io
@@ -288,10 +296,16 @@ def iter_cube(symbols, coords, grid, values, comment1, comment2, step_vec_ang=No
         buf.write(f"{dim:5d}" + "".join(f" {x:15.10f}" for x in row) + "\n")
     if nuclear_charges is not None and len(nuclear_charges) != len(symbols):
         raise CubeError(tr("无法核对 Molden 电子数或净电荷。"))
+    if atom_records is not None:
+        atom_records=np.asarray(atom_records,dtype=float)
+        if atom_records.shape!=(len(symbols),2) or not np.isfinite(atom_records).all():
+            raise CubeError(tr("Cube 数据长度或数值无效。"))
     for index, (sym, xyz) in enumerate(zip(symbols, coords_b)):
-        z_num = int(lookup(sym)["z"])
+        z_num = int(lookup(sym)["z"]) if atom_records is None else int(atom_records[index,0])
         q = z_num if nuclear_charges is None else float(nuclear_charges[index])
-        if not 0 < q <= z_num:
+        if atom_records is not None:
+            z_num,q=int(atom_records[index,0]),atom_records[index,1]
+        elif not 0 < q <= z_num:
             raise CubeError(tr("无法核对 Molden 电子数或净电荷。"))
         buf.write(f"{z_num:5d}{q:12.6f}{xyz[0]:12.6f}{xyz[1]:12.6f}{xyz[2]:12.6f}\n")
 
@@ -327,4 +341,5 @@ def iter_text(cube):
         cube.datasets if len(cube.datasets)>1 else cube.datasets[0],
         "OrcaView " + {"esp": "Electrostatic Potential", "density": "Total electron density"}.get(cube.role, cube.role),
         {"esp": "Bohr, Hartree/e (a.u.)", "density": "Bohr, e/bohr^3"}.get(cube.role, "Bohr"),
+        atom_records=cube.atoms[:,:2],
     )

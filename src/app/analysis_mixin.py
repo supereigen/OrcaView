@@ -798,9 +798,11 @@ class AnalysisMixin:
                 QMessageBox.warning(win, tr("耦合与等价核"), str(error))
                 return
             if self.nmr_panel:
-                self.nmr_panel.paired = paired
-                win.update_nmr(paired, self.nmr_panel.refs)
-                win.statusBar().showMessage(tr("已载入耦合常数。") + "  " + path, 6000)
+                def accepted():
+                    if self._meta is data and self.nmr_panel and self._live_spectrum_window() is win:
+                        self.nmr_panel.accept_partner(paired)
+                        win.statusBar().showMessage(tr("已载入耦合常数。") + "  " + path, 6000)
+                win.update_nmr(paired, self.nmr_panel.refs, accepted=accepted)
 
         win.nmr_details.setEnabled(False)
         run_in_background(read, on_done=ready)

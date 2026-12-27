@@ -997,6 +997,13 @@ class V2BridgeMixin:
     ) -> None:
         if self.canvas is None or not len(self.canvas.symbols):
             return
+        meta=getattr(self,"_meta",None) or {}
+        if meta.get("property_source"):
+            geometry=meta.get("geometry") or []
+            if ([a["symbol"] for a in geometry]!=list(self.canvas.symbols)
+                    or not np.allclose(self.canvas.coords,[[a[k] for k in "xyz"] for a in geometry],atol=1.e-5,rtol=0)):
+                self.lbl_status.setText(tr("当前结构与电荷结果不匹配，请返回对应构型。"))
+                return
         from core.table_colors import get_charge_polarity_summary
         from display.viewport3d import get_charge_lut
         n = len(self.canvas.symbols)
@@ -1252,7 +1259,7 @@ class V2BridgeMixin:
 
     def _v2_run_forcefield(self) -> None:
         if self.canvas is None or not len(self.canvas.symbols):
-            self.lbl_status.setText("请先打开分子结构再运行力场优化")
+            self.lbl_status.setText(tr("请先打开分子结构再运行力场优化"))
             return
         from core.atom_groups import frozen_atom_indices
         from modules.forcefield_optimizer import optimize_async
@@ -1264,29 +1271,29 @@ class V2BridgeMixin:
         target = set(sel) if sel else set(range(len(syms)))
         movable = sorted(target - frozen)
         if not movable:
-            self.lbl_status.setText("所选目标原子均已冻结，未执行力场优化")
+            self.lbl_status.setText(tr("所选目标原子均已冻结，未执行力场优化"))
             return
         eff_indices = movable if (sel or frozen) else None
         frozen_snap = set(frozen)
-        frozen_hint = f"（已固定 {len(frozen)} 个冻结原子）" if frozen else ""
-        self._on_v2_progress(-1, f"正在执行全周期表力场优化（OV_UFF · L-BFGS）{frozen_hint}…")
+        frozen_hint = tr("（已固定 {n} 个冻结原子）",n=len(frozen)) if frozen else ""
+        self._on_v2_progress(-1, tr("正在执行力场优化（OV_UFF · L-BFGS）{hint}…",hint=frozen_hint))
 
         def _done(res, err):
             self._hide_v2_progress()
             if err is not None or res is None:
-                self.lbl_status.setText(f"力场优化失败：{err}")
+                self.lbl_status.setText(tr("力场优化失败：{error}",error=err))
                 return
             if self.canvas is not None:
                 cur_doc = self._doc_by_path(None)
-                if cur_doc is not doc or list(self.canvas.symbols) != syms:
-                    self.lbl_status.setText("结构在优化期间已切换，已保留当前结构")
+                if cur_doc is not doc or list(self.canvas.symbols) != syms or not np.array_equal(self.canvas.coords,coords):
+                    self.lbl_status.setText(tr("结构在优化期间已切换，已保留当前结构"))
                     return
                 if frozen_atom_indices((cur_doc or {}).get("atom_groups"), len(syms)) != frozen_snap:
-                    self.lbl_status.setText("冻结状态在优化期间已变更，已保留当前结构")
+                    self.lbl_status.setText(tr("冻结状态在优化期间已变更，已保留当前结构"))
                     return
                 self.canvas.set_coords(res.coords)
                 e_str = f" · E = {res.energy_kcal:.2f} kcal/mol" if res.energy_kcal is not None else ""
-                self.lbl_status.setText(f"力场优化完成（{res.engine}）{frozen_hint}{e_str}")
+                self.lbl_status.setText(tr("力场优化完成（{engine}）{hint}{energy}",engine=res.engine,hint=frozen_hint,energy=e_str))
 
         optimize_async(syms, coords, indices=eff_indices, on_done=_done)
 
@@ -1907,7 +1914,7 @@ class V2BridgeMixin:
         show_result(canvas._surface_result,"")
 
         def _open_cube():
-            p, _ = QFileDialog.getOpenFileName(self, "选择 .cube 文件", "", "Gaussian Cube (*.cube);;所有文件 (*)")
+            p, _ = QFileDialog.getOpenFileName(self, tr("选择 .cube 文件"), "", tr("Gaussian Cube (*.cube);;所有文件 (*)"))
             if p:
                 self.open_file(p)
 

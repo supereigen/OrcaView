@@ -147,11 +147,34 @@ def _geometry_distance_rmsd(geom_a: list[dict], geom_b: list[dict]) -> float:
     return _aligned_rmsd(_geometry_key(geom_a), _geometry_key(geom_b))
 
 
+def _compatible_centers(a,b):
+    from core.elements import atomic_mass
+    def signature(d):
+        geom=d.get("geometry") or []
+        syms=[atom["symbol"] for atom in geom]
+        masses=d.get("isotope_masses") or d.get("atomic_masses") or [None]*len(syms)
+        if len(masses)!=len(syms):
+            return None
+        labels=d.get("xyz_labels") or syms
+        charges=d.get("nuclear_charges") or [None]*len(syms)
+        if len(labels)!=len(syms) or len(charges)!=len(syms):
+            return None
+        return [(s,lab,z,float(m or atomic_mass(s))) for s,lab,z,m in zip(syms,labels,charges,masses)]
+    aa,bb=signature(a),signature(b)
+    if not aa or not bb or len(aa)!=len(bb):
+        return False
+    return all(r[:3]==s[:3] and abs(r[3]-s[3])<0.02 for r,s in zip(aa,bb))
+
+
 def _trusted(doc):
     energy = doc.get("final_energy")
     return (
         doc.get("terminated_normally") is True
+        and not doc.get("geometry_pending")
         and not doc.get("vibration_pending")
+        and doc.get("scf_converged") is not False
+        and (not (doc.get("is_opt") or doc.get("task") in ("opt","optts","optfreq") or
+                  re.search(r"(?i)(?:^|\s)(?:tight|loose|verytight)?opt(?:ts)?\b",doc.get("route") or "")) or doc.get("converged") is True)
         and not doc.get("error_terminated")
         and not doc.get("_quick_preview")
         and doc.get("charge") is not None
@@ -176,6 +199,8 @@ def compute_composite(low_doc: dict, high_doc: dict, geom_rmsd: float) -> dict |
     if not thermos or not _trusted(low_doc) or not _trusted(high_doc):
         return None
     if any(low_doc[k]!=high_doc[k] for k in ("charge","multiplicity")):
+        return None
+    if not _compatible_centers(low_doc,high_doc):
         return None
     t_low = thermos[-1]
     e_low = t_low.get("electronic_energy_eh")
@@ -203,6 +228,8 @@ def compute_composite(low_doc: dict, high_doc: dict, geom_rmsd: float) -> dict |
 
     return {
         "formula": _doc_formula(low_doc),
+        "imaginary_modes":[(f.get("mode"), f.get("freq")) for f in low_doc.get("frequencies",[]) if f.get("imaginary")],
+        "scf_unknown":[k for k,d in (("low",low_doc),("high",high_doc)) if d.get("scf_converged") is None],
         "low_medium": _medium(low_doc),
         "high_medium": _medium(high_doc),
         "reference": t_low,
@@ -286,6 +313,8 @@ def detect_composite_pairs(docs: list[dict], *, rmsd_tol: float = 0.05,
                 or not low.get("route")
                 or not high.get("route")
             ):
+                continue
+            if not _compatible_centers(low,high):
                 continue
             if high_has_freq or high.get("is_opt") or high.get("frequencies") or high.get("is_md"):
                 continue

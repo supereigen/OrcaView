@@ -138,7 +138,8 @@ class JobPreviewMixin:
 
         self._preview_checked = True
         raw = self.summary_edit.toPlainText()
-        if not self._mark_problems(diagnose(raw, self.current_orca_version(), symbols=self.structure["symbols"])):
+        centers={}
+        if not self._mark_problems(diagnose(raw, self.current_orca_version(), symbols=self.structure["symbols"],centers_by_offset=centers)):
             return False
         previous, step = self._jobs, self._active_job_idx
         parts = re.split(r"(?im)^[ \t]*\$new_job\b[^\n]*\n?", raw)
@@ -148,12 +149,13 @@ class JobPreviewMixin:
                 not re.search(r"(?im)^[ \t]*(?:![ \t]*[^\s#]|%[ \t]*[a-z])", p) for p in parts
             ):
                 raise ValueError
-            full = bool(coord.search(raw) or re.search(r"(?im)^\s*%coords\b", raw))
+            full = bool(coord.search(raw) or re.search(r"(?im)^[ \t]*%coords\b", raw))
             if full and _GEOM_PLACEHOLDER_RE.search(raw):
                 raise ValueError
             for i, part in enumerate(parts):
-                code = re.sub(r"#[^\n]*", "", part)
-                if re.search(r"(?im)^\s*\*\s*[A-Za-z]", code):
+                from core.orca_syntax import uncomment
+                code = uncomment(part)
+                if re.search(r"(?im)^[ \t]*\*[ \t]*[A-Za-z]", code):
                     geometry = coord.search(code)
                     if not geometry or int(geometry[3]) < 1:
                         raise ValueError
@@ -161,8 +163,11 @@ class JobPreviewMixin:
                         r"(?m)^[ \t]*\*[ \t]*$", code[geometry.end() :]
                     ):
                         raise ValueError
+            if not hasattr(self,"_step_parse_cache"):
+                self._step_parse_cache={}
             jobs = parse_inp_to_jobs(
-                raw, default_nprocs=self._default_nprocs, default_maxcore=self._default_maxcore
+                raw, default_nprocs=self._default_nprocs, default_maxcore=self._default_maxcore,
+                step_cache=self._step_parse_cache
             )
             if len(jobs) != len(parts):
                 raise ValueError
@@ -227,7 +232,7 @@ class JobPreviewMixin:
         self._echo_conflict = False
         self._summary_user_edited = True
         self._verbatim_input = full
-        if full and self._adopt_cartesian(raw):
+        if full and self._adopt_cartesian(raw,centers):
             self._validate_charge_mult()
             self._update_mol_badge()
         self._geom_card.setVisible(not full)
@@ -242,7 +247,7 @@ class JobPreviewMixin:
         )
         return True
 
-    def _adopt_cartesian(self, text):
+    def _adopt_cartesian(self, text, verified=None):
         """Keep validated Cartesian input coordinates local to this dialog."""
         from core.orca_coordinates import HEADER, inline, attributes
         import numpy as np
@@ -251,7 +256,7 @@ class JobPreviewMixin:
         if not head or head[1].lower() != "xyz":
             return False
         try:
-            centers = inline(text, head)
+            centers = (verified or {}).get(head.start()) or inline(text,head)
         except ValueError:
             return False
         if [a.symbol for a in centers] != self.structure["symbols"]:

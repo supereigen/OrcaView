@@ -128,10 +128,13 @@ def parse_table_row(line: str) -> tuple[str, float, float, bool | None] | None:
 
 
 def last_energy_from_line(line: str, program: str) -> float | None:
+    from core.orca_syntax import ECHO, ENERGY
+    if ECHO.match(line):
+        return None
     patterns: Iterable[str]
     if program == "ORCA":
         patterns = (
-            r"FINAL SINGLE POINT ENERGY\s+(" + FLOAT + r")",
+            ENERGY,
             r"Total Energy\s*:\s*(" + FLOAT + r")\s+Eh",
         )
     else:
@@ -230,7 +233,8 @@ def parse_output(text: str, source: str = "", *, orca=False) -> Result:
         program, version = "ORCA", version_match[1] if version_match else None
     else:
         program, version = detect_program(text)
-    lines = text.splitlines()
+    from core.orca_syntax import runtime
+    lines = runtime(text).splitlines()
     steps: list[Step] = []
     latest_energy: float | None = None
     in_table = False

@@ -46,6 +46,19 @@ class Mode:
         return self.kind in ("translation", "rotation")
 
 
+class _PackedMode(Mode):
+    """Decompress and normalize only the selected displacement column."""
+    @property
+    def vectors(self):
+        from core.mode_vectors import column_array
+        a=column_array(self._column)
+        return a/self._column["peak"] if self.has_vectors else np.zeros_like(a)
+
+    @vectors.setter
+    def vectors(self,data):
+        self._column=data
+
+
 def build_modes(data: dict) -> list[Mode]:
     """从 output_parser 的 JSON 合同构建模式列表。
 
@@ -65,6 +78,11 @@ def build_modes(data: dict) -> list[Mode]:
         kind = str(f.get("kind", "vibration"))
         checkpoint()
         vec = vec_by_mode.get(idx)
+        if isinstance(vec,dict) and vec.get("n")==n_atoms and "z64" in vec:
+            peak=vec.get("peak",0.)
+            out.append(_PackedMode(idx,float(f.get("freq",0)),f.get("intensity"),
+                       bool(f.get("imaginary")),vec,kind,np.isfinite(peak) and peak>=1e-8,f.get("ir_t2")))
+            continue
         if vec is not None:
             vec = np.asarray(vec, dtype=np.float64)
         if vec is None or vec.shape != (n_atoms, 3):

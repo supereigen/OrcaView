@@ -86,49 +86,11 @@ def write_xyz(struct: Structure, path: str | Path, comment: str = "") -> None:
 
 # ── ORCA .out 几何 ────────────────────────────────────────────────────
 def read_orca_geometry(text: str) -> Structure:
-    """解析 ORCA 输出里最后一个 CARTESIAN COORDINATES (ANGSTROEM) 块。
-
-    只取“最后一块”= 优化后的最终结构；用 rfind 尾部定位，O(n) 一次扫描，
-    避免把每个块的子串都复制出来（大文件 + 多步优化时省下成片内存拷贝）。
-    """
-    marker = "CARTESIAN COORDINATES (ANGSTROEM)"
-    pos = text.rfind(marker)
-    bohr = False
-    if pos == -1:
-        marker = "CARTESIAN COORDINATES (A.U.)"
-        pos = text.rfind(marker)
-        bohr = True
-    if pos == -1:
-        raise ValueError("ORCA 输出中没有找到 CARTESIAN COORDINATES 几何块")
-    return _parse_cartesian_block(text[pos:], bohr=bohr)
+    from parsing.structure_formats import parse_output_atoms
+    atoms=parse_output_atoms(text=text)
+    return Structure([Atom(r["symbol"],r["x"],r["y"],r["z"]) for r in atoms])
 
 
-def _parse_cartesian_block(block: str, bohr: bool = False) -> Structure:
-    """只读连续的原子行：分隔线之后逐行解析，遇到第一个非原子行即停。
-
-    ORCA 的 ANGSTROEM 块后面紧跟着 A.U. 块，必须截断，否则原子翻倍。
-    """
-    atoms: list[Atom] = []
-    factor = BOHR_TO_ANGSTROM if bohr else 1.0
-    started = False
-    for line in block.splitlines():
-        parts = line.split()
-        if len(parts) >= 4 and _is_element_token(parts[0]):
-            try:
-                x, y, z = (float(parts[i].replace("D", "E").replace("d", "e"))
-                           for i in (1, 2, 3))
-            except ValueError:
-                break
-            atoms.append(Atom(_norm_sym(parts[0]), x * factor, y * factor, z * factor))
-            started = True
-        elif started:
-            break  # 原子行序列结束（空行 / 下一个块的头）
-    if not atoms:
-        raise ValueError("几何块中没有解析到原子行")
-    return Structure(atoms)
-
-
-# ── .molden [Atoms] ───────────────────────────────────────────────────
 def read_molden_atoms(text: str) -> Structure:
     from core.molden_records import read_atoms
     atoms = [Atom(_norm_sym(a.symbol), a.x, a.y, a.z) for a in read_atoms(text)]
@@ -136,33 +98,8 @@ def read_molden_atoms(text: str) -> Structure:
 
 
 # ── ORCA .inp 输入文件 & 通用文本坐标兜底 ─────────────────────────────
-_INP_XYZ_HEAD = re.compile(
-    r"^[ \t]*\*[ \t]*(xyz|xyzfile)[ \t]+([-+]?\d+)[ \t]+(\d+)(?:[ \t]+([^\r\n]+))?[ \t]*\r?$",
-    re.I | re.M)
-
-
-def read_orca_inp_meta(text: str) -> dict:
-    """从 ORCA .inp 提取关键词路线、电荷与多重度（供顶栏与保存/作业提交复用）。"""
-    routes: list[str] = []
-    from core.orca_coordinates import NEW_JOB
-    text = NEW_JOB.split(text, 1)[0]
-    for raw in text.splitlines():
-        ln = raw.split("#", 1)[0].strip()
-        if ln.startswith("!"):
-            body = ln.lstrip("!").strip()
-            if body:
-                routes.append(body)
-    charge = None
-    mult = None
-    m = _INP_XYZ_HEAD.search(text)
-    if m:
-        charge = int(m.group(2))
-        mult = int(m.group(3))
-    return {
-        "route": " ".join(routes),
-        "charge": charge,
-        "multiplicity": mult,
-    }
+from core.orca_coordinates import INPUT_HEADER as _INP_XYZ_HEAD
+from core.orca_coordinates import input_meta as read_orca_inp_meta
 
 
 def read_orca_inp(text: str, base_dir: Path | None = None, *, replacement=None) -> Structure:
@@ -223,7 +160,7 @@ def load_frames(path, *, strict=False):
                     ("model","chain","residue","residue_name","alt","insertion","serial","name")} for a in atoms]
             if all("atom_id" in a for a in atoms) and len({a["atom_id"] for a in atoms})==len(atoms):
                 struct.input_metadata["source_ids"]=[a["atom_id"] for a in atoms]
-            if parsed.get("format")=="gjf" and parsed.get("bonds") is not None:
+            if parsed.get("format") in ("sdf","mol") or parsed.get("format")=="gjf" and parsed.get("bonds") is not None:
                 struct.input_metadata["explicit_graph"]=True
             if any("formal_charge" in a for a in atoms):
                 struct.input_metadata["formal_charges"]=[a.get("formal_charge",0) for a in atoms]
@@ -292,15 +229,9 @@ def _load_large(p: Path) -> Structure:
     with open(p, "rb") as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         if mm.find(eb("* O   R   C   A *")) != -1 or mm.find(eb("Program Version")) != -1:
-            pos = mm.rfind(eb("CARTESIAN COORDINATES (ANGSTROEM)"))
-            bohr = False
-            if pos == -1:
-                pos = mm.rfind(eb("CARTESIAN COORDINATES (A.U.)"))
-                bohr = True
-            if pos == -1:
-                raise ValueError("ORCA 输出中没有找到 CARTESIAN COORDINATES 几何块")
-            block = mm[pos:pos + 4 * 1024 * 1024].decode(enc, errors="replace")
-            return _parse_cartesian_block(block, bohr=bohr)
+            from parsing.structure_formats import parse_output_atoms
+            mm.close()
+            return Structure([Atom(r["symbol"],r["x"],r["y"],r["z"]) for r in parse_output_atoms(path=p)])
         mpos = next((i for marker in ("[Atoms]", "[ATOMS]", "[atoms]")
                      if (i := mm.find(eb(marker))) >= 0), -1)
         if mpos != -1:

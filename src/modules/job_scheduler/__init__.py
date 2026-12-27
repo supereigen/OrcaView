@@ -289,7 +289,7 @@ class JobSchedulerDialog(QDialog):
             ]
             for c, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)
-                it.setToolTip(str(job.inp_path) if c != 4 else txt)
+                it.setToolTip(job.resource_basis if c in (1,2,3) and job.resource_basis else (str(job.inp_path) if c != 4 else txt))
                 it.setTextAlignment(Qt.AlignCenter if c > 0 else Qt.AlignLeft | Qt.AlignVCenter)
                 self.table.setItem(i, c, it)
 

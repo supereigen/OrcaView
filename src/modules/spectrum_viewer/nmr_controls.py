@@ -334,7 +334,7 @@ class NmrControls:
             self._hint.setText(tr("正在求解自旋跃迁…"))
         self._fit_nmr()
 
-    def _change_nmr(self, options, *, shared=False, replace=None):
+    def _change_nmr(self, options, *, shared=False, replace=None, accepted=None):
         """Keep old transitions visible until a background calculation actually succeeds."""
         self._cancel_nmr()
         active = self.current_spec_name()
@@ -413,9 +413,10 @@ class NmrControls:
             for key, (new, _) in tasks.items():
                 self.specs[key].update(new)
             if replace:
-                for key, new in replace.items():
-                    if new.get("is_2d") and key in self.specs:
-                        self.specs[key].update(new)
+                self._replace_correlations(replace)
+                if accepted is not None:
+                    accepted()
+                current=self.current_spec_name()
             if current in tasks or (replace and self.specs.get(current, {}).get("nmr")):
                 self._on_switch(self.combo.currentIndex())
                 if keep:

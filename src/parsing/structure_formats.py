@@ -472,17 +472,19 @@ def _parse_mol_block(block: str) -> tuple[list[dict], list[tuple[int, int, int]]
                 raise ValueError(tr("原子数不一致"))
             atoms[int(idx)-1][kind]=int(v)
     bonds: list[tuple[int, int, int]] = []
-    for ln in lines[4 + n_at:4 + n_at + n_bd]:
-        if ln.startswith("M  "):
-            break
-        parts = ln.split()
-        if len(parts) >= 3:
-            try:
-                a1, a2, order = int(parts[0]) - 1, int(parts[1]) - 1, int(parts[2])
-                if 0 <= a1 < len(atoms) and 0 <= a2 < len(atoms) and a1 != a2:
-                    bonds.append((a1, a2, _norm_bond_order(order)))
-            except ValueError:
-                continue
+    for index in range(n_bd):
+        line_index=4+n_at+index
+        ln=lines[line_index] if line_index<len(lines) else ""
+        parts=[ln[i:i+3].strip() for i in (0,3,6)]
+        if not all(v.isdigit() for v in parts):
+            parts=ln.split()[:3]
+        try:
+            first,second,order=map(int,parts)
+            if not (1<=first<=n_at and 1<=second<=n_at and first!=second and 1<=order<=8):
+                raise ValueError
+            bonds.append((first-1,second-1,_norm_bond_order(order)))
+        except ValueError as exc:
+            raise ValueError(tr("第 {line} 行的 V2000 键记录无效。",line=line_index+1)) from exc
     return atoms, bonds, title
 
 
@@ -553,14 +555,17 @@ def _parse_mol_or_sdf(text: str) -> dict:
     frames: list[dict] = []
     first_bonds: list[tuple[int, int, int]] | None = None
     first_title = ""
-    for blk in blocks:
+    for ordinal,blk in enumerate(blocks,1):
         if not blk.strip():
             continue
-        atoms, bonds, title = _parse_mol_block(blk)
+        try:
+            atoms, bonds, title = _parse_mol_block(blk)
+        except ValueError as exc:
+            raise ValueError(tr("分子记录 {index} · {reason}",index=ordinal,reason=str(exc))) from exc
         if atoms:
             frame = _to_frame(atoms, title)
             frame["charge"] = sum(a.get("formal_charge", 0) for a in atoms)
-            frame["bonds"] = bonds
+            frame.update(bonds=bonds,record=True,explicit_graph=True)
             radicals = [a["radical"] for a in atoms if a.get("radical")]
             if len(radicals) == 1 and radicals[0] in (1, 2, 3):
                 frame["multiplicity"] = radicals[0]
@@ -638,22 +643,55 @@ def _parse_mol2(text: str) -> dict:
 
 # ---------------------------------------------------------------- PDB / ENT
 
+def _conformers(atoms, title, edges=()):
+    """Keep shared sites. Prefer one compatible alternate per residue, ties by ID."""
+    from collections import defaultdict
+    models=defaultdict(list)
+    for atom in atoms:
+        models[atom.get("model","")].append(atom)
+    output=[]
+    for model,sites in models.items():
+        def residue(a):
+            return tuple(a.get(k,"") for k in ("chain","residue","insertion","residue_name"))
+        occupancy=defaultdict(dict)
+        for a in sites:
+            alt=a.get("alt")
+            if alt:
+                group=occupancy[residue(a)]
+                group[alt]=group.get(alt,0.)+float(str(a.get("occupancy",1.)).split("(")[0])
+        preferred={key:min(vals,key=lambda name:(-vals[name],name)) for key,vals in occupancy.items()}
+        variants=[]
+        labels=sorted({alt for g in occupancy.values() for alt in g})
+        for label in labels+[None]:
+            chosen={k:label if label in alts else preferred[k] for k,alts in occupancy.items()}
+            if label and (chosen==preferred or chosen in variants):
+                continue
+            variants.append(chosen)
+            selected=[a for a in sites if not a.get("alt") or a["alt"]==chosen[residue(a)]]
+            frame=_to_frame(selected," ".join(filter(None,[title, str(model),label or ""])))
+            if occupancy:
+                frame.update(record=True,alternates=sites)
+            ids={a.get("serial"):i for i,a in enumerate(selected)}
+            bonds=[(ids[i],ids[j],1) for i,j in sorted(edges) if i in ids and j in ids]
+            if bonds or edges:
+                frame["bonds"]=bonds
+            output.append(frame)
+    return output
+
+
 def _parse_pdb(text: str) -> dict:
     frames: list[dict] = []
     cur_atoms: list[dict] = []
-    cur_id_map: dict[int, int] = {}
-    first_bonds: list[tuple[int, int, int]] = []
-    bond_seen: set[tuple[int, int]] = set()
+    connect=set()
     in_model = False
     model_comment = ""
     pdb_cell=None
 
     def _flush_model():
-        nonlocal cur_atoms, cur_id_map, model_comment
+        nonlocal cur_atoms, model_comment
         if cur_atoms:
             frames.append(_to_frame(cur_atoms, model_comment))
         cur_atoms = []
-        cur_id_map = {}
         model_comment = ""
 
     for raw in text.splitlines():
@@ -703,34 +741,20 @@ def _parse_pdb(text: str) -> dict:
             if not sym:
                 raise ValueError(tr("无法识别 PDB 原子「{name}」。",name=raw[12:16].strip()))
             if sym:
-                cur_id_map[serial] = len(cur_atoms)
+                occ=raw[54:60].strip()
                 cur_atoms.append(dict(symbol=sym, x=x,y=y,z=z, serial=serial,name=raw[12:16].strip(),
-                    model=model_comment, alt=raw[16:17].strip(),residue_name=raw[17:20].strip(),
+                    model=model_comment, occupancy=_fnum(occ) if occ else 1., alt=raw[16:17].strip(),residue_name=raw[17:20].strip(),
                     chain=raw[21:22].strip(),residue=raw[22:26].strip(),insertion=raw[26:27].strip(),
                     atom_id=f"{serial}:{raw[12:27].strip()}"))
-        elif rec == "CONECT" and (not frames or in_model is False):
-            toks = [raw[i:i + 5].strip() for i in range(6, min(len(raw), 31), 5)]
-            nums = [int(t) for t in toks if t.isdigit()]
-            if len(nums) >= 2 and nums[0] in cur_id_map:
-                a1 = cur_id_map[nums[0]]
-                for nb_s in nums[1:]:
-                    a2 = cur_id_map.get(nb_s)
-                    if a2 is not None and a1 != a2:
-                        pair = (a1, a2) if a1 < a2 else (a2, a1)
-                        if pair not in bond_seen:
-                            bond_seen.add(pair)
-                            first_bonds.append((pair[0], pair[1], 1))
+        elif rec == "CONECT":
+            tokens=[raw[i:i+5].strip() for i in range(6,min(len(raw),31),5)]
+            ids=[int(t) for t in tokens if t.isdigit()]
+            connect.update(tuple(sorted((ids[0],j))) for j in ids[1:] if ids[0]!=j)
     _flush_model()
-    return {
-        "frames": frames,
-        "bonds": first_bonds or None,
-        "format": "pdb",
-        "title": "",
-        "cell": pdb_cell,
-    }
+    frames=[v for f in frames for v in _conformers(f["atoms"],"",connect)]
+    return {"frames":frames,"bonds":(frames[-1].get("bonds") or None) if frames else None,
+            "format":"pdb","title":"","cell":pdb_cell}
 
-
-# ---------------------------------------------------------------- CIF / mmCIF（含折叠行、分数坐标、晶胞）
 
 def _tokenize_cif(text: str) -> list[str]:
     """按 CIF/STAR 词法分词（支持 # 注释、单引号/双引号串、以及换行折叠字段）。"""
@@ -820,7 +844,7 @@ def _parse_cif(text: str) -> dict:
                     for name,fields in {"chain":("auth_asym_id","label_asym_id"),
                         "residue":("auth_seq_id","label_seq_id"),"model":("pdbx_pdb_model_num",),
                         "insertion":("pdbx_pdb_ins_code",),"residue_name":("auth_comp_id","label_comp_id"),
-                        "alt":("label_alt_id",),"atom_id":("id",),"name":("auth_atom_id","label_atom_id")}.items()
+                        "alt":("label_alt_id",),"occupancy":("occupancy",),"atom_id":("id",),"name":("auth_atom_id","label_atom_id")}.items()
                 }
                 def records(row):
                     return {name:row[k] for name,k in columns.items() if k>=0 and row[k] not in (".","?")}
@@ -884,20 +908,23 @@ def _parse_cif(text: str) -> dict:
                     pass
 
     if not atom_atoms and fract_raw:
-        a = cell_info.get("a", 1.0)
-        b = cell_info.get("b", 1.0)
-        c = cell_info.get("c", 1.0)
-        alpha = cell_info.get("alpha", 90.0)
-        beta = cell_info.get("beta", 90.0)
-        gamma = cell_info.get("gamma", 90.0)
-        mat = _cell_matrix(a, b, c, alpha, beta, gamma)
+        missing = [k for k in cell_keys if k not in cell_info]
+        if missing:
+            problem=UnsupportedElement(tr("无法换算分数坐标，缺少晶胞参数 {fields}。",fields=", ".join(missing)))
+            problem.fractional = fract_raw
+            problem.cell = cell_info
+            raise problem
+        mat=_cell_matrix(**cell_info)
+        if (not np.isfinite(mat).all() or min(cell_info[k] for k in "abc")<=0 or
+            any(not 0<cell_info[k]<180 for k in ("alpha","beta","gamma")) or abs(np.linalg.det(mat))<1.e-12):
+            raise UnsupportedElement(tr("晶胞无效，无法换算分数坐标。"))
         for sym, fx, fy, fz, attributes in fract_raw:
             xyz = np.array([fx, fy, fz], dtype=np.float64) @ mat
             atom_atoms.append({"symbol": sym, "x": float(xyz[0]), "y": float(xyz[1]), "z": float(xyz[2]),**attributes})
 
     if all(k in cell_info for k in ("a","b","c","alpha","beta","gamma")):
         cell_info["vectors"]=_cell_matrix(**cell_info).tolist()
-    frames = [_to_frame(atom_atoms, title)] if atom_atoms else []
+    frames = _conformers(atom_atoms,title)
     return {
         "frames": frames,
         "bonds": None,
@@ -1642,24 +1669,37 @@ def _parse_vasp(text: str) -> dict:
     if len(lines) < 8:
         return {"frames": [], "bonds": None, "format": "vasp", "title": "", "cell": None}
     title = lines[0].strip()
-    scale = _fnum(lines[1].split()[0])
+    scales = [_fnum(k) for k in lines[1].split()]
+    if len(scales) not in (1,3) or not np.isfinite(scales).all() or 0. in scales or (len(scales)==3 and min(scales)<=0):
+        raise UnsupportedElement(tr("POSCAR 缩放系数无效。"))
+    scale = scales[0]
     vecs = np.array([[_fnum(x) for x in lines[k].split()[:3]] for k in (2, 3, 4)], dtype=np.float64)
     if scale < 0:
         vol = abs(float(np.linalg.det(vecs)))
         scale = ((-scale) / max(1e-12, vol)) ** (1.0 / 3.0)
+    if len(scales)==3:
+        scale = np.array(scales)
     lat = vecs * scale
+    if not np.isfinite(lat).all() or abs(float(np.linalg.det(lat)))<1.e-12:
+        raise UnsupportedElement(tr("POSCAR 晶格无效。"))
 
     tok5 = lines[5].split()
     idx = 5
     if tok5 and all(t.isdigit() for t in tok5):
         # VASP 4（无元素符号行）
         counts = [int(t) for t in tok5]
-        symbols_list = [s for s in title.split() if _norm_el(s)] or ["C"] * len(counts)
+        symbols_list = [_norm_el(s) if s.isalpha() else None for s in title.split()]
         idx = 6
     else:
-        symbols_list = [_norm_el(t) or "C" for t in tok5]
+        symbols_list = [_norm_el(t) for t in tok5]
         counts = [int(t) for t in lines[6].split()]
         idx = 7
+
+    if len(symbols_list)!=len(counts) or not all(symbols_list) or any(c<0 for c in counts):
+        problem=UnsupportedElement(tr("请按物种顺序补充 POSCAR 元素行。数量为 {counts}。",counts=" ".join(map(str,counts))))
+        problem.species_counts=counts
+        problem.source=text
+        raise problem
 
     if idx < len(lines) and lines[idx].strip()[:1].lower() == "s":
         idx += 1  # Selective dynamics
@@ -1679,6 +1719,9 @@ def _parse_vasp(text: str) -> dict:
         vec = np.array([_fnum(parts[0]), _fnum(parts[1]), _fnum(parts[2])], dtype=np.float64)
         xyz = (vec @ lat) if is_direct else (vec * scale)
         atoms.append({"symbol": sym, "x": float(xyz[0]), "y": float(xyz[1]), "z": float(xyz[2])})
+
+    if len(atoms)!=sum(counts) or coord_mode not in ("d","c","k"):
+        raise UnsupportedElement(tr("POSCAR 坐标行数或类型无效。"))
 
     a, b, c = (float(np.linalg.norm(lat[k])) for k in range(3))
     cell = {"a": a, "b": b, "c": c, "vectors": lat.tolist()}
@@ -1782,6 +1825,19 @@ def parse_structure_text(text: str, ext: str = "", name: str = "") -> dict:
     if res["frames"]:
         return res
     raise ValueError(tr("无法从结构文件中解析到有效的原子坐标：{name}").format(name=name or low_ext or "text"))
+
+
+def parse_output_atoms(*,path=None,text=None):
+    """Geometry-only interface for structure tools, also supporting mapped outputs."""
+    from .orca_out import quick_peek_orca_out,geometry_from_output
+    if path is not None:
+        result=quick_peek_orca_out(path)
+        atoms=result.get("geometry") if result else None
+    else:
+        atoms=geometry_from_output(text or "")
+    if not atoms:
+        raise ValueError(tr("没有可用的完整笛卡尔坐标表。"))
+    return atoms
 
 
 def parse_structure_file(path: str | Path) -> dict:

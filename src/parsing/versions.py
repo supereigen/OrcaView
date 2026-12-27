@@ -6,13 +6,14 @@ import re
 from dataclasses import dataclass
 
 from core.i18n import tr
+from core.orca_syntax import ENERGY
 
 
 @dataclass
 class VersionRule:
     orca_version: str
     display: str
-    energy_re: str = r"FINAL SINGLE POINT ENERGY\s+(-?\d+\.\d+)"
+    energy_re: str = ENERGY
     geometry_marker: str = "CARTESIAN COORDINATES (ANGSTROEM)"
     notes: str = ""
 

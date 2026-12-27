@@ -392,6 +392,7 @@ class TargetMixin:
         from core.esd_input import dependencies
         approved = {}
         descriptions = []
+        reviewed_texts=[]
         try:
             for path, content in inputs:
                 if content is None and path.stat().st_size > 16 * 1024**2:
@@ -424,6 +425,7 @@ class TargetMixin:
                     check(self, config, previous)
                     return
                 reviewed.append((path, content))
+                reviewed_texts.append(data)
                 refs, _ = dependencies(data, path, remote=True)
                 if refs:
                     approved[path] = refs
@@ -448,6 +450,10 @@ class TargetMixin:
                               tr("共 {n} 项，请核对详情中的文件清单。", n=len(descriptions)))
         else:
             notice = tr("只上传输入和脚本。外部依赖文件请预先放到远程，并使用远程绝对路径。可能产生计算费用。")
+        from core.orca_scheduler import resource_note
+        if len(inputs)==1:
+            script,command=config.render("ov_orca_preview",resource_peaks(reviewed_texts[0]))
+            notice+="\n"+resource_note(reviewed_texts[0])
         confirm.setInformativeText(config.workdir + "\n" + notice)
         confirm.setDetailedText((config.submit + "\n" + config.script if batch else command + "\n" + script)
                                 + "\n" + "\n".join(str(path) for path, _ in inputs) + "\n" + details)

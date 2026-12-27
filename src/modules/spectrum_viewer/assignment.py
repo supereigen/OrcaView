@@ -187,12 +187,12 @@ def _dot(u, v):
 class _Projector:
     """Share the geometry and sparse stretch / bend factors across every mode."""
 
-    def __init__(self, symbols, xyz):
+    def __init__(self, symbols, xyz, masses=None):
         self.symbols = symbols
         bonds, angles, planes, names = _topology(symbols, xyz)
         self.sites = bonds + angles + [p[0] for p in planes]
         self.n_bonds = len(bonds)
-        self.mass = np.array([atomic_mass(s) for s in symbols])
+        self.mass = np.asarray(masses if masses is not None else [atomic_mass(s) for s in symbols], dtype=float)
         inv = 1. / self.mass
         self.plane_atoms = np.array([p[0] for p in planes], dtype=int).reshape(-1,4)
         self.plane_normal = np.array([p[1] for p in planes]).reshape(-1,3)
@@ -319,7 +319,10 @@ def analyze(geometry, modes, rows):
             continue
     counts = Counter(row.get("mode") for row in rows)
     checkpoint()
-    projector = _Projector(symbols, xyz)
+    masses=[atom.get("mass") or atomic_mass(s) for atom,s in zip(geometry,symbols)]
+    if not all(math.isfinite(m) and m>0 for m in masses):
+        return result
+    projector = _Projector(symbols, xyz,masses)
     for index, row in enumerate(rows):
         checkpoint()
         if row.get("imaginary") or row.get("kind", "vibration") != "vibration":
@@ -335,7 +338,8 @@ def analyze(geometry, modes, rows):
                 continue
             if "freq" in source and not math.isclose(float(source["freq"]), freq, abs_tol=.1):
                 continue
-            motions = np.asarray(source["vectors"], dtype=float)
+            from core.mode_vectors import column_array
+            motions = column_array(source["vectors"])
         except (KeyError, ValueError, TypeError, OverflowError):
             continue
         result[index] = projector.project(motions)

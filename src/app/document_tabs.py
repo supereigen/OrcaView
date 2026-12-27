@@ -493,19 +493,40 @@ class DocumentTabsMixin:
         docs_3d = [d for d in self._docs if d.get("loaded") and d.get("canvas") is not None]
         from vendor.orcaview.device_budget import scratch
         from modules.orbital_viewer.cache import volume_budget
-        hot=2 if scratch.available < (96<<20) or volume_budget() < (144<<20) else 4
-        if len(docs_3d) <= hot:
-            return
+        from modules.structure_viewer.field_cache import cache as fields
+        limit=volume_budget()
+        hot=2 if scratch.available < (96<<20) or limit < (144<<20) else 4
         inactive = [d for d in docs_3d if d is not active_doc]
         inactive.sort(key=lambda d: int(d.get("_last_active_seq", 0)))
-        for old_doc in inactive[:1-hot]:
+        sizes={}
+        seen=set()
+        for d in docs_3d:
+            panel=d.get("orbital_panel")
+            if panel is not None and hasattr(panel,"_cache_lock"):
+                panel._inactive_document=d is not active_doc
+                if panel._inactive_document:
+                    panel._prefetch_gen+=1
+                with panel._cache_lock:
+                    arrays=list(panel._cache.values())
+                    arrays.extend(a for meshes in panel._surf_cache.values()
+                                  for mesh in meshes for a in getattr(mesh,"__dict__",{}).values())
+                    for value in arrays:
+                        if id(value) not in seen and hasattr(value,"nbytes"):
+                            sizes[id(d)]=sizes.get(id(d),0)+value.nbytes
+                            seen.add(id(value))
+        total=sum(sizes.values())+fields.bytes
+        for pos,old_doc in enumerate(inactive):
+            if pos>=len(docs_3d)-hot and total<=limit:
+                break
             panel=old_doc.get("orbital_panel")
             if panel is not None and hasattr(panel,"_cache_lock"):
-                panel._prefetch_gen+=1
+                if getattr(panel,"_render_busy",False):
+                    continue
                 with panel._cache_lock:
                     panel._surf_cache.clear()
                     panel._cache.clear()
                     panel._values=None
+                total-=sizes.get(id(old_doc),0)
             cv = old_doc.get("canvas")
             if cv is not None and hasattr(cv, "hibernate_secondary_buffers"):
                 try:

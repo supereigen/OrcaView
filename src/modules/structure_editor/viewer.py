@@ -49,6 +49,23 @@ GHOST_BOND_ALPHA = 0.07
 # 应用级跨标签页共享剪贴板（在标签 A 复制，可在标签 B 直接粘贴）
 _SHARED_CLIPBOARD = None
 _INTERNAL_CLIP_ACTIVE = False
+
+_STATE_FIELDS=("charge","multiplicity","charge_source","multiplicity_source","electronic_source")
+def _edit_snapshot(self):
+    snapshot=self.struct.copy()
+    current=getattr(self,"_parse_data",None) or {}
+    snapshot._electronic={k:current[k] for k in _STATE_FIELDS if k in current}
+    return snapshot
+
+def _restore_electronic(self,snapshot):
+    if hasattr(snapshot,"_electronic"):
+        current=dict(getattr(self,"_parse_data",None) or {})
+        for k in _STATE_FIELDS:
+            current.pop(k,None)
+        current.update(snapshot._electronic)
+        self._parse_data=current
+
+
 _CLIP_HOOKED = False
 
 
@@ -2944,9 +2961,9 @@ class ViewerCanvas(
                 self.struct = frag.copy()
                 self._hidden = set()
                 self._selected = list(range(self.struct.n_atoms))
+                self._record_import_charge(frag, replace=True)
 
             self._mutate(tr("已导入 3D 结构（{n} 原子）", n=frag.n_atoms), do_replace, keep_selection=True)
-            self._record_import_charge(frag, replace=True)
             self._fit_camera()
             return
 
@@ -2963,6 +2980,7 @@ class ViewerCanvas(
         def do_append():
             new_idx = self.struct.merge(frag, offset=offset, infer_cross_bonds=False)
             self._selected = new_idx
+            self._record_import_charge(frag, replace=False)
 
         self._mutate(
             tr("已偏移追加导入分子（+{n} 原子）", n=frag.n_atoms),
@@ -2970,7 +2988,6 @@ class ViewerCanvas(
             keep_selection=True,
             recenter=False,
         )
-        self._record_import_charge(frag, replace=False)
 
     def _record_import_charge(self, frag, *, replace: bool) -> None:
         """把导入结构的净电荷写入导出元数据（.inp 的 charge / multiplicity）；追加时与现有电荷累加。"""
@@ -2980,15 +2997,20 @@ class ViewerCanvas(
             if q_new == 0:
                 return
             q_new += int(pd.get("charge") or 0)
-        elif q_new == 0 and "charge" not in pd:
-            return
         from core.elements import lookup
         try:
-            n_elec = sum(int(lookup(a.symbol)["z"]) for a in self.struct.atoms) - q_new
+            from core.orca_coordinates import ghost
+            n_elec = sum(int(lookup(a.symbol)["z"]) for a in self.struct.atoms
+                         if not (a.center and ghost(a.center.label))) - q_new
         except Exception:  # noqa: BLE001
             n_elec = 0
         pd["charge"] = q_new
-        pd["multiplicity"] = 2 if n_elec % 2 else 1
+        old_mult=pd.get("multiplicity") if not replace else getattr(frag,"multiplicity",None)
+        compatible=old_mult and old_mult>0 and (n_elec-old_mult+1)%2==0 and n_elec>=old_mult-1
+        pd["multiplicity"] = old_mult if compatible else (2 if n_elec % 2 else 1)
+        pd["charge_source"]="import"
+        if replace or not compatible:
+            pd["multiplicity_source"]="import" if compatible else "parity"
         self._parse_data = pd
 
 
@@ -3024,14 +3046,20 @@ class ViewerCanvas(
     def _mutate(self, msg, fn, *, keep_selection=False, recenter=True, rebuild=True):
         self._finish_gimbal_drag()
         self._live_end()
-        before = self.struct.copy()
+        before = _edit_snapshot(self)
         sess = getattr(self, "_symmetry_session", None)
         if (sess is not None and sess.is_constraining()
                 and not getattr(self, "_suppress_symmetry_constraint", False)):
             if not self._edit_with_constraint(fn, before):
+                _restore_electronic(self,before)
                 return
         else:
-            fn()
+            try:
+                fn()
+            except Exception:
+                self.struct=before
+                _restore_electronic(self,before)
+                raise
         self._history.append(before)
         self._future.clear()
         self._changed(msg, keep_selection=keep_selection, recenter=recenter, rebuild=rebuild)
@@ -3071,7 +3099,7 @@ class ViewerCanvas(
     def _set_atom_groups(self, groups, message, preferred_name=None):
         if groups != self.struct.atom_groups:
             self._live_end()
-            self._history.append(self.struct.copy())
+            self._history.append(_edit_snapshot(self))
             self._future.clear()
             self.struct.atom_groups = groups
         self._refresh_atom_groups(preferred_name)
@@ -3175,7 +3203,7 @@ class ViewerCanvas(
     def _live_apply(self, fn):
         first = self._live_snapshot is None
         if first:
-            self._live_snapshot = self.struct.copy()
+            self._live_snapshot = _edit_snapshot(self)
             self._live_was_dirty = self._dirty
         else:
             # Each preview starts at the same geometry. Changing the moving
@@ -3254,7 +3282,7 @@ class ViewerCanvas(
         if not self._history:
             self._status(tr("无撤销"))
             return
-        self._future.append(self.struct.copy())
+        self._future.append(_edit_snapshot(self))
         self._restore_snapshot(self._history.pop(), "撤销")
 
     def _redo(self):
@@ -3263,12 +3291,13 @@ class ViewerCanvas(
         if not self._future:
             self._status(tr("无重做"))
             return
-        self._history.append(self.struct.copy())
+        self._history.append(_edit_snapshot(self))
         self._restore_snapshot(self._future.pop(), "重做")
 
     def _restore_snapshot(self, snapshot, message):
         current = self.struct
         self.struct = snapshot
+        _restore_electronic(self,snapshot)
         if (current.atom_groups != snapshot.atom_groups
                 and current.atoms == snapshot.atoms
                 and current._bond_overrides == snapshot._bond_overrides

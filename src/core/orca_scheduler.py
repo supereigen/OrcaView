@@ -17,6 +17,7 @@ from typing import Callable
 from core import settings, textio, job_files
 from core.file_guard import revision, changed, same_path
 from core.i18n import tr
+from core.orca_syntax import uncomment
 
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -38,6 +39,8 @@ class ScheduledJob:
     peak_memory_mb: int | None = None
     verified_revision: tuple | None = None
     needs_review: bool = False
+    resource_basis: str = ""
+    launching: bool = False
 
     @property
     def total_mem_mb(self) -> int:
@@ -50,24 +53,36 @@ def _resource_peaks(inp_path: str | Path) -> tuple[int, int, int]:
     return resource_peaks(text)
 
 
-def resource_peaks(text: str) -> tuple[int, int, int]:
-    text = re.sub(r"#[^\r\n]*", "", text)
-    cores, budget = 1, 1500
-    peak_cores = peak_budget = peak_memory = 0
-    for section in re.split(r"(?im)^[ \t]*\$new_job\b", text):
+def resource_steps(text: str, *, default_maxcore=4096):
+    """Return active resource values and their sources. A serial job can inherit either setting."""
+    cores,budget=1,default_maxcore
+    origin="default"
+    for section in re.split(r"(?im)^[ \t]*\$new_job\b", uncomment(text)):
         if not section.strip():
             continue
-        counts = re.findall(r"(?i)%[ \t]*pal\b(?:(?!\bend\b)[\s\S])*?\bnprocs(?:_world)?(?:\s*=\s*|\s+)(\d+)", section)
-        counts += re.findall(r"(?im)^\s*![^\r\n]*?\bPAL(\d+)\b", section)
-        budgets = re.findall(r"(?i)%[ \t]*maxcore\s+(\d+)", section)
+        counts=re.findall(r"(?im)^[ \t]*%[ \t]*pal\b(?:(?!\bend\b)[\s\S])*?\bnprocs(?:_world)?(?:\s*=\s*|\s+)(\d+)", section)
+        counts+=re.findall(r"(?im)^[ \t]*![^\r\n]*?\bPAL(\d+)\b",section)
+        budgets=re.findall(r"(?im)^[ \t]*%[ \t]*maxcore\s+(\d+)",section)
         if counts:
-            cores = max(1, max(map(int, counts)))
+            cores=max(1,max(map(int,counts)))
         if budgets:
-            budget = max(128, max(map(int, budgets)))
-        peak_cores = max(peak_cores, cores)
-        peak_budget = max(peak_budget, budget)
-        peak_memory = max(peak_memory, cores * budget)
-    return peak_cores or 1, peak_budget or 1500, peak_memory or 1500
+            budget=max(1,max(map(int,budgets)))
+            origin="input"
+        yield cores,budget,origin
+        origin="inherited"
+
+
+def resource_peaks(text: str, *, default_maxcore=4096) -> tuple[int, int, int]:
+    rows=list(resource_steps(text,default_maxcore=default_maxcore)) or [(1,default_maxcore,"default")]
+    return max(r[0] for r in rows),max(r[1] for r in rows),max(r[0]*r[1] for r in rows)
+
+
+def resource_note(text):
+    labels={"default":tr("未写 MaxCore，按 ORCA 6.1 默认值估算"),
+            "input":tr("输入指定"),"inherited":tr("沿用上一步")}
+    return "\n".join(tr("第 {i} 步 · {c} 核 × {m} MB = {total} MB（{source}）",
+                    i=i,c=c,m=m,total=c*m,source=labels[how])
+                     for i,(c,m,how) in enumerate(resource_steps(text),1))
 
 
 def parse_inp_resources(inp_path: str | Path) -> tuple[int, int]:
@@ -83,12 +98,12 @@ def patch_resources(section: str, cores=None, memory=None) -> str:
         lines = []
         for line in section.splitlines(keepends=True):
             if line.lstrip().startswith("!"):
-                code, sep, comment = line.partition("#")
-                line = route.sub("", code) + sep + comment
+                for match in reversed(list(route.finditer(uncomment(line)))):
+                    line=line[:match.start()]+line[match.end():]
             lines.append(line)
         section = "".join(lines)
-        if pal.search(section):
-            masked = re.sub(r"#[^\n]*", lambda m: " " * len(m[0]), section)
+        if pal.search(uncomment(section)):
+            masked = uncomment(section)
             for start in reversed(list(pal.finditer(masked))):
                 end = re.search(r"(?im)\bend\b|^[ \t]*[%*!$]", masked[start.end():])
                 if not end or end[0].lower() != "end":
@@ -257,8 +272,8 @@ class DynamicJobScheduler:
             overwrite.verify_input(p)
         if job_files.busy(p, external=False):
             raise FileExistsError(tr("同名任务正在排队或运行，请等待结束或另存文件。"))
-        def_np, def_mc, peak_memory = (verified[1] if verified else
-                                      resource_peaks(job_files.validate_file(p)))
+        source=job_files.validate_file(p) if not verified else None
+        def_np,def_mc,peak_memory=verified[1] if verified else resource_peaks(source)
         if stamp != revision(p):
             raise changed(p)
         job = ScheduledJob(
@@ -267,6 +282,7 @@ class DynamicJobScheduler:
             maxcore_mb=int(maxcore_mb) if (override and maxcore_mb) else def_mc,
             override_resources=override,
             peak_memory_mb=None if override else peak_memory,
+            resource_basis=tr("队列覆盖") if override else (resource_note(source) if source else tr("已核对输入文件")),
         )
         self.jobs.append(job)
         self.notify_listeners()
@@ -274,7 +290,7 @@ class DynamicJobScheduler:
 
     def accept_current(self, job, stamp, approval, *, validated=False):
         """Adopt only the revision explicitly reviewed in the queue or Save dialog."""
-        if job.status != "queued" or not stamp or stamp != revision(job.inp_path):
+        if job.launching or job.status != "queued" or not stamp or stamp != revision(job.inp_path):
             raise changed(job.inp_path)
         peaks = (_resource_peaks(job.inp_path) if validated
                  else resource_peaks(job_files.validate_file(job.inp_path)))
@@ -296,6 +312,8 @@ class DynamicJobScheduler:
                      and (same_path(path, j.inp_path) or same_path(path, j._active_run_inp))), None)
 
     def status_text(self, job: ScheduledJob) -> str:
+        if job.launching:
+            return tr("正在启动 ORCA…")
         if job.cancelling:
             return tr("正在取消")
         if job.needs_review:
@@ -371,6 +389,8 @@ class DynamicJobScheduler:
         if not (0 <= index < len(self.jobs)):
             return False
         job = self.jobs[index]
+        if job.launching:
+            return False
         if job.status == "queued":
             job.status = "cancelled"
             self.notify_listeners()
@@ -425,7 +445,7 @@ class DynamicJobScheduler:
         return index
 
     def remove_job(self, index: int) -> bool:
-        if 0 <= index < len(self.jobs) and self.jobs[index].status != "running":
+        if 0 <= index < len(self.jobs) and self.jobs[index].status != "running" and not self.jobs[index].launching:
             self.jobs.pop(index)
             self.notify_listeners()
             return True
@@ -449,19 +469,84 @@ class DynamicJobScheduler:
             return
         if self._probe_pending:
             return
-        if not self.count_external or not any(j.status == "queued" for j in self.jobs):
-            self.tick()
+        if self.reap_finished():
+            self.notify_listeners()
+        used,mem=self.used_resources()
+        if used>=self.max_cores or mem>=self.max_memory_mb:
+            return
+        waiting=sorted((j for j in self.jobs if j.status=="queued" and not j.needs_review
+                        and not j.launching and used+j.nprocs<=self.max_cores
+                        and mem+j.total_mem_mb<=self.max_memory_mb),
+                       key=lambda j:-j.nprocs)
+        if not waiting:
             return
         from core.tasks import run_in_background
-        self._probe_pending = True
-        managed = {int(j._proc.pid) for j in self.jobs if j._proc is not None}
+        managed={int(j._proc.pid) for j in self.jobs if j._proc is not None and j.status=="running"}
+        paths=[p for j in self.jobs if j.status=="running" for p in (j.inp_path,j._active_run_inp) if p]
+        snapshots=[(j,j.verified_revision,j.nprocs,j.total_mem_mb) for j in waiting]
+        external=self.count_external
+        self._probe_pending=True
 
-        def ready(count, err):
-            self._probe_pending = False
-            if self.is_running and err is None:
-                self.tick(external_cores=count)
+        def inspect():
+            extra=_external_orca_cores(managed) if external else 0
+            occupied={_job_key(p) for p in paths}
+            for j,stamp,cores,memory in snapshots:
+                if used+extra+cores>self.max_cores or _job_key(j.inp_path) in occupied:
+                    continue
+                try:
+                    if revision(j.inp_path)==stamp:
+                        return j,stamp,extra,None
+                    return j,stamp,extra,_resource_peaks(j.inp_path)
+                except (OSError,ValueError) as exc:
+                    return j,stamp,extra,str(exc)
+            return None
 
-        run_in_background(_external_orca_cores, (managed,), on_done=ready, control=True)
+        def ready(record,err):
+            self._probe_pending=False
+            if not self.is_running or err or record is None:
+                return
+            job,stamp,extra,changes=record
+            if (job.status!="queued" or job.verified_revision!=stamp or job.needs_review
+                    or job.launching or not any(item is job for item in self.jobs)):
+                return
+            if changes is not None:
+                job.needs_review=True
+                if isinstance(changes,str):
+                    job.diagnostic=changes
+                elif not job.override_resources:
+                    job.nprocs,job.maxcore_mb,job.peak_memory_mb=changes
+                self.notify_listeners()
+                self.request_tick()
+                return
+            c,m=self.used_resources()
+            if c+extra+job.nprocs>self.max_cores or m+job.total_mem_mb>self.max_memory_mb:
+                return
+            # Reserve the slot while rechecking the file, archiving and spawning.
+            self._probe_pending=job.launching=True
+            self.notify_listeners()
+
+            def start():
+                if revision(job.inp_path)!=stamp:
+                    raise changed(job.inp_path)
+                return self._launcher(job)
+
+            def done(process,error):
+                self._probe_pending=job.launching=False
+                if error:
+                    job.status="failed"
+                    job.diagnostic=f"{tr('失败')} · {error}"
+                else:
+                    job._proc=process
+                    job.status="running"
+                self.notify_listeners()
+                if self.is_running:
+                    self.request_tick()
+                elif self is _SHARED_SCHEDULER and _SHARED_TIMER and job.status=="running":
+                    _SHARED_TIMER.start()
+
+            run_in_background(start,on_done=done,control=True)
+
+        run_in_background(inspect,on_done=ready,control=True)
 
     def reap_finished(self):
         """Poll only existing handles. This operation never dispatches work."""
@@ -487,7 +572,7 @@ class DynamicJobScheduler:
     def tick(self, *, count_external: bool = False, external_cores: int = 0) -> list[ScheduledJob]:
         """执行一次调度心跳：回收已完成任务并按装箱策略启动可装入的下一批任务。"""
         finished = self.reap_finished()
-        if self._paused:
+        if self._paused or self._probe_pending:
             if finished:
                 self.notify_listeners()
             return []
@@ -502,12 +587,19 @@ class DynamicJobScheduler:
             }
             used_c += _external_orca_cores(managed)
         queued = [j for j in self.jobs if j.status == "queued"]
+        if used_c>=self.max_cores or used_m>=self.max_memory_mb or not queued:
+            if finished:
+                self.notify_listeners()
+            return []
+        occupied={_job_key(path) for j in self.jobs if j.status=="running"
+                  for path in (j.inp_path,j._active_run_inp) if path is not None}
         queued.sort(key=lambda j: j.nprocs, reverse=True)
         for job in queued:
-            if any(j.status == "running" and _job_key(job.inp_path) in
-                   (_job_key(j.inp_path), _job_key(j._active_run_inp or j.inp_path)) for j in self.jobs):
+            if used_c>=self.max_cores or used_m>=self.max_memory_mb:
+                break
+            if used_c+job.nprocs>self.max_cores or used_m+job.total_mem_mb>self.max_memory_mb:
                 continue
-            if job.needs_review:
+            if job.launching or job.needs_review or _job_key(job.inp_path) in occupied:
                 continue
             try:
                 if revision(job.inp_path) != job.verified_revision:
@@ -526,6 +618,9 @@ class DynamicJobScheduler:
                     job.status = "running"
                     used_c += job.nprocs
                     used_m += job.total_mem_mb
+                    occupied.add(_job_key(job.inp_path))
+                    if job._active_run_inp:
+                        occupied.add(_job_key(job._active_run_inp))
                     started.append(job)
                 except Exception as exc:  # noqa: BLE001
                     job.status = "failed"

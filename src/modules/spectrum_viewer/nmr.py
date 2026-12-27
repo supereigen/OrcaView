@@ -84,22 +84,31 @@ def nmr_specs(data, custom=None):
         )
         set_lines(spec, lines)
     maps = defaultdict(list)
+    allowed={(a,b):coupling for a,b,coupling in system.couplings} if system else {}
     for entry in data.get("nmr_2d") or []:
         if not isinstance(entry, dict):
             continue
         a = entry.get("atom_a", entry.get("atom_i", entry.get("i")))
         b = entry.get("atom_b", entry.get("atom_j", entry.get("j")))
         j = entry.get("j_hz", entry.get("coupling_hz"))
-        if j is None or not math.isfinite(float(j)):
+        try:
+            j=float(j)
+        except (ValueError, TypeError):
+            continue
+        if not math.isfinite(j) or entry.get("computed") is False or entry.get("completed") is False:
             continue
         f1, f2 = _axes(entry)
         if a in indices and b in indices:
+            key=tuple(sorted((a,b)))
+            if key not in allowed or not math.isclose(allowed[key],j,abs_tol=1.e-8):
+                continue
+            allowed.pop(key)
             f1, n1, s1 = indices[a]
             f2, n2, s2 = indices[b]
             # Orient heteronuclear pairs consistently, protons on the horizontal axis.
             if (n1 in ("H", "1H"), n1) > (n2 in ("H", "1H"), n2):
                 a, b, n1, n2, s1, s2, f1, f2 = b, a, n2, n1, s2, s1, f2, f1
-        elif f1 is not None and f2 is not None:
+        elif a is None and b is None and f1 is not None and f2 is not None:
             n1, n2 = entry.get("element_a", ""), entry.get("element_b", "")
             s1, s2 = "δ", "δ"
         else:

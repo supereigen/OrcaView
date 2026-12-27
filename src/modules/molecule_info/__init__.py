@@ -213,7 +213,7 @@ def molecule_summary(doc: dict) -> dict:
     symbols = [a["symbol"] for a in geom]
     indices = physical_indices(symbols, doc)
     syms = [symbols[i] for i in indices]
-    masses=doc.get("isotope_masses") or doc.get("atomic_masses") or []
+    masses=doc.get("atomic_masses") or doc.get("isotope_masses") or []
     counts = Counter(syms)
     mw=sum(masses[i] if len(masses)==len(symbols) and masses[i] else atomic_mass(symbols[i]) for i in indices)
     return {
@@ -420,6 +420,34 @@ class StructureOverview(QScrollArea):
         if info["final_energy"] is not None:
             elec_fields.append(("能量", f"{info['final_energy']:.6f} Eh"))
         add_section(tr("电子态与对称性"), elec_fields)
+        if doc.get("geometry_pending"):
+            status=QLabel(tr("坐标表尚未写完，等待完整结构。"),body)
+            status.setWordWrap(True)
+            layout.addWidget(status)
+        if doc.get("property_history"):
+            def show_history():
+                from PySide6.QtWidgets import QDialog, QPlainTextEdit, QVBoxLayout
+                dialog=QDialog(body)
+                dialog.setWindowTitle(tr("历史计算结果"))
+                view=QPlainTextEdit(dialog)
+                view.setReadOnly(True)
+                lines=[]
+                for row in doc["property_history"]:
+                    lines.append(tr("运行 {run} · 作业 {job} · 几何帧 {step}",run=row["run"],job=row["job"],step=row["step"]))
+                    lines.append(row["field"]+("  "+str(row["value"])+" Eh" if "value" in row else ""))
+                    values=row.get("records") or []
+                    if values:
+                        lines.append("   ".join(values[0].keys()))
+                        lines.extend("   ".join(str(v) for v in r.values()) for r in values)
+                    lines.append("")
+                view.setPlainText("\n".join(lines))
+                QVBoxLayout(dialog).addWidget(view)
+                dialog.resize(560,400)
+                dialog.exec()
+                dialog.deleteLater()
+            history=QPushButton(tr("查看历史计算结果"),body)
+            history.clicked.connect(show_history)
+            layout.addWidget(history)
         if doc.get("vibration_pending") or doc.get("previous_vibration"):
             prior = doc.get("previous_vibration")
             label = (
