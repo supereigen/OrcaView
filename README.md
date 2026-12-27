@@ -13,9 +13,9 @@
 
 <a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.8/ORCA-View-v1.1.8-win64-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white"></a>
 &nbsp;
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-linux64-setup.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/Download-Linux-334155?style=for-the-badge&logo=linux&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.8/ORCA-View-v1.1.8-linux64-setup.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/Download-Linux-334155?style=for-the-badge&logo=linux&logoColor=white"></a>
 &nbsp;
-<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-android.apk"><img alt="Download for Android" src="https://img.shields.io/badge/Download-Android-16A34A?style=for-the-badge&logo=android&logoColor=white"></a>
+<a href="https://github.com/supereigen/OrcaView/releases/download/v1.1.8/ORCA-View-v1.1.8-android.apk"><img alt="Download for Android" src="https://img.shields.io/badge/Download-Android-16A34A?style=for-the-badge&logo=android&logoColor=white"></a>
 <br>
 <a href="https://github.com/supereigen/OrcaView/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/supereigen/OrcaView?label=release&style=flat-square&color=2563EB"></a>
 <a href="https://github.com/supereigen/OrcaView/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/supereigen/OrcaView/ci.yml?branch=main&style=flat-square&label=CI"></a>
@@ -56,7 +56,7 @@
 </table>
 
 > [!NOTE]
-> **[OrcaView v1.1.8](https://github.com/supereigen/OrcaView/releases/tag/v1.1.8)** is the latest Windows release. Linux and Android remain at v1.1.6. Report bugs or suggest features in [GitHub Issues](https://github.com/supereigen/OrcaView/issues).
+> **[OrcaView v1.1.8](https://github.com/supereigen/OrcaView/releases/tag/v1.1.8)** is the latest release across Windows, Linux, and Android. Report bugs or suggest features in [GitHub Issues](https://github.com/supereigen/OrcaView/issues).
 
 ## Features
 
@@ -122,17 +122,17 @@
 | :-- | :-- | --: | :-- |
 | Windows | [`win64-setup.exe`](https://github.com/supereigen/OrcaView/releases/download/v1.1.8/ORCA-View-v1.1.8-win64-setup.exe) | 55.3 MiB | **Recommended.** Run the installer for guided setup. |
 | Windows | [`win64-portable.zip`](https://github.com/supereigen/OrcaView/releases/download/v1.1.8/ORCA-View-v1.1.8-win64-portable.zip) | 50.5 MiB | Extract the entire archive and run `ORCA-View.exe`. |
-| Linux | [`linux64-setup.tar.gz`](https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-linux64-setup.tar.gz) | 69.9 MiB | x86-64, with native libraries for force fields, isosurfaces, and ray tracing. |
-| Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.6/ORCA-View-v1.1.6-android.apk) | 11.3 MiB | Android 8.0 or later. View and edit structures offline, or monitor cluster jobs over SSH. |
+| Linux | [`linux64-setup.tar.gz`](https://github.com/supereigen/OrcaView/releases/download/v1.1.8/ORCA-View-v1.1.8-linux64-setup.tar.gz) | 69.9 MiB | x86-64, with native libraries for force fields, isosurfaces, and ray tracing. |
+| Android | [`android.apk`](https://github.com/supereigen/OrcaView/releases/download/v1.1.8/ORCA-View-v1.1.8-android.apk) | 11.4 MiB | Android 8.0 or later. View and edit structures offline, or monitor cluster jobs over SSH. |
 
 **Linux installation**
 
 ```bash
-tar -xzf ORCA-View-v1.1.6-linux64-setup.tar.gz
-cd ORCA-View-v1.1.6-linux64-setup && ./setup.sh
+tar -xzf ORCA-View-v1.1.8-linux64-setup.tar.gz
+cd ORCA-View-v1.1.8-linux64-setup && ./setup.sh
 ```
 
-> **Windows v1.1.8 · Linux v1.1.6 · Android v1.1.6** · [All releases](https://github.com/supereigen/OrcaView/releases)
+> **Windows / Linux / Android v1.1.8** · [All releases](https://github.com/supereigen/OrcaView/releases)
 
 <details>
 <summary>System requirements</summary>
